@@ -70,6 +70,11 @@ enum Commands {
         #[command(subcommand)]
         action: ConfigAction,
     },
+    /// Import sessions, messages, credentials, projects, and schedules from legacy SQLite DB
+    ImportLegacy {
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -248,6 +253,17 @@ async fn main() -> Result<()> {
                 println!("{}", engine.config_path().display());
             }
         },
+        Some(Commands::ImportLegacy { path }) => {
+            let sqlite_path = path
+                .or_else(onethy_storage::legacy_import::default_legacy_db_path)
+                .ok_or_else(|| anyhow::anyhow!("No legacy opencode.db found"))?;
+            let report = onethy_storage::legacy_import::import_from_sqlite(
+                &engine.store,
+                &sqlite_path,
+            )?;
+            let _ = engine.store.put_setting("legacy_sqlite_imported_v1", "1");
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
     }
 
     Ok(())

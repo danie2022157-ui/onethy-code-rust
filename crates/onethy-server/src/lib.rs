@@ -131,6 +131,7 @@ pub fn build_router(engine: Arc<OnethyEngine>) -> Router {
 pub async fn serve(engine: Arc<OnethyEngine>, addr: SocketAddr) -> std::io::Result<SocketAddr> {
     let listener = TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
+    onethy_core::scheduler::start_scheduler(Arc::clone(&engine));
     let router = build_router(engine);
     axum::serve(listener, router).await?;
     Ok(bound)
@@ -142,6 +143,7 @@ pub async fn spawn_background(
 ) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     let listener = TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
+    onethy_core::scheduler::start_scheduler(Arc::clone(&engine));
     let router = build_router(engine);
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;

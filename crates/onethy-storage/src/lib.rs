@@ -1,3 +1,4 @@
+pub mod legacy_import;
 pub mod v2_store;
 
 use chrono::{DateTime, Utc};

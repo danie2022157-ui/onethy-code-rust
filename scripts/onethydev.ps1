@@ -143,6 +143,33 @@ switch ($normalized) {
     "doctor" {
         $build = Build-DebugCli
         if (-not $build.Success) { exit 1 }
+        $liveUrl = $null
+        foreach ($probePort in @($Port, 4096)) {
+            try {
+                $r = Invoke-WebRequest -Uri "http://127.0.0.1:$probePort/api/info" -UseBasicParsing -TimeoutSec 1
+                if ($r.StatusCode -eq 200) {
+                    $liveUrl = "http://127.0.0.1:$probePort"
+                    break
+                }
+            } catch {}
+        }
+        if ($liveUrl) {
+            $info = Invoke-RestMethod -Uri "$liveUrl/api/info" -TimeoutSec 2
+            $tools = Invoke-RestMethod -Uri "$liveUrl/api/tools" -TimeoutSec 2
+            $models = Invoke-RestMethod -Uri "$liveUrl/api/model" -TimeoutSec 2
+            $agents = Invoke-RestMethod -Uri "$liveUrl/api/agent" -TimeoutSec 2
+            [ordered]@{
+                status = "ok"
+                runtime = "rust"
+                live_server = $liveUrl
+                version = $info.version
+                pid = $info.pid
+                tools = @($tools).Count
+                models_enabled = @($models.data).Count
+                agents = @($agents.data).Count
+            } | ConvertTo-Json -Depth 4
+            exit 0
+        }
         & $DebugExe doctor
         exit $LASTEXITCODE
     }

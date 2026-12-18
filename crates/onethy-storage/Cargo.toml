@@ -9,6 +9,7 @@ chrono.workspace = true
 dirs.workspace = true
 onethy-protocol = { path = "../onethy-protocol" }
 redb.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

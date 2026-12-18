@@ -38,6 +38,45 @@ pub enum ToolError {
 pub type ApprovalCallback =
     Arc<dyn Fn(String, Value) -> BoxFuture<'static, PermissionDecision> + Send + Sync>;
 
+#[async_trait]
+pub trait EngineToolBridge: Send + Sync {
+    async fn run_subagent(
+        &self,
+        parent_session_id: Option<&str>,
+        agent: &str,
+        prompt: &str,
+        cwd: &Path,
+    ) -> Result<String, String>;
+    async fn ask_form(
+        &self,
+        session_id: &str,
+        question: &str,
+        options: Vec<String>,
+    ) -> Result<Value, String>;
+    async fn rename_session(&self, session_id: &str, title: &str) -> Result<String, String>;
+    async fn move_session(&self, session_id: &str, directory: &str) -> Result<String, String>;
+    async fn search_models(&self, query: Option<&str>) -> Result<Value, String>;
+    async fn list_mcp_info(&self, cwd: &Path) -> Result<Value, String>;
+    async fn schedule_op(
+        &self,
+        action: &str,
+        session_id: Option<&str>,
+        args: Value,
+    ) -> Result<Value, String>;
+    async fn bus_op(
+        &self,
+        action: &str,
+        session_id: Option<&str>,
+        args: Value,
+    ) -> Result<Value, String>;
+    async fn generate_image(
+        &self,
+        prompt: &str,
+        output_path: Option<&str>,
+        cwd: &Path,
+    ) -> Result<String, String>;
+}
+
 #[derive(Clone)]
 pub struct ToolContext {
     pub workspace_dir: PathBuf,
@@ -46,6 +85,8 @@ pub struct ToolContext {
     pub browser: Arc<BrowserManager>,
     pub always_allowed: Arc<RwLock<BTreeSet<String>>>,
     pub approval: Option<ApprovalCallback>,
+    pub session_id: Option<String>,
+    pub bridge: Option<Arc<dyn EngineToolBridge>>,
 }
 
 #[derive(Debug, Clone)]
@@ -927,6 +968,8 @@ mod tests {
             browser: Arc::new(BrowserManager::new_default()),
             always_allowed: Arc::new(RwLock::new(BTreeSet::new())),
             approval: None,
+            session_id: None,
+            bridge: None,
         };
         (root, ctx)
     }

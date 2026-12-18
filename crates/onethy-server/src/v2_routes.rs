@@ -49,6 +49,15 @@ pub fn v2_router() -> Router<AppState> {
         .route("/api/integration", get(integration_list))
         .route("/api/integration/:id", get(integration_get))
         .route("/api/integration/:id/connect/key", post(integration_connect_key))
+        .route("/api/integration/:id/connect/oauth", post(integration_oauth_start))
+        .route(
+            "/api/integration/:id/connect/oauth/:attempt_id",
+            get(integration_oauth_status).delete(integration_oauth_cancel),
+        )
+        .route(
+            "/api/integration/:id/connect/oauth/:attempt_id/complete",
+            post(integration_oauth_status),
+        )
         .route("/api/credential", get(credential_list).post(credential_create))
         .route("/api/credential/:id", patch(credential_noop).delete(credential_delete))
         .route("/api/credential/:id/activate", post(credential_noop))
@@ -70,7 +79,13 @@ pub fn v2_router() -> Router<AppState> {
         .route("/api/session", get(session_list).post(session_create))
         .route("/api/session/active", get(session_active))
         .route("/api/experimental/session/stats", get(session_stats))
+        .route("/api/experimental/session/import", post(session_import))
+        .route("/api/experimental/session/:id/export", get(session_export))
         .route("/api/session/:id", get(session_get).patch(session_patch).delete(session_delete))
+        .route("/api/session/:id/fork", post(session_fork))
+        .route("/api/session/:id/move", post(session_move))
+        .route("/api/session/:id/shell", post(session_shell))
+        .route("/api/session/:id/synthetic", post(session_synthetic))
         .route("/api/session/:id/agent", post(session_switch_agent))
         .route("/api/session/:id/model", post(session_switch_model))
         .route("/api/session/:id/prompt", post(session_prompt))
@@ -92,8 +107,13 @@ pub fn v2_router() -> Router<AppState> {
             "/api/experimental/session/:id/instructions/entries/:key",
             put(session_instructions_put).delete(session_instructions_delete),
         )
-        .route("/api/session/:id/form", get(empty_data_list))
-        .route("/api/form", get(empty_loc_list))
+        .route("/api/session/:id/form", get(session_form_list).post(session_form_create))
+        .route(
+            "/api/session/:id/form/:form_id",
+            get(session_form_get).delete(session_form_cancel),
+        )
+        .route("/api/session/:id/form/:form_id/reply", post(session_form_reply))
+        .route("/api/form", get(form_list))
         // Permissions
         .route("/api/permission/request", get(permission_request_list))
         .route("/api/permission/saved", get(permission_saved_list))
@@ -154,6 +174,7 @@ pub fn v2_router() -> Router<AppState> {
         .route("/api/experimental/memory", get(memory_v2_get).put(memory_v2_put))
         .route("/api/experimental/usage/limits", get(empty_loc_list))
         .route("/api/websearch/provider", get(websearch_providers))
+        .route("/api/websearch", post(websearch_run))
         .route("/api/experimental/voice/models", get(empty_data_list))
 }
 
@@ -1392,15 +1413,20 @@ async fn schedule_create(
     Json(body): Json<Value>,
 ) -> Result<impl IntoResponse, ApiError> {
     let now = onethy_storage::v2_store::now_ms();
+    let when = body
+        .get("when")
+        .cloned()
+        .unwrap_or_else(|| json!({ "type": "every", "ms": 3600000 }));
+    let next = onethy_core::scheduler::compute_next_due(&when, now);
     let item = ScheduleInfoV2 {
         id: format!("sch_{}", uuid::Uuid::new_v4().simple()),
         session_id: body.get("sessionID").and_then(Value::as_str).map(ToString::to_string),
         name: body.get("name").and_then(Value::as_str).map(ToString::to_string),
-        when: body.get("when").cloned().unwrap_or_else(|| json!({ "type": "every", "ms": 3600000 })),
+        when,
         tz: body.get("tz").and_then(Value::as_str).unwrap_or("UTC").to_string(),
         action: body.get("action").cloned(),
         status: "active".to_string(),
-        next_due_at: Some(now + 60_000),
+        next_due_at: next,
         run_count: 0,
         last_fired_at: None,
         last_outcome: None,
@@ -1472,6 +1498,229 @@ async fn memory_v2_put(
 async fn websearch_providers(headers: HeaderMap, RawQuery(q): RawQuery) -> impl IntoResponse {
     let dir = extract_directory(&headers, q.as_deref());
     loc_env(&dir, vec![json!({ "id": "duckduckgo", "name": "DuckDuckGo (Rust)", "active": true })])
+}
+
+async fn integration_oauth_start(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+) -> Response {
+    let dir = extract_directory(&headers, q.as_deref());
+    match state
+        .engine
+        .oauth()
+        .start_device_flow(std::sync::Arc::clone(&state.engine), &id)
+        .await
+    {
+        Ok(val) => loc_env(&dir, val).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn integration_oauth_status(
+    State(state): State<AppState>,
+    Path((_id, attempt_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+) -> Response {
+    let dir = extract_directory(&headers, q.as_deref());
+    match state.engine.oauth().get_status(&attempt_id) {
+        Some(val) => loc_env(&dir, val).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "oauth attempt not found" }))).into_response(),
+    }
+}
+
+async fn integration_oauth_cancel(
+    State(state): State<AppState>,
+    Path((_id, attempt_id)): Path<(String, String)>,
+) -> StatusCode {
+    let _ = state.engine.oauth().cancel(&attempt_id);
+    StatusCode::NO_CONTENT
+}
+
+async fn session_fork(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let forked = state.engine.fork_session_v2(&id)?;
+    Ok(Json(DataEnvelope { data: forked }))
+}
+
+async fn session_move(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let dir = body
+        .get("directory")
+        .and_then(Value::as_str)
+        .unwrap_or(".")
+        .to_string();
+    let moved = state.engine.move_session_v2(&id, dir)?;
+    Ok(Json(DataEnvelope { data: moved }))
+}
+
+async fn session_shell(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let command = body.get("command").and_then(Value::as_str).unwrap_or("");
+    let item = state.engine.prompt_v2(
+        &id,
+        PromptRequestV2 {
+            text: format!("/shell {command}"),
+            ..Default::default()
+        },
+    )?;
+    Ok(Json(DataEnvelope { data: item }))
+}
+
+async fn session_synthetic(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let text = body.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+    let desc = body.get("description").and_then(Value::as_str).map(ToString::to_string);
+    let now = onethy_storage::v2_store::now_ms();
+    let msg = onethy_protocol::v2::PublicSessionMessage::Synthetic {
+        id: format!("msg_{}", uuid::Uuid::new_v4().simple()),
+        text: text.clone(),
+        description: desc.clone(),
+        time: onethy_protocol::v2::MessageTimeV2 {
+            created: now,
+            streamed: None,
+            completed: Some(now),
+        },
+    };
+    state.engine.store.append_message_v2(&id, &msg)?;
+    state.engine.emit_v2(
+        "session.synthetic",
+        None,
+        json!({ "sessionID": id, "text": text, "description": desc }),
+    );
+    Ok(Json(DataEnvelope { data: msg }))
+}
+
+async fn session_export(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let exported = state.engine.export_session_v2(&id)?;
+    Ok(Json(DataEnvelope { data: exported }))
+}
+
+async fn session_import(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let imported = state.engine.import_session_v2(body)?;
+    Ok(Json(DataEnvelope { data: imported }))
+}
+
+async fn form_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+) -> impl IntoResponse {
+    let dir = extract_directory(&headers, q.as_deref());
+    loc_env(&dir, state.engine.list_forms_v2(None))
+}
+
+async fn session_form_list(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    Json(DataEnvelope {
+        data: state.engine.list_forms_v2(Some(&id)),
+    })
+}
+
+async fn session_form_create(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    let question = body
+        .get("question")
+        .or_else(|| body.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or("Input required");
+    let options: Vec<String> = body
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let (form, _rx) = state.engine.create_form_v2(&id, question, options);
+    Json(DataEnvelope { data: form })
+}
+
+async fn session_form_get(
+    State(state): State<AppState>,
+    Path((id, form_id)): Path<(String, String)>,
+) -> Response {
+    let found = state
+        .engine
+        .list_forms_v2(Some(&id))
+        .into_iter()
+        .find(|f| f.get("id").and_then(Value::as_str) == Some(form_id.as_str()));
+    match found {
+        Some(f) => Json(DataEnvelope { data: f }).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "form not found" }))).into_response(),
+    }
+}
+
+async fn session_form_reply(
+    State(state): State<AppState>,
+    Path((id, form_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Result<StatusCode, ApiError> {
+    let answer = body.get("answer").cloned().unwrap_or(body);
+    state.engine.reply_form_v2(&id, &form_id, answer)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn session_form_cancel(
+    State(state): State<AppState>,
+    Path((id, form_id)): Path<(String, String)>,
+) -> StatusCode {
+    let _ = state.engine.cancel_form_v2(&id, &form_id);
+    StatusCode::NO_CONTENT
+}
+
+async fn websearch_run(
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+    Json(body): Json<Value>,
+) -> Response {
+    let dir = extract_directory(&headers, q.as_deref());
+    let query = body.get("query").and_then(Value::as_str).unwrap_or("");
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent("Mozilla/5.0 OnethyCode-Rust")
+        .build()
+    else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "http client init failed" }))).into_response();
+    };
+    let text = match client
+        .get("https://lite.duckduckgo.com/lite/")
+        .query(&[("q", query)])
+        .send()
+        .await
+    {
+        Ok(resp) => resp.text().await.unwrap_or_default(),
+        Err(e) => {
+            return (StatusCode::BAD_GATEWAY, Json(json!({ "error": e.to_string() }))).into_response();
+        }
+    };
+    loc_env(&dir, json!({ "query": query, "results": [{ "snippet": text.chars().take(4000).collect::<String>() }] })).into_response()
 }
 
 fn guess_mime(path: &FsPath) -> &'static str {

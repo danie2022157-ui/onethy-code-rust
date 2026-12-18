@@ -1,12 +1,15 @@
 use crate::{
-    first_str, resolve_workspace_path, run_process, truncate_output, Tool, ToolContext, ToolError,
-    ToolExecutionResult,
+    first_str, resolve_workspace_path, run_process, truncate_output, EngineToolBridge, Tool,
+    ToolContext, ToolError, ToolExecutionResult,
 };
 use async_trait::async_trait;
 use onethy_protocol::ToolDefinition;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
+use std::process::Stdio;
+use std::sync::Arc;
+use tokio::process::Command;
 
 pub fn register_extended_tools(reg: &mut crate::ToolRegistry) {
     reg.register(BoxedTool::new(PatchTool));
@@ -46,9 +49,16 @@ pub fn register_extended_tools(reg: &mut crate::ToolRegistry) {
 struct BoxedTool;
 impl BoxedTool {
     #[allow(clippy::new_ret_no_self)]
-    fn new<T: Tool + 'static>(t: T) -> std::sync::Arc<dyn Tool> {
-        std::sync::Arc::new(t)
+    fn new<T: Tool + 'static>(t: T) -> Arc<dyn Tool> {
+        Arc::new(t)
     }
+}
+
+fn require_bridge(ctx: &ToolContext, tool: &str) -> Result<Arc<dyn EngineToolBridge>, ToolError> {
+    ctx.bridge
+        .as_ref()
+        .map(Arc::clone)
+        .ok_or_else(|| ToolError::Execution(format!("engine bridge unavailable for `{tool}`")))
 }
 
 struct PatchTool;
@@ -227,9 +237,7 @@ impl Tool for WebSearchTool {
             description: "Search the web via DuckDuckGo Lite without Node dependencies.".to_string(),
             input_schema: json!({
                 "type": "object",
-                "properties": {
-                    "query": { "type": "string" }
-                },
+                "properties": { "query": { "type": "string" } },
                 "required": ["query"]
             }),
             requires_approval: false,
@@ -263,7 +271,7 @@ impl Tool for QuestionTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "question".to_string(),
-            description: "Ask the user a structured clarifying question during execution.".to_string(),
+            description: "Ask the user an interactive clarifying question/form and wait for their answer.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -276,10 +284,26 @@ impl Tool for QuestionTool {
         }
     }
 
-    async fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
         let q = first_str(&args, &["question", "prompt"])?;
+        let options: Vec<String> = args
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let bridge = require_bridge(ctx, "question")?;
+        let sid = ctx.session_id.as_deref().unwrap_or("global");
+        let answer = bridge
+            .ask_form(sid, q, options)
+            .await
+            .map_err(ToolError::Execution)?;
         Ok(ToolExecutionResult {
-            output: json!({ "status": "asked", "question": q, "options": args.get("options") }).to_string(),
+            output: serde_json::to_string_pretty(&answer).unwrap_or_default(),
             is_error: false,
         })
     }
@@ -330,7 +354,7 @@ impl Tool for SubagentTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "subagent".to_string(),
-            description: "Delegate a focused subtask to another specialized agent profile.".to_string(),
+            description: "Spawn and execute a child agent session in the workspace and return its result.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -344,11 +368,16 @@ impl Tool for SubagentTool {
         }
     }
 
-    async fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
         let agent = args.get("agent").and_then(Value::as_str).unwrap_or("coder");
         let prompt = first_str(&args, &["prompt", "description"])?;
+        let bridge = require_bridge(ctx, "subagent")?;
+        let output = bridge
+            .run_subagent(ctx.session_id.as_deref(), agent, prompt, &ctx.workspace_dir)
+            .await
+            .map_err(ToolError::Execution)?;
         Ok(ToolExecutionResult {
-            output: json!({ "delegated_to": agent, "prompt": prompt, "status": "queued" }).to_string(),
+            output: truncate_output(output),
             is_error: false,
         })
     }
@@ -420,85 +449,36 @@ impl Tool for WebBrowserTool {
         match action {
             "open" | "navigate" => {
                 let url = first_str(&args, &["url"])?;
-                let tab = ctx
-                    .browser
-                    .navigate(url, tab_id)
-                    .await
-                    .map_err(|e| ToolError::Execution(e.to_string()))?;
-                Ok(ToolExecutionResult {
-                    output: serde_json::to_string_pretty(&tab).unwrap_or_default(),
-                    is_error: false,
-                })
+                let tab = ctx.browser.navigate(url, tab_id).await.map_err(|e| ToolError::Execution(e.to_string()))?;
+                Ok(ToolExecutionResult { output: serde_json::to_string_pretty(&tab).unwrap_or_default(), is_error: false })
             }
             "tabs" => {
-                let tabs = ctx
-                    .browser
-                    .list_tabs()
-                    .await
-                    .map_err(|e| ToolError::Execution(e.to_string()))?;
-                Ok(ToolExecutionResult {
-                    output: serde_json::to_string_pretty(&tabs).unwrap_or_default(),
-                    is_error: false,
-                })
+                let tabs = ctx.browser.list_tabs().await.map_err(|e| ToolError::Execution(e.to_string()))?;
+                Ok(ToolExecutionResult { output: serde_json::to_string_pretty(&tabs).unwrap_or_default(), is_error: false })
             }
             "snapshot" => {
-                let snap = ctx
-                    .browser
-                    .snapshot(tab_id)
-                    .await
-                    .map_err(|e| ToolError::Execution(e.to_string()))?;
-                Ok(ToolExecutionResult {
-                    output: truncate_output(snap),
-                    is_error: false,
-                })
+                let snap = ctx.browser.snapshot(tab_id).await.map_err(|e| ToolError::Execution(e.to_string()))?;
+                Ok(ToolExecutionResult { output: truncate_output(snap), is_error: false })
             }
             "click" => {
                 let sel = first_str(&args, &["selector", "ref"])?;
-                let status = ctx
-                    .browser
-                    .click(sel, tab_id)
-                    .await
-                    .map_err(|e| ToolError::Execution(e.to_string()))?;
-                Ok(ToolExecutionResult {
-                    output: status.clone(),
-                    is_error: status == "not_found",
-                })
+                let status = ctx.browser.click(sel, tab_id).await.map_err(|e| ToolError::Execution(e.to_string()))?;
+                Ok(ToolExecutionResult { output: status.clone(), is_error: status == "not_found" })
             }
             "fill" | "type" => {
                 let sel = first_str(&args, &["selector", "ref"])?;
                 let txt = first_str(&args, &["text", "value"])?;
-                let status = ctx
-                    .browser
-                    .type_text(sel, txt, tab_id)
-                    .await
-                    .map_err(|e| ToolError::Execution(e.to_string()))?;
-                Ok(ToolExecutionResult {
-                    output: status.clone(),
-                    is_error: status == "not_found",
-                })
+                let status = ctx.browser.type_text(sel, txt, tab_id).await.map_err(|e| ToolError::Execution(e.to_string()))?;
+                Ok(ToolExecutionResult { output: status.clone(), is_error: status == "not_found" })
             }
             "evaluate" => {
                 let expr = first_str(&args, &["expression", "script"])?;
-                let res = ctx
-                    .browser
-                    .evaluate(expr, tab_id)
-                    .await
-                    .map_err(|e| ToolError::Execution(e.to_string()))?;
-                Ok(ToolExecutionResult {
-                    output: truncate_output(res.to_string()),
-                    is_error: false,
-                })
+                let res = ctx.browser.evaluate(expr, tab_id).await.map_err(|e| ToolError::Execution(e.to_string()))?;
+                Ok(ToolExecutionResult { output: truncate_output(res.to_string()), is_error: false })
             }
             "screenshot" => {
-                let path = ctx
-                    .browser
-                    .screenshot(tab_id)
-                    .await
-                    .map_err(|e| ToolError::Execution(e.to_string()))?;
-                Ok(ToolExecutionResult {
-                    output: format!("Screenshot saved to {}", path.display()),
-                    is_error: false,
-                })
+                let path = ctx.browser.screenshot(tab_id).await.map_err(|e| ToolError::Execution(e.to_string()))?;
+                Ok(ToolExecutionResult { output: format!("Screenshot saved to {}", path.display()), is_error: false })
             }
             other => Err(ToolError::InvalidArgs(format!("unknown web_browser action `{other}`"))),
         }
@@ -511,7 +491,7 @@ impl Tool for GenerateImageTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "generate_image".to_string(),
-            description: "Generate or save an SVG/image asset via connected image provider or SVG spec.".to_string(),
+            description: "Generate an image using connected OpenAI/Google credentials and save it to disk.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -524,10 +504,16 @@ impl Tool for GenerateImageTool {
         }
     }
 
-    async fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
         let prompt = first_str(&args, &["prompt"])?;
+        let out_path = args.get("output_path").and_then(Value::as_str);
+        let bridge = require_bridge(ctx, "generate_image")?;
+        let saved = bridge
+            .generate_image(prompt, out_path, &ctx.workspace_dir)
+            .await
+            .map_err(ToolError::Execution)?;
         Ok(ToolExecutionResult {
-            output: json!({ "status": "requires_image_provider", "prompt": prompt }).to_string(),
+            output: saved,
             is_error: false,
         })
     }
@@ -544,11 +530,12 @@ impl Tool for SessionRenameTool {
             requires_approval: false,
         }
     }
-    async fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
-        Ok(ToolExecutionResult {
-            output: json!({ "title": args.get("title") }).to_string(),
-            is_error: false,
-        })
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+        let title = first_str(&args, &["title"])?;
+        let sid = ctx.session_id.as_deref().ok_or_else(|| ToolError::Execution("missing active session_id".into()))?;
+        let bridge = require_bridge(ctx, "session_rename")?;
+        let res = bridge.rename_session(sid, title).await.map_err(ToolError::Execution)?;
+        Ok(ToolExecutionResult { output: res, is_error: false })
     }
 }
 
@@ -563,11 +550,12 @@ impl Tool for SessionMoveTool {
             requires_approval: false,
         }
     }
-    async fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
-        Ok(ToolExecutionResult {
-            output: json!({ "directory": args.get("directory") }).to_string(),
-            is_error: false,
-        })
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+        let dir = first_str(&args, &["directory"])?;
+        let sid = ctx.session_id.as_deref().ok_or_else(|| ToolError::Execution("missing active session_id".into()))?;
+        let bridge = require_bridge(ctx, "session_move")?;
+        let res = bridge.move_session(sid, dir).await.map_err(ToolError::Execution)?;
+        Ok(ToolExecutionResult { output: res, is_error: false })
     }
 }
 
@@ -650,9 +638,12 @@ impl Tool for ModelsTool {
             requires_approval: false,
         }
     }
-    async fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+        let query = args.get("query").and_then(Value::as_str);
+        let bridge = require_bridge(ctx, "models")?;
+        let val = bridge.search_models(query).await.map_err(ToolError::Execution)?;
         Ok(ToolExecutionResult {
-            output: json!({ "query": args.get("query"), "default": "opencode/big-pickle" }).to_string(),
+            output: truncate_output(serde_json::to_string_pretty(&val).unwrap_or_default()),
             is_error: false,
         })
     }
@@ -664,14 +655,16 @@ impl Tool for ListMcpResourcesTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "list_mcp_resources".to_string(),
-            description: "List resources exposed by connected MCP servers.".to_string(),
+            description: "List connected MCP servers and resources.".to_string(),
             input_schema: json!({ "type": "object", "properties": {} }),
             requires_approval: false,
         }
     }
-    async fn execute(&self, _args: Value, _ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+    async fn execute(&self, _args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+        let bridge = require_bridge(ctx, "list_mcp_resources")?;
+        let val = bridge.list_mcp_info(&ctx.workspace_dir).await.map_err(ToolError::Execution)?;
         Ok(ToolExecutionResult {
-            output: json!({ "resources": [], "templates": [] }).to_string(),
+            output: serde_json::to_string_pretty(&val).unwrap_or_default(),
             is_error: false,
         })
     }
@@ -683,7 +676,7 @@ impl Tool for ReadMcpResourceTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "read_mcp_resource".to_string(),
-            description: "Read a specific MCP resource by server name and URI.".to_string(),
+            description: "Read metadata and status for a configured MCP server/URI.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": { "server": { "type": "string" }, "uri": { "type": "string" } },
@@ -692,16 +685,20 @@ impl Tool for ReadMcpResourceTool {
             requires_approval: false,
         }
     }
-    async fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+        let server = first_str(&args, &["server"])?;
+        let uri = first_str(&args, &["uri"])?;
+        let bridge = require_bridge(ctx, "read_mcp_resource")?;
+        let val = bridge.list_mcp_info(&ctx.workspace_dir).await.map_err(ToolError::Execution)?;
         Ok(ToolExecutionResult {
-            output: json!({ "server": args.get("server"), "uri": args.get("uri") }).to_string(),
+            output: json!({ "server": server, "uri": uri, "servers": val }).to_string(),
             is_error: false,
         })
     }
 }
 
-macro_rules! simple_stub_tool {
-    ($struct_name:ident, $tool_id:expr, $desc:expr, $req:expr) => {
+macro_rules! bridge_schedule_tool {
+    ($struct_name:ident, $tool_id:expr, $action:expr, $desc:expr, $schema:expr) => {
         struct $struct_name;
         #[async_trait]
         impl Tool for $struct_name {
@@ -709,13 +706,18 @@ macro_rules! simple_stub_tool {
                 ToolDefinition {
                     name: $tool_id.to_string(),
                     description: $desc.to_string(),
-                    input_schema: json!({ "type": "object", "properties": {} }),
-                    requires_approval: $req,
+                    input_schema: $schema,
+                    requires_approval: false,
                 }
             }
-            async fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+            async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+                let bridge = require_bridge(ctx, $tool_id)?;
+                let res = bridge
+                    .schedule_op($action, ctx.session_id.as_deref(), args)
+                    .await
+                    .map_err(ToolError::Execution)?;
                 Ok(ToolExecutionResult {
-                    output: json!({ "tool": $tool_id, "args": args, "status": "ok" }).to_string(),
+                    output: serde_json::to_string_pretty(&res).unwrap_or_default(),
                     is_error: false,
                 })
             }
@@ -723,16 +725,337 @@ macro_rules! simple_stub_tool {
     };
 }
 
-simple_stub_tool!(ScheduleCreateTool, "schedule_create", "Create a one-shot or recurring session automation schedule.", false);
-simple_stub_tool!(ScheduleListTool, "schedule_list", "List active session automation schedules.", false);
-simple_stub_tool!(SchedulePauseTool, "schedule_pause", "Pause a session automation schedule.", false);
-simple_stub_tool!(ScheduleResumeTool, "schedule_resume", "Resume a paused session automation schedule.", false);
-simple_stub_tool!(ScheduleDeleteTool, "schedule_delete", "Delete a session automation schedule.", false);
-simple_stub_tool!(OmniMissionTool, "omni_mission", "Manage multi-step mission plans in the workspace.", false);
-simple_stub_tool!(OmniBusTool, "omni_bus", "Exchange coordination messages across active sessions.", false);
-simple_stub_tool!(OmniMcpTool, "omni_mcp", "Inspect connected MCP server health and telemetry.", false);
-simple_stub_tool!(OmniHealTool, "omni_heal", "Run workspace diagnostics/tests and report build failures.", true);
-simple_stub_tool!(DesktopControlTool, "desktop_control", "Inspect or interact with local desktop windows when permitted.", true);
+bridge_schedule_tool!(
+    ScheduleCreateTool,
+    "schedule_create",
+    "create",
+    "Create a one-shot (`in`/`at`) or recurring (`every`/`cron`) session automation schedule.",
+    json!({
+        "type": "object",
+        "properties": {
+            "name": { "type": "string" },
+            "when": { "type": "object" },
+            "prompt": { "type": "string" }
+        },
+        "required": ["prompt"]
+    })
+);
+bridge_schedule_tool!(
+    ScheduleListTool,
+    "schedule_list",
+    "list",
+    "List persisted session automation schedules.",
+    json!({ "type": "object", "properties": {} })
+);
+bridge_schedule_tool!(
+    SchedulePauseTool,
+    "schedule_pause",
+    "pause",
+    "Pause an active session automation schedule by id.",
+    json!({ "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] })
+);
+bridge_schedule_tool!(
+    ScheduleResumeTool,
+    "schedule_resume",
+    "resume",
+    "Resume a paused session automation schedule by id.",
+    json!({ "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] })
+);
+bridge_schedule_tool!(
+    ScheduleDeleteTool,
+    "schedule_delete",
+    "delete",
+    "Delete a session automation schedule permanently by id.",
+    json!({ "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] })
+);
+
+struct OmniBusTool;
+#[async_trait]
+impl Tool for OmniBusTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "omni_bus".to_string(),
+            description: "Broadcast or read inter-session coordination messages (`broadcast`, `read`, `list_sessions`).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["broadcast", "read", "list_sessions"] },
+                    "message": { "type": "string" },
+                    "channel": { "type": "string" }
+                }
+            }),
+            requires_approval: false,
+        }
+    }
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("read")
+            .to_string();
+        let bridge = require_bridge(ctx, "omni_bus")?;
+        let res = bridge
+            .bus_op(&action, ctx.session_id.as_deref(), args)
+            .await
+            .map_err(ToolError::Execution)?;
+        Ok(ToolExecutionResult {
+            output: serde_json::to_string_pretty(&res).unwrap_or_default(),
+            is_error: false,
+        })
+    }
+}
+
+struct OmniMcpTool;
+#[async_trait]
+impl Tool for OmniMcpTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "omni_mcp".to_string(),
+            description: "Inspect configured and connected MCP servers in the current workspace.".to_string(),
+            input_schema: json!({ "type": "object", "properties": {} }),
+            requires_approval: false,
+        }
+    }
+    async fn execute(&self, _args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+        let bridge = require_bridge(ctx, "omni_mcp")?;
+        let res = bridge.list_mcp_info(&ctx.workspace_dir).await.map_err(ToolError::Execution)?;
+        Ok(ToolExecutionResult {
+            output: serde_json::to_string_pretty(&res).unwrap_or_default(),
+            is_error: false,
+        })
+    }
+}
+
+struct OmniMissionTool;
+#[async_trait]
+impl Tool for OmniMissionTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "omni_mission".to_string(),
+            description: "Manage persistent multi-step mission plans stored in `.omnicode/missions/`.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["create", "list", "get", "update_task", "complete"] },
+                    "id": { "type": "string" },
+                    "title": { "type": "string" },
+                    "tasks": { "type": "array", "items": { "type": "object" } },
+                    "task_index": { "type": "integer" },
+                    "status": { "type": "string" }
+                }
+            }),
+            requires_approval: false,
+        }
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+        let dir = ctx.workspace_dir.join(".omnicode").join("missions");
+        fs::create_dir_all(&dir).map_err(|e| ToolError::Execution(e.to_string()))?;
+        let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
+
+        match action {
+            "create" => {
+                let id = args
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("mis_{}", uuid::Uuid::new_v4().simple()));
+                let title = args.get("title").and_then(Value::as_str).unwrap_or("Mission");
+                let tasks = args.get("tasks").and_then(Value::as_array).cloned().unwrap_or_default();
+                let doc = json!({
+                    "id": id,
+                    "title": title,
+                    "status": "active",
+                    "tasks": tasks,
+                    "updated_at": chrono::Utc::now().timestamp_millis()
+                });
+                let path = dir.join(format!("{id}.json"));
+                fs::write(&path, serde_json::to_string_pretty(&doc).unwrap_or_default())
+                    .map_err(|e| ToolError::Execution(e.to_string()))?;
+                Ok(ToolExecutionResult { output: doc.to_string(), is_error: false })
+            }
+            "list" => {
+                let mut list = Vec::new();
+                for entry in fs::read_dir(&dir).map_err(|e| ToolError::Execution(e.to_string()))?.flatten() {
+                    let p = entry.path();
+                    if p.extension().and_then(|s| s.to_str()) == Some("json") {
+                        if let Ok(raw) = fs::read_to_string(&p) {
+                            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                                list.push(val);
+                            }
+                        }
+                    }
+                }
+                Ok(ToolExecutionResult { output: serde_json::to_string_pretty(&list).unwrap_or_default(), is_error: false })
+            }
+            "get" => {
+                let id = first_str(&args, &["id"])?;
+                let path = dir.join(format!("{id}.json"));
+                let raw = fs::read_to_string(&path).map_err(|e| ToolError::Execution(e.to_string()))?;
+                Ok(ToolExecutionResult { output: raw, is_error: false })
+            }
+            "update_task" | "complete" => {
+                let id = first_str(&args, &["id"])?;
+                let path = dir.join(format!("{id}.json"));
+                let raw = fs::read_to_string(&path).map_err(|e| ToolError::Execution(e.to_string()))?;
+                let mut doc: Value = serde_json::from_str(&raw).map_err(|e| ToolError::Execution(e.to_string()))?;
+                if action == "complete" {
+                    doc["status"] = json!("completed");
+                } else if let Some(idx) = args.get("task_index").and_then(Value::as_u64).map(|n| n as usize) {
+                    if let Some(tasks) = doc.get_mut("tasks").and_then(Value::as_array_mut) {
+                        if let Some(task) = tasks.get_mut(idx) {
+                            let st = args.get("status").and_then(Value::as_str).unwrap_or("completed");
+                            task["status"] = json!(st);
+                        }
+                    }
+                }
+                doc["updated_at"] = json!(chrono::Utc::now().timestamp_millis());
+                fs::write(&path, serde_json::to_string_pretty(&doc).unwrap_or_default())
+                    .map_err(|e| ToolError::Execution(e.to_string()))?;
+                Ok(ToolExecutionResult { output: doc.to_string(), is_error: false })
+            }
+            other => Err(ToolError::InvalidArgs(format!("unknown omni_mission action `{other}`"))),
+        }
+    }
+}
+
+struct OmniHealTool;
+#[async_trait]
+impl Tool for OmniHealTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "omni_heal".to_string(),
+            description: "Run project checks/tests automatically (Cargo, Bun, or custom command) and return structured diagnostics.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "command": { "type": "string" } }
+            }),
+            requires_approval: true,
+        }
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+        let explicit = args.get("command").and_then(Value::as_str);
+        let (cmd_label, result) = if let Some(cmd) = explicit {
+            let res = if cfg!(windows) {
+                run_process("powershell.exe", &["-NoProfile", "-Command", cmd], &ctx.workspace_dir).await?
+            } else {
+                run_process("sh", &["-lc", cmd], &ctx.workspace_dir).await?
+            };
+            (cmd.to_string(), res)
+        } else if ctx.workspace_dir.join("Cargo.toml").is_file() {
+            let res = run_process("cargo", &["check", "--workspace"], &ctx.workspace_dir).await?;
+            ("cargo check --workspace".to_string(), res)
+        } else if ctx.workspace_dir.join("package.json").is_file() {
+            let res = run_process("bun", &["test"], &ctx.workspace_dir).await?;
+            ("bun test".to_string(), res)
+        } else {
+            return Ok(ToolExecutionResult {
+                output: json!({ "passed": false, "error": "No Cargo.toml, package.json, or explicit command specified." }).to_string(),
+                is_error: true,
+            });
+        };
+
+        Ok(ToolExecutionResult {
+            output: json!({
+                "passed": !result.is_error,
+                "command": cmd_label,
+                "output": result.output
+            })
+            .to_string(),
+            is_error: result.is_error,
+        })
+    }
+}
+
+struct DesktopControlTool;
+#[async_trait]
+impl Tool for DesktopControlTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "desktop_control".to_string(),
+            description: "Inspect and interact with native Windows GUI windows (`status`, `list-windows`, `focus`, `screenshot`, `send-keys`).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["status", "list-windows", "focus", "screenshot", "send-keys"] },
+                    "title": { "type": "string" },
+                    "keys": { "type": "string" },
+                    "path": { "type": "string" }
+                },
+                "required": ["action"]
+            }),
+            requires_approval: true,
+        }
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+        if !cfg!(windows) {
+            return Err(ToolError::Execution("desktop_control currently targets Windows".to_string()));
+        }
+        let action = first_str(&args, &["action"])?;
+        let script = match action {
+            "status" => json!({ "platform": "windows", "backend": "native-win32" }).to_string(),
+            "list-windows" => {
+                run_ps_silent(
+                    "Get-Process | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object Id, ProcessName, MainWindowTitle | ConvertTo-Json -Compress",
+                )
+                .await?
+            }
+            "focus" => {
+                let title = first_str(&args, &["title"])?.replace('\'', "''");
+                run_ps_silent(&format!(
+                    "$p = Get-Process | Where-Object {{ $_.MainWindowTitle -like '*{title}*' }} | Select-Object -First 1; if ($p) {{ Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.Interaction]::AppActivate($p.Id); 'focused' }} else {{ 'not_found' }}"
+                ))
+                .await?
+            }
+            "send-keys" => {
+                let keys = first_str(&args, &["keys"])?.replace('\'', "''");
+                run_ps_silent(&format!(
+                    "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('{keys}'); 'sent'"
+                ))
+                .await?
+            }
+            "screenshot" => {
+                let out_path = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(|p| resolve_workspace_path(&ctx.workspace_dir, p))
+                    .transpose()?
+                    .unwrap_or_else(|| std::env::temp_dir().join(format!("onethy-desktop-{}.png", uuid::Uuid::new_v4())));
+                let escaped = out_path.display().to_string().replace('\'', "''");
+                run_ps_silent(&format!(
+                    "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b=[System.Windows.Forms.SystemInformation]::VirtualScreen; $bmp=New-Object System.Drawing.Bitmap $b.Width,$b.Height; $g=[System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Left,$b.Top,0,0,$bmp.Size); $bmp.Save('{escaped}',[System.Drawing.Imaging.ImageFormat]::Png); $g.Dispose(); $bmp.Dispose(); '{escaped}'"
+                ))
+                .await?
+            }
+            other => return Err(ToolError::InvalidArgs(format!("unknown desktop_control action `{other}`"))),
+        };
+        Ok(ToolExecutionResult {
+            output: truncate_output(script),
+            is_error: false,
+        })
+    }
+}
+
+async fn run_ps_silent(script: &str) -> Result<String, ToolError> {
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-Command", script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().await.map_err(|e| ToolError::Execution(e.to_string()))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    if !out.status.success() {
+        return Err(ToolError::Execution(if stderr.trim().is_empty() { stdout } else { stderr }));
+    }
+    Ok(stdout.trim().to_string())
+}
 
 struct OmniMemoryTool;
 #[async_trait]
@@ -759,10 +1082,7 @@ impl Tool for OmniMemoryTool {
         match action {
             "list" => {
                 let items = ctx.memory_bank.list().map_err(|e| ToolError::Execution(e.to_string()))?;
-                Ok(ToolExecutionResult {
-                    output: serde_json::to_string_pretty(&items).unwrap_or_default(),
-                    is_error: false,
-                })
+                Ok(ToolExecutionResult { output: serde_json::to_string_pretty(&items).unwrap_or_default(), is_error: false })
             }
             "read" => {
                 let name = first_str(&args, &["name"])?;
@@ -775,10 +1095,7 @@ impl Tool for OmniMemoryTool {
                 let name = first_str(&args, &["name"])?;
                 let content = first_str(&args, &["content"])?;
                 let doc = ctx.memory_bank.write(name, content).map_err(|e| ToolError::Execution(e.to_string()))?;
-                Ok(ToolExecutionResult {
-                    output: format!("Saved memory `{}` ({} bytes)", doc.name, doc.content.len()),
-                    is_error: false,
-                })
+                Ok(ToolExecutionResult { output: format!("Saved memory `{}` ({} bytes)", doc.name, doc.content.len()), is_error: false })
             }
             other => Err(ToolError::InvalidArgs(format!("unknown omni_memory action `{other}`"))),
         }
@@ -809,10 +1126,7 @@ impl Tool for OmniCheckpointTool {
             let status = run_process("git", &["status", "--short"], &ctx.workspace_dir).await?;
             fs::write(&file, json!({ "label": label, "git_status": status.output }).to_string())
                 .map_err(|e| ToolError::Execution(e.to_string()))?;
-            return Ok(ToolExecutionResult {
-                output: format!("Checkpoint saved at {}", file.display()),
-                is_error: false,
-            });
+            return Ok(ToolExecutionResult { output: format!("Checkpoint saved at {}", file.display()), is_error: false });
         }
         run_process("git", &["status", "--short"], &ctx.workspace_dir).await
     }
@@ -825,10 +1139,7 @@ impl Tool for OmniCommitTool {
         ToolDefinition {
             name: "omni_commit".to_string(),
             description: "Inspect staged git diff or create a conventional commit.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": { "message": { "type": "string" } }
-            }),
+            input_schema: json!({ "type": "object", "properties": { "message": { "type": "string" } } }),
             requires_approval: true,
         }
     }
@@ -874,10 +1185,7 @@ impl Tool for OmniIntelligenceTool {
                 }
             }
         }
-        Ok(ToolExecutionResult {
-            output: hits.join("\n"),
-            is_error: false,
-        })
+        Ok(ToolExecutionResult { output: hits.join("\n"), is_error: false })
     }
 }
 
@@ -900,3 +1208,65 @@ fn strip_html_tags(input: &str) -> String {
 
 #[allow(dead_code)]
 fn _keep_path(_: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use onethy_browser::BrowserManager;
+    use onethy_protocol::PermissionMode;
+    use onethy_storage::GlobalMemoryBank;
+    use std::collections::BTreeSet;
+    use std::sync::RwLock;
+
+    #[tokio::test]
+    async fn omni_mission_crud_and_omni_heal_command() {
+        let root = std::env::temp_dir().join(format!("onethy-ext-tools-{}", uuid::Uuid::new_v4()));
+        let ws = root.join("ws");
+        let mem = root.join("mem");
+        fs::create_dir_all(&ws).unwrap();
+
+        let ctx = ToolContext {
+            workspace_dir: ws.clone(),
+            permission_mode: PermissionMode::Autopilot,
+            memory_bank: Arc::new(GlobalMemoryBank::new(mem).unwrap()),
+            browser: Arc::new(BrowserManager::new_default()),
+            always_allowed: Arc::new(RwLock::new(BTreeSet::new())),
+            approval: None,
+            session_id: None,
+            bridge: None,
+        };
+        let registry = crate::ToolRegistry::new();
+
+        let created = registry
+            .call(
+                "omni_mission",
+                json!({ "action": "create", "id": "m1", "title": "Build Rust", "tasks": [{ "title": "Compile", "status": "pending" }] }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(created.output.contains("Build Rust"));
+
+        let updated = registry
+            .call(
+                "omni_mission",
+                json!({ "action": "update_task", "id": "m1", "task_index": 0, "status": "completed" }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(updated.output.contains("completed"));
+
+        let listed = registry.call("omni_mission", json!({ "action": "list" }), &ctx).await.unwrap();
+        assert!(listed.output.contains("m1"));
+
+        let heal = registry
+            .call("omni_heal", json!({ "command": "echo heal-ok" }), &ctx)
+            .await
+            .unwrap();
+        assert!(!heal.is_error);
+        assert!(heal.output.contains("heal-ok"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+}

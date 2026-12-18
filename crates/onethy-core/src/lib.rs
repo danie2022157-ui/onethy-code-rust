@@ -1,5 +1,7 @@
 pub mod git;
+pub mod oauth;
 pub mod pty;
+pub mod scheduler;
 pub mod v2_engine;
 
 use chrono::{DateTime, Utc};
@@ -728,6 +730,18 @@ pub struct OnethyEngine {
 impl OnethyEngine {
     pub fn open_default() -> Result<Arc<Self>, EngineError> {
         let store = Arc::new(OnethyStore::open_default()?);
+        if store
+            .get_setting("legacy_sqlite_imported_v1")
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            if let Some(legacy_db) = onethy_storage::legacy_import::default_legacy_db_path() {
+                if onethy_storage::legacy_import::import_from_sqlite(&store, &legacy_db).is_ok() {
+                    let _ = store.put_setting("legacy_sqlite_imported_v1", "1");
+                }
+            }
+        }
         let memory_bank = Arc::new(GlobalMemoryBank::open_default()?);
         let config_store = Arc::new(ConfigStore::open_default());
         let customizations = Arc::new(CustomizationsStore::open_default());
@@ -1072,6 +1086,8 @@ impl OnethyEngine {
             browser: Arc::clone(&self.browser),
             always_allowed,
             approval: Some(broker_approval),
+            session_id: Some(session_id.to_string()),
+            bridge: None,
         };
 
         let mut available_tools = self.tools.definitions_filtered(agent.allowed_tools.as_deref());
