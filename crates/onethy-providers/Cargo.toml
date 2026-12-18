@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 async-trait.workspace = true
 bytes.workspace = true
+chrono.workspace = true
+dirs.workspace = true
 futures-util.workspace = true
 onethy-protocol = { path = "../onethy-protocol" }
 reqwest.workspace = true

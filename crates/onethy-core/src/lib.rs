@@ -1,3 +1,7 @@
+pub mod git;
+pub mod pty;
+pub mod v2_engine;
+
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use onethy_browser::BrowserManager;
@@ -706,7 +710,7 @@ pub async fn run_hook_command(command: &str, cwd: &Path, payload: Value) -> Hook
 }
 
 pub struct OnethyEngine {
-    store: Arc<OnethyStore>,
+    pub store: Arc<OnethyStore>,
     memory_bank: Arc<GlobalMemoryBank>,
     config_store: Arc<ConfigStore>,
     customizations: Arc<CustomizationsStore>,
@@ -718,6 +722,7 @@ pub struct OnethyEngine {
     tools: Arc<ToolRegistry>,
     provider_factory: ProviderFactory,
     events: broadcast::Sender<ServerEvent>,
+    pub v2: v2_engine::V2Runtime,
 }
 
 impl OnethyEngine {
@@ -759,6 +764,7 @@ impl OnethyEngine {
             tools: Arc::new(ToolRegistry::new()),
             provider_factory,
             events,
+            v2: v2_engine::V2Runtime::new(),
         }))
     }
 

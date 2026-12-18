@@ -1,3 +1,5 @@
+pub mod catalog;
+
 use async_trait::async_trait;
 use futures_util::stream::{self, BoxStream};
 use futures_util::StreamExt;
@@ -323,7 +325,11 @@ pub fn parse_openai_sse_lines(lines: &[&str]) -> Vec<StreamDelta> {
                     deltas.push(StreamDelta::TextDelta(text.to_string()));
                 }
             }
-            if let Some(reasoning) = delta.get("reasoning_content").and_then(Value::as_str) {
+            if let Some(reasoning) = delta
+                .get("reasoning_content")
+                .or_else(|| delta.get("reasoning"))
+                .and_then(Value::as_str)
+            {
                 if !reasoning.is_empty() {
                     deltas.push(StreamDelta::ReasoningDelta(reasoning.to_string()));
                 }
@@ -396,8 +402,13 @@ impl LlmProvider for ConfiguredProvider {
             }
             ProviderKind::Anthropic => {
                 let key = api_key.ok_or_else(|| ProviderError::MissingApiKey(self.config.id.clone()))?;
+                let url = if base.ends_with("/v1") {
+                    format!("{base}/messages")
+                } else {
+                    format!("{base}/v1/messages")
+                };
                 self.client
-                    .post(format!("{base}/v1/messages"))
+                    .post(url)
                     .header("x-api-key", key)
                     .header("anthropic-version", "2023-06-01")
                     .json(&build_anthropic_payload(&request))
@@ -474,7 +485,11 @@ impl LlmProvider for ConfiguredProvider {
                                                 emitted.push(Ok(StreamDelta::TextDelta(text.to_string())));
                                             }
                                         }
-                                        if let Some(reasoning) = delta.get("reasoning_content").and_then(Value::as_str) {
+                                        if let Some(reasoning) = delta
+                                            .get("reasoning_content")
+                                            .or_else(|| delta.get("reasoning"))
+                                            .and_then(Value::as_str)
+                                        {
                                             if !reasoning.is_empty() {
                                                 emitted.push(Ok(StreamDelta::ReasoningDelta(reasoning.to_string())));
                                             }

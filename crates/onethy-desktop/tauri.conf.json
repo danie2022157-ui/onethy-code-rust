@@ -4,16 +4,16 @@
   "version": "0.1.0",
   "identifier": "com.onethycode.desktop",
   "build": {
-    "frontendDist": "./ui"
+    "frontendDist": "./ui-tauri"
   },
   "app": {
     "withGlobalTauri": true,
     "windows": [
       {
         "label": "main",
-        "title": "OnethyCode — 100% Pure Rust",
-        "width": 1320,
-        "height": 840,
+        "title": "OnethyCode",
+        "width": 1360,
+        "height": 860,
         "minWidth": 960,
         "minHeight": 640
       }

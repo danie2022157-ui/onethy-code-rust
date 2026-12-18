@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+chrono.workspace = true
 futures-util.workspace = true
 globset.workspace = true
 ignore.workspace = true
@@ -13,6 +14,7 @@ onethy-browser = { path = "../onethy-browser" }
 onethy-protocol = { path = "../onethy-protocol" }
 onethy-storage = { path = "../onethy-storage" }
 regex.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -1,3 +1,5 @@
+pub mod v2_routes;
+
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
@@ -22,6 +24,7 @@ use tokio::net::TcpListener;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 use tower_http::cors::{Any, CorsLayer};
+use tower_http::services::{ServeDir, ServeFile};
 
 const INDEX_HTML: &str = include_str!("../../onethy-desktop/ui/index.html");
 const STYLES_CSS: &str = include_str!("../../onethy-desktop/ui/styles.css");
@@ -53,6 +56,12 @@ impl From<EngineError> for ApiError {
     }
 }
 
+impl From<onethy_storage::StorageError> for ApiError {
+    fn from(err: onethy_storage::StorageError) -> Self {
+        Self(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+    }
+}
+
 #[derive(Deserialize)]
 struct DirQuery {
     directory: Option<String>,
@@ -67,10 +76,7 @@ pub fn build_router(engine: Arc<OnethyEngine>) -> Router {
     let state = AppState { engine };
     let cors = CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any);
 
-    Router::new()
-        .route("/", get(ui_index))
-        .route("/styles.css", get(ui_styles))
-        .route("/app.js", get(ui_script))
+    let api_router = Router::new()
         .route("/api/health", get(health))
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/:id", get(get_session).delete(delete_session))
@@ -84,7 +90,6 @@ pub fn build_router(engine: Arc<OnethyEngine>) -> Router {
         )
         .route("/api/tools", get(list_tools))
         .route("/api/providers", get(list_providers))
-        .route("/api/config", get(get_config).put(put_config))
         .route("/api/agents", get(list_agents).post(create_agent))
         .route("/api/agents/:id", delete(delete_agent))
         .route("/api/skills", get(list_skills))
@@ -93,7 +98,6 @@ pub fn build_router(engine: Arc<OnethyEngine>) -> Router {
         .route("/api/hooks/test", post(test_hook))
         .route("/api/permissions/pending", get(list_pending_permissions))
         .route("/api/permissions/:id/resolve", post(resolve_permission))
-        .route("/api/mcp", get(list_mcp).post(add_mcp))
         .route("/api/mcp/:name/connect", post(connect_mcp))
         .route("/api/mcp/:name/disconnect", post(disconnect_mcp))
         .route("/api/terminals", get(list_terminals).post(create_terminal))
@@ -105,8 +109,23 @@ pub fn build_router(engine: Arc<OnethyEngine>) -> Router {
         .route("/api/browser/navigate", post(browser_navigate))
         .route("/api/browser/snapshot", post(browser_snapshot))
         .route("/api/browser/screenshot", post(browser_screenshot))
-        .layer(cors)
-        .with_state(state)
+        .merge(v2_routes::v2_router());
+
+    let combined = if let Some(web_ui_dir) = v2_routes::resolve_web_ui_dir() {
+        let index_file = web_ui_dir.join("index.html");
+        api_router
+            .route("/sw.js", get(v2_routes::noop_service_worker))
+            .fallback_service(
+                ServeDir::new(web_ui_dir).not_found_service(ServeFile::new(index_file)),
+            )
+    } else {
+        api_router
+            .route("/", get(ui_index))
+            .route("/styles.css", get(ui_styles))
+            .route("/app.js", get(ui_script))
+    };
+
+    combined.layer(cors).with_state(state)
 }
 
 pub async fn serve(engine: Arc<OnethyEngine>, addr: SocketAddr) -> std::io::Result<SocketAddr> {
@@ -266,11 +285,28 @@ async fn list_providers(State(state): State<AppState>) -> Json<impl serde::Seria
     Json(state.engine.config().providers)
 }
 
+#[allow(dead_code)]
 async fn get_config(State(state): State<AppState>) -> Json<OnethyConfig> {
     Json(state.engine.config())
 }
 
-async fn put_config(
+#[allow(dead_code)]
+async fn list_mcp(State(state): State<AppState>) -> Json<impl serde::Serialize> {
+    Json(state.engine.mcp_statuses())
+}
+
+pub(crate) async fn add_mcp(
+    State(state): State<AppState>,
+    Json(srv): Json<McpServerConfig>,
+) -> Result<impl IntoResponse, ApiError> {
+    let mut cfg = state.engine.config();
+    cfg.mcp_servers.retain(|existing| existing.name != srv.name);
+    cfg.mcp_servers.push(srv);
+    state.engine.update_config(cfg)?;
+    Ok((StatusCode::CREATED, Json(state.engine.mcp_statuses())))
+}
+
+pub(crate) async fn put_config(
     State(state): State<AppState>,
     Json(cfg): Json<OnethyConfig>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -341,20 +377,7 @@ async fn resolve_permission(
     Ok(Json(resolved))
 }
 
-async fn list_mcp(State(state): State<AppState>) -> Json<impl serde::Serialize> {
-    Json(state.engine.mcp_statuses())
-}
-
-async fn add_mcp(
-    State(state): State<AppState>,
-    Json(srv): Json<McpServerConfig>,
-) -> Result<impl IntoResponse, ApiError> {
-    let mut cfg = state.engine.config();
-    cfg.mcp_servers.retain(|existing| existing.name != srv.name);
-    cfg.mcp_servers.push(srv);
-    state.engine.update_config(cfg)?;
-    Ok((StatusCode::CREATED, Json(state.engine.mcp_statuses())))
-}
+// removed duplicate list_mcp and add_mcp after moving above
 
 async fn connect_mcp(
     State(state): State<AppState>,
@@ -511,6 +534,7 @@ mod tests {
     use onethy_core::default_provider_factory;
     use onethy_protocol::{AgentProfile, BrowserStatus, MemoryDocument, PendingPermission, Session, TerminalInfo};
     use onethy_storage::{ConfigStore, CustomizationsStore, GlobalMemoryBank, OnethyStore};
+    use serde_json::Value;
     use std::fs;
     use std::net::{IpAddr, Ipv4Addr};
 
@@ -616,6 +640,59 @@ mod tests {
             .await
             .expect("del term");
         assert_eq!(del.status(), reqwest::StatusCode::NO_CONTENT);
+
+        // V2 boot parity assertions
+        let info: Value = client.get(format!("{base}/api/info")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(info["capabilities"]["persistentPty"], true);
+
+        let mut ev_resp = client.get(format!("{base}/api/event")).send().await.unwrap();
+        assert_eq!(ev_resp.status(), reqwest::StatusCode::OK);
+        let first_chunk = ev_resp.chunk().await.unwrap().unwrap_or_default();
+        let ev_text = String::from_utf8_lossy(&first_chunk);
+        assert!(ev_text.contains("\"server.connected\""), "unexpected sse: {ev_text}");
+        drop(ev_resp);
+
+        let providers: Value = client.get(format!("{base}/api/provider")).send().await.unwrap().json().await.unwrap();
+        assert!(providers["data"].as_array().unwrap().iter().any(|p| p["id"] == "opencode"));
+
+        let models: Value = client.get(format!("{base}/api/model")).send().await.unwrap().json().await.unwrap();
+        assert!(models["data"].as_array().unwrap().iter().any(|m| m["id"] == "big-pickle"));
+
+        let agents_v2: Value = client.get(format!("{base}/api/agent")).send().await.unwrap().json().await.unwrap();
+        assert!(agents_v2["data"].as_array().unwrap().iter().any(|a| a["id"] == "omni"));
+
+        let mcp_v2: Value = client.get(format!("{base}/api/mcp")).send().await.unwrap().json().await.unwrap();
+        assert!(mcp_v2["data"].as_array().unwrap().iter().any(|m| m["name"] == "onethy-playwright"));
+
+        let ses_v2: Value = client
+            .post(format!("{base}/api/session"))
+            .json(&json!({ "title": "V2 Test" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sid = ses_v2["data"]["id"].as_str().unwrap().to_string();
+        let msgs_v2: Value = client
+            .get(format!("{base}/api/session/{sid}/message"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(msgs_v2["data"].is_array());
+
+        let git_sum: Value = client
+            .get(format!("{base}/api/experimental/git/summary"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(git_sum["data"]["detached"].is_boolean());
 
         handle.abort();
         let _ = fs::remove_dir_all(root);

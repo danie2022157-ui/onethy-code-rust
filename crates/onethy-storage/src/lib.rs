@@ -1,3 +1,5 @@
+pub mod v2_store;
+
 use chrono::{DateTime, Utc};
 use onethy_protocol::{
     AgentProfile, CreateAgentRequest, EffortLevel, InstructionDoc, MemoryDocument, MemorySummary,
@@ -77,7 +79,7 @@ pub fn default_config_dir() -> PathBuf {
 }
 
 pub struct OnethyStore {
-    db: Database,
+    pub(crate) db: Database,
     path: PathBuf,
 }
 
@@ -95,7 +97,9 @@ impl OnethyStore {
             txn.open_table(SETTINGS_TABLE)?;
         }
         txn.commit()?;
-        Ok(Self { db, path })
+        let store = Self { db, path };
+        store.init_v2_tables()?;
+        Ok(store)
     }
 
     pub fn open_default() -> Result<Self> {
@@ -396,6 +400,9 @@ pub struct CustomizationsStore {
 }
 
 impl CustomizationsStore {
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
     pub fn new(root: impl AsRef<Path>) -> Self {
         Self {
             root: root.as_ref().to_path_buf(),

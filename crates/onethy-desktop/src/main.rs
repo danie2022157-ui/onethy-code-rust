@@ -15,11 +15,16 @@ fn main() {
         .expect("failed to start tokio runtime");
 
     let engine = OnethyEngine::open_default().expect("failed to open OnethyCode Rust engine");
+    let primary_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4096);
+    let fallback_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+
     let (addr, _handle) = runtime
-        .block_on(onethy_server::spawn_background(
-            engine,
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        ))
+        .block_on(async {
+            match onethy_server::spawn_background(std::sync::Arc::clone(&engine), primary_addr).await {
+                Ok(ok) => Ok(ok),
+                Err(_) => onethy_server::spawn_background(engine, fallback_addr).await,
+            }
+        })
         .expect("failed to bind embedded OnethyCode HTTP server");
 
     let url = format!("http://{addr}");

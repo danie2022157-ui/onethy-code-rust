@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>OnethyCode</title>
+    <style>
+      html, body {
+        margin: 0;
+        width: 100%;
+        height: 100%;
+        background: #080808;
+        color: #f4f4f5;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .boot {
+        text-align: center;
+        opacity: 0.88;
+      }
+      .title {
+        font-size: 20px;
+        font-weight: 600;
+        letter-spacing: -0.02em;
+      }
+      .sub {
+        margin-top: 8px;
+        font-size: 12px;
+        color: #a1a1aa;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="boot">
+      <div class="title">OnethyCode</div>
+      <div class="sub">Iniciando servidor Rust nativo...</div>
+    </div>
+    <script>
+      (async function () {
+        for (let i = 0; i < 40; i++) {
+          if (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) {
+            const url = await window.__TAURI__.core.invoke("get_server_url");
+            window.location.replace(url);
+            return;
+          }
+          await new Promise((r) => setTimeout(r, 25));
+        }
+      })();
+    </script>
+  </body>
+</html>

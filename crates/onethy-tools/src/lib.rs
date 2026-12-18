@@ -1,3 +1,5 @@
+pub mod extended;
+
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
 use globset::GlobBuilder;
@@ -91,6 +93,7 @@ impl ToolRegistry {
         registry.register(Arc::new(BrowserClickTool));
         registry.register(Arc::new(BrowserTypeTool));
         registry.register(Arc::new(BrowserScreenshotTool));
+        extended::register_extended_tools(&mut registry);
         registry
     }
 
@@ -115,9 +118,15 @@ impl ToolRegistry {
     }
 
     pub async fn call(&self, name: &str, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+        let mapped = match name {
+            "read" => "read_file",
+            "write" => "write_file",
+            "edit" => "edit_file",
+            other => other,
+        };
         let tool = self
             .tools
-            .get(name)
+            .get(mapped)
             .ok_or_else(|| ToolError::UnknownTool(name.to_string()))?;
         let def = tool.definition();
 
@@ -149,7 +158,7 @@ impl ToolRegistry {
     }
 }
 
-fn resolve_workspace_path(workspace: &Path, raw: &str) -> Result<PathBuf, ToolError> {
+pub(crate) fn resolve_workspace_path(workspace: &Path, raw: &str) -> Result<PathBuf, ToolError> {
     if raw.trim().is_empty() {
         return Err(ToolError::InvalidArgs("path cannot be empty".to_string()));
     }
@@ -190,7 +199,7 @@ fn resolve_workspace_path(workspace: &Path, raw: &str) -> Result<PathBuf, ToolEr
     Err(ToolError::PathOutsideWorkspace(raw.to_string()))
 }
 
-fn truncate_output(mut text: String) -> String {
+pub(crate) fn truncate_output(mut text: String) -> String {
     if text.chars().count() <= MAX_OUTPUT_CHARS {
         return text;
     }
@@ -199,10 +208,20 @@ fn truncate_output(mut text: String) -> String {
     text
 }
 
+pub(crate) fn first_str<'a>(args: &'a Value, keys: &[&str]) -> Result<&'a str, ToolError> {
+    for key in keys {
+        if let Some(val) = args.get(key).and_then(Value::as_str) {
+            return Ok(val);
+        }
+    }
+    Err(ToolError::InvalidArgs(format!(
+        "missing string field `{}`",
+        keys.first().copied().unwrap_or("value")
+    )))
+}
+
 fn require_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolError> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| ToolError::InvalidArgs(format!("missing string field `{key}`")))
+    first_str(args, &[key])
 }
 
 struct ReadFileTool;
@@ -227,7 +246,7 @@ impl Tool for ReadFileTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
-        let raw_path = require_str(&args, "path")?;
+        let raw_path = first_str(&args, &["path", "filePath", "file_path"])?;
         let path = resolve_workspace_path(&ctx.workspace_dir, raw_path)?;
         let bytes = fs::read(&path).map_err(|e| ToolError::Execution(e.to_string()))?;
         let slice = if bytes.len() > MAX_READ_BYTES {
@@ -284,7 +303,7 @@ impl Tool for WriteFileTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
-        let raw_path = require_str(&args, "path")?;
+        let raw_path = first_str(&args, &["path", "filePath", "file_path"])?;
         let content = require_str(&args, "content")?;
         let target = resolve_workspace_path(&ctx.workspace_dir, raw_path)?;
         if let Some(parent) = target.parent() {
@@ -325,9 +344,9 @@ impl Tool for EditFileTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
-        let raw_path = require_str(&args, "path")?;
-        let target_text = require_str(&args, "target")?;
-        let replacement = require_str(&args, "replacement")?;
+        let raw_path = first_str(&args, &["path", "filePath", "file_path"])?;
+        let target_text = first_str(&args, &["target", "oldString", "old_string"])?;
+        let replacement = first_str(&args, &["replacement", "newString", "new_string"])?;
         if target_text.is_empty() {
             return Err(ToolError::InvalidArgs("`target` cannot be empty".to_string()));
         }
@@ -508,7 +527,7 @@ impl Tool for GrepTool {
     }
 }
 
-async fn run_process(program: &str, args: &[&str], cwd: &Path) -> Result<ToolExecutionResult, ToolError> {
+pub(crate) async fn run_process(program: &str, args: &[&str], cwd: &Path) -> Result<ToolExecutionResult, ToolError> {
     let mut cmd = Command::new(program);
     cmd.args(args).current_dir(cwd);
     let output = tokio::time::timeout(Duration::from_secs(SHELL_TIMEOUT_SECS), cmd.output())
@@ -916,7 +935,7 @@ mod tests {
     async fn file_glob_grep_and_permissions_work() {
         let (root, ctx) = test_ctx(PermissionMode::Autopilot);
         let registry = ToolRegistry::new();
-        assert_eq!(registry.definitions().len(), 18);
+        assert!(registry.definitions().len() >= 45);
 
         let write_res = registry
             .call(
