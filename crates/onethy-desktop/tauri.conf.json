@@ -7,9 +7,11 @@
     "frontendDist": "./ui"
   },
   "app": {
+    "withGlobalTauri": true,
     "windows": [
       {
-        "title": "OnethyCode — 100% Rust",
+        "label": "main",
+        "title": "OnethyCode — 100% Pure Rust",
         "width": 1320,
         "height": 840,
         "minWidth": 960,
@@ -23,6 +25,11 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/icon.ico"
+    ],
     "windows": {
       "webviewInstallMode": {
         "type": "embedBootstrapper"
