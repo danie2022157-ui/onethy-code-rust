@@ -1,0 +1,232 @@
+param(
+    [string]$Mode = "dev",
+    [int]$Port = 4097
+)
+
+$ErrorActionPreference = "Stop"
+
+$RepoRoot = "C:\Users\Danyel Ashford\Documents\OnethyCode-Rust"
+$LegacyAppDir = "C:\Users\Danyel Ashford\Documents\Onethycode\packages\app"
+$LegacyDistDir = "C:\Users\Danyel Ashford\Documents\Onethycode\packages\app\dist"
+$InstallDir = Join-Path $env:LOCALAPPDATA "Programs\OnethyCode"
+$DebugExe = Join-Path $RepoRoot "target\debug\onethy.exe"
+
+function Setup-Env {
+    $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
+    if ((Test-Path $cargoBin) -and ($env:PATH -notlike "*$cargoBin*")) {
+        $env:PATH = "$cargoBin;$env:PATH"
+    }
+    $mingwPkg = Get-ChildItem (Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Packages") -Directory -Filter "BrechtSanders.WinLibs*" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($mingwPkg) {
+        $mingwBin = Join-Path $mingwPkg.FullName "mingw64\bin"
+        if ((Test-Path $mingwBin) -and ($env:PATH -notlike "*$mingwBin*")) {
+            $env:PATH = "$mingwBin;$env:PATH"
+        }
+    }
+    if (-not $env:ONETHY_WEB_UI_DIR) {
+        $env:ONETHY_WEB_UI_DIR = Join-Path $InstallDir "web-ui"
+    }
+    if (-not $env:ONETHY_MODELS_CATALOG) {
+        $env:ONETHY_MODELS_CATALOG = Join-Path $InstallDir "models-catalog.json"
+    }
+    if (-not $env:ONETHY_DATA_DIR) {
+        $env:ONETHY_DATA_DIR = Join-Path $env:LOCALAPPDATA "onethycode-dev"
+    }
+}
+
+function Stop-OnethyPortOwner([int]$TargetPort) {
+    $pids = Get-NetTCPConnection -LocalPort $TargetPort -State Listen -ErrorAction SilentlyContinue |
+        Select-Object -ExpandProperty OwningProcess -Unique
+    foreach ($pidVal in $pids) {
+        $proc = Get-Process -Id $pidVal -ErrorAction SilentlyContinue
+        if ($proc -and $proc.ProcessName -match "^(OnethyCode|onethy)$") {
+            Write-Host "[onethydev] Encerrando instancia anterior ($($proc.ProcessName), PID $pidVal) na porta $TargetPort..." -ForegroundColor DarkYellow
+            Stop-Process -Id $pidVal -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 300
+        }
+    }
+}
+
+function Build-DebugCli {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    Push-Location $RepoRoot
+    try {
+        & cargo build -p onethy-cli
+        $code = $LASTEXITCODE
+    } finally {
+        Pop-Location
+    }
+    $sw.Stop()
+    return @{
+        Success = ($code -eq 0)
+        Seconds = [Math]::Round($sw.Elapsed.TotalSeconds, 2)
+    }
+}
+
+function Wait-ServerReady([int]$TargetPort) {
+    $url = "http://127.0.0.1:$TargetPort/api/info"
+    for ($i = 0; $i -lt 50; $i++) {
+        try {
+            $resp = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 2
+            if ($resp.StatusCode -eq 200) {
+                return $true
+            }
+        } catch {
+            Start-Sleep -Milliseconds 150
+        }
+    }
+    return $false
+}
+
+function Open-AppWindow([string]$Url) {
+    $candidates = @(
+        "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
+        "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe",
+        "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"
+    )
+    $browser = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if ($browser) {
+        Start-Process -FilePath $browser -ArgumentList "--app=$Url", "--window-size=1360,860" | Out-Null
+    } else {
+        Start-Process $Url | Out-Null
+    }
+}
+
+function Get-CrateStamp {
+    $files = Get-ChildItem (Join-Path $RepoRoot "crates") -Recurse -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Extension -eq ".rs" -or $_.Name -eq "Cargo.toml" }
+    $maxTicks = 0L
+    $count = 0
+    foreach ($f in $files) {
+        $count++
+        $t = $f.LastWriteTimeUtc.Ticks
+        if ($t -gt $maxTicks) { $maxTicks = $t }
+    }
+    return "$count`:$maxTicks"
+}
+
+function Show-Help {
+    Write-Host ""
+    Write-Host "onethydev - Modo desenvolvedor rapido do OnethyCode (100% Rust)" -ForegroundColor Cyan
+    Write-Host ""
+    Write-Host "Uso:"
+    Write-Host "  onethydev              Compila em debug rapido (sem LTO), abre a janela e recarrega automaticamente ao salvar .rs/Cargo.toml"
+    Write-Host "  onethydev tui          Compila incrementalmente e abre a TUI nativa em Rust"
+    Write-Host "  onethydev ui           Sobe o backend Rust + Vite HMR (<100ms) para editar a UI sem recompilar Rust"
+    Write-Host "  onethydev sync         Sincroniza packages/app/dist -> web-ui instalada (sem arquivos .map)"
+    Write-Host "  onethydev doctor       Executa build incremental + diagnostico do ambiente Rust"
+    Write-Host "  onethydev help         Mostra esta ajuda"
+    Write-Host ""
+    Write-Host "Opcional: passe uma porta como 2o argumento (padrao: 4097), ex: onethydev dev 4098"
+    Write-Host ""
+}
+
+Setup-Env
+$normalized = $Mode.Trim().ToLowerInvariant()
+
+switch ($normalized) {
+    { $_ -in @("help", "-h", "--help", "/?") } {
+        Show-Help
+        exit 0
+    }
+    "sync" {
+        if (-not (Test-Path $LegacyDistDir)) {
+            throw "Diretorio dist nao encontrado em $LegacyDistDir"
+        }
+        $webDst = Join-Path $InstallDir "web-ui"
+        Write-Host "[onethydev] Sincronizando $LegacyDistDir -> $webDst ..." -ForegroundColor Cyan
+        & robocopy $LegacyDistDir $webDst /MIR /XF *.map /NFL /NDL /NJH /NJS /NP
+        if ($LASTEXITCODE -ge 8) { exit $LASTEXITCODE }
+        Write-Host "[onethydev] web-ui atualizada com sucesso." -ForegroundColor Green
+        exit 0
+    }
+    "doctor" {
+        $build = Build-DebugCli
+        if (-not $build.Success) { exit 1 }
+        & $DebugExe doctor
+        exit $LASTEXITCODE
+    }
+    "tui" {
+        $build = Build-DebugCli
+        if (-not $build.Success) { exit 1 }
+        Write-Host "[onethydev] Build debug pronto em $($build.Seconds)s. Abrindo TUI..." -ForegroundColor Green
+        & $DebugExe
+        exit $LASTEXITCODE
+    }
+    "ui" {
+        Stop-OnethyPortOwner $Port
+        $build = Build-DebugCli
+        if (-not $build.Success) { exit 1 }
+        $launchCwd = (Get-Location).Path
+        $srv = Start-Process -FilePath $DebugExe -ArgumentList "serve", "--port", "$Port" -WorkingDirectory $launchCwd -PassThru -NoNewWindow
+        try {
+            if (-not (Wait-ServerReady $Port)) {
+                throw "Servidor Rust nao respondeu na porta $Port"
+            }
+            Write-Host "[onethydev] Backend Rust pronto em http://127.0.0.1:$Port | Subindo Vite HMR..." -ForegroundColor Green
+            $env:VITE_OPENCODE_SERVER_PORT = "$Port"
+            Push-Location $LegacyAppDir
+            try {
+                & bun run dev
+            } finally {
+                Pop-Location
+            }
+        } finally {
+            if ($srv -and -not $srv.HasExited) {
+                Stop-Process -Id $srv.Id -Force -ErrorAction SilentlyContinue
+            }
+        }
+        exit 0
+    }
+    "dev" {
+        Stop-OnethyPortOwner $Port
+        Write-Host "[onethydev] Compilando build debug incremental..." -ForegroundColor Cyan
+        $build = Build-DebugCli
+        if (-not $build.Success) { exit 1 }
+        Write-Host "[onethydev] Compilado em $($build.Seconds)s." -ForegroundColor Green
+
+        $launchCwd = (Get-Location).Path
+        $srv = $null
+        try {
+            $srv = Start-Process -FilePath $DebugExe -ArgumentList "serve", "--port", "$Port" -WorkingDirectory $launchCwd -PassThru -NoNewWindow
+            if (-not (Wait-ServerReady $Port)) {
+                throw "Servidor Rust nao respondeu na porta $Port"
+            }
+            $appUrl = "http://127.0.0.1:$Port/"
+            Write-Host "[onethydev] Ativo em $appUrl (workspace: $launchCwd)" -ForegroundColor Green
+            Write-Host "[onethydev] Monitorando crates/*.rs e Cargo.toml para hot-reload automatico (Ctrl+C para sair)..." -ForegroundColor DarkCyan
+            Open-AppWindow $appUrl
+
+            $lastStamp = Get-CrateStamp
+            while ($true) {
+                Start-Sleep -Milliseconds 800
+                $currentStamp = Get-CrateStamp
+                if ($currentStamp -ne $lastStamp) {
+                    $lastStamp = $currentStamp
+                    Write-Host "[onethydev] Alteracao detectada. Recompilando..." -ForegroundColor Yellow
+                    $rebuild = Build-DebugCli
+                    if ($rebuild.Success) {
+                        if ($srv -and -not $srv.HasExited) {
+                            Stop-Process -Id $srv.Id -Force -ErrorAction SilentlyContinue
+                            Start-Sleep -Milliseconds 200
+                        }
+                        $srv = Start-Process -FilePath $DebugExe -ArgumentList "serve", "--port", "$Port" -WorkingDirectory $launchCwd -PassThru -NoNewWindow
+                        $null = Wait-ServerReady $Port
+                        Write-Host "[onethydev] Recarregado em $($rebuild.Seconds)s (http://127.0.0.1:$Port/)" -ForegroundColor Green
+                    } else {
+                        Write-Host "[onethydev] Erro de compilacao; mantendo servidor anterior ativo." -ForegroundColor Red
+                    }
+                }
+            }
+        } finally {
+            if ($srv -and -not $srv.HasExited) {
+                Stop-Process -Id $srv.Id -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    default {
+        Write-Host "[onethydev] Modo desconhecido: $Mode" -ForegroundColor Red
+        Show-Help
+        exit 1
+    }
+}

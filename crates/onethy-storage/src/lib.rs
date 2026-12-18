@@ -67,12 +67,24 @@ impl From<redb::CommitError> for StorageError {
 pub type Result<T> = std::result::Result<T, StorageError>;
 
 pub fn default_data_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("ONETHY_DATA_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
     dirs::data_local_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("onethycode")
 }
 
 pub fn default_config_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("ONETHY_CONFIG_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
     dirs::config_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("onethycode")
