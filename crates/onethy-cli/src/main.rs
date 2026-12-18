@@ -1,9 +1,11 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use onethy_browser::BrowserManager;
 use onethy_core::{summarize_assistant_text, OnethyEngine};
-use onethy_protocol::{CreateSessionRequest, PermissionMode, PromptRequest};
-use std::net::{IpAddr, SocketAddr};
+use onethy_protocol::{CreateSessionRequest, EffortLevel, PermissionMode, PromptRequest};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::process::Command;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -26,16 +28,38 @@ enum Commands {
         #[arg(long, default_value_t = 4096)]
         port: u16,
     },
+    /// Launch the zero-Electron chromeless OnethyCode Desktop window backed by native Rust server
+    Desktop {
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+    },
     /// Run a single prompt headlessly in a workspace
     Run {
         prompt: String,
         #[arg(long)]
         dir: Option<PathBuf>,
+        #[arg(long)]
+        agent: Option<String>,
         #[arg(long, default_value_t = true)]
         autopilot: bool,
     },
     /// Inspect OnethyCode Rust runtime health and paths
     Doctor,
+    /// List configured and custom markdown agents
+    Agents {
+        #[command(subcommand)]
+        action: AgentAction,
+    },
+    /// Discover workspace and global SKILL.md modules
+    Skills {
+        #[command(subcommand)]
+        action: SkillAction,
+    },
+    /// Inspect native Rust CDP browser integration status
+    Browser {
+        #[command(subcommand)]
+        action: BrowserAction,
+    },
     /// Manage the Global Memory Bank markdown files
     Memory {
         #[command(subcommand)]
@@ -46,6 +70,24 @@ enum Commands {
         #[command(subcommand)]
         action: ConfigAction,
     },
+}
+
+#[derive(Subcommand)]
+enum AgentAction {
+    List,
+}
+
+#[derive(Subcommand)]
+enum SkillAction {
+    List {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum BrowserAction {
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -81,9 +123,31 @@ async fn main() -> Result<()> {
             eprintln!("OnethyCode Rust server listening on http://{addr}");
             onethy_server::serve(engine, addr).await?;
         }
+        Some(Commands::Desktop { port }) => {
+            let (bound, server_task) = onethy_server::spawn_background(
+                engine,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+            )
+            .await?;
+            let url = format!("http://{bound}/");
+            eprintln!("OnethyCode Rust Desktop running at {url}");
+
+            if let Some(browser_bin) = BrowserManager::discover_executable() {
+                let mut child = Command::new(browser_bin)
+                    .arg(format!("--app={url}"))
+                    .arg("--window-size=1320,840")
+                    .spawn()?;
+                let _ = tokio::task::spawn_blocking(move || child.wait()).await;
+                server_task.abort();
+            } else {
+                eprintln!("Edge/Chrome not found automatically; open {url} in your browser.");
+                server_task.await?;
+            }
+        }
         Some(Commands::Run {
             prompt,
             dir,
+            agent,
             autopilot,
         }) => {
             let mode = if autopilot {
@@ -97,6 +161,8 @@ async fn main() -> Result<()> {
                 provider_id: None,
                 model: None,
                 permission_mode: Some(mode),
+                agent_id: agent.clone(),
+                effort: Some(EffortLevel::Medium),
             })?;
             let msgs = engine
                 .run_prompt(
@@ -106,6 +172,8 @@ async fn main() -> Result<()> {
                         provider_id: None,
                         model: None,
                         permission_mode: Some(mode),
+                        agent_id: agent,
+                        effort: None,
                     },
                     None,
                 )
@@ -116,6 +184,7 @@ async fn main() -> Result<()> {
         }
         Some(Commands::Doctor) => {
             let cfg = engine.config();
+            let browser = engine.browser().status().await;
             let report = serde_json::json!({
                 "status": "ok",
                 "runtime": "rust",
@@ -127,11 +196,33 @@ async fn main() -> Result<()> {
                 "default_model": cfg.default_model,
                 "permission_mode": cfg.permission_mode,
                 "tools": engine.tool_definitions().len(),
+                "agents": engine.list_agents()?.len(),
                 "sessions": engine.list_sessions()?.len(),
                 "memory_docs": engine.memory_list()?.len(),
+                "browser": browser,
             });
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
+        Some(Commands::Agents { action }) => match action {
+            AgentAction::List => {
+                println!("{}", serde_json::to_string_pretty(&engine.list_agents()?)?);
+            }
+        },
+        Some(Commands::Skills { action }) => match action {
+            SkillAction::List { dir } => {
+                let cwd = dir.or_else(|| std::env::current_dir().ok());
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&engine.list_skills(cwd.as_deref())?)?
+                );
+            }
+        },
+        Some(Commands::Browser { action }) => match action {
+            BrowserAction::Status => {
+                let status = engine.browser().status().await;
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            }
+        },
         Some(Commands::Memory { action }) => match action {
             MemoryAction::List => {
                 println!("{}", serde_json::to_string_pretty(&engine.memory_list()?)?);

@@ -1,5 +1,8 @@
 use chrono::{DateTime, Utc};
-use onethy_protocol::{MemoryDocument, MemorySummary, Message, OnethyConfig, Session};
+use onethy_protocol::{
+    AgentProfile, CreateAgentRequest, EffortLevel, InstructionDoc, MemoryDocument, MemorySummary,
+    Message, OnethyConfig, Session, SkillSummary,
+};
 use redb::{Database, ReadableTable, TableDefinition};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,7 +20,7 @@ pub enum StorageError {
     Serialization(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("invalid memory document name: {0}")]
+    #[error("invalid identifier: {0}")]
     InvalidMemoryName(String),
     #[error("session not found: {0}")]
     SessionNotFound(String),
@@ -388,6 +391,313 @@ impl ConfigStore {
     }
 }
 
+pub struct CustomizationsStore {
+    root: PathBuf,
+}
+
+impl CustomizationsStore {
+    pub fn new(root: impl AsRef<Path>) -> Self {
+        Self {
+            root: root.as_ref().to_path_buf(),
+        }
+    }
+
+    pub fn open_default() -> Self {
+        Self::new(default_config_dir())
+    }
+
+    pub fn builtin_agents() -> Vec<AgentProfile> {
+        vec![
+            AgentProfile {
+                id: "omni".to_string(),
+                name: "Omni".to_string(),
+                description: "Agente principal completo para codigo, terminal, navegador e memoria.".to_string(),
+                system_prompt: "You are Omni inside OnethyCode (100% pure Rust). Inspect files accurately, execute changes carefully, and verify outputs with tests.".to_string(),
+                default_model: None,
+                effort: EffortLevel::Medium,
+                builtin: true,
+                allowed_tools: None,
+            },
+            AgentProfile {
+                id: "planner".to_string(),
+                name: "Planner".to_string(),
+                description: "Especialista em arquitetura, diagnostico e planos passo a passo antes de editar.".to_string(),
+                system_prompt: "You are Planner inside OnethyCode. Inspect the codebase thoroughly and design crisp, ordered implementation plans without modifying files unless requested.".to_string(),
+                default_model: None,
+                effort: EffortLevel::High,
+                builtin: true,
+                allowed_tools: Some(vec![
+                    "read_file".to_string(),
+                    "list_dir".to_string(),
+                    "glob".to_string(),
+                    "grep".to_string(),
+                    "git_status".to_string(),
+                    "git_diff".to_string(),
+                    "memory_list".to_string(),
+                    "memory_read".to_string(),
+                ]),
+            },
+            AgentProfile {
+                id: "coder".to_string(),
+                name: "Coder".to_string(),
+                description: "Focado em implementacao rapida, refatoracao limpa e execucao de testes.".to_string(),
+                system_prompt: "You are Coder inside OnethyCode. Write clean, idiomatic code and validate every change with tests.".to_string(),
+                default_model: None,
+                effort: EffortLevel::High,
+                builtin: true,
+                allowed_tools: None,
+            },
+            AgentProfile {
+                id: "browser".to_string(),
+                name: "Browser".to_string(),
+                description: "Automacao e inspecao do navegador nativo via CDP sem Electron.".to_string(),
+                system_prompt: "You are Browser inside OnethyCode. Operate the native Rust CDP browser tools (`browser_navigate`, `browser_tabs`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_screenshot`) accurately and verify page state after actions.".to_string(),
+                default_model: None,
+                effort: EffortLevel::Medium,
+                builtin: true,
+                allowed_tools: Some(vec![
+                    "browser_navigate".to_string(),
+                    "browser_tabs".to_string(),
+                    "browser_snapshot".to_string(),
+                    "browser_click".to_string(),
+                    "browser_type".to_string(),
+                    "browser_screenshot".to_string(),
+                    "read_file".to_string(),
+                    "write_file".to_string(),
+                ]),
+            },
+            AgentProfile {
+                id: "reviewer".to_string(),
+                name: "Reviewer".to_string(),
+                description: "Revisao rigorosa de bugs, seguranca e regressao em diffs e arquivos.".to_string(),
+                system_prompt: "You are Reviewer inside OnethyCode. Audit code and git diffs for correctness, security, and maintainability.".to_string(),
+                default_model: None,
+                effort: EffortLevel::High,
+                builtin: true,
+                allowed_tools: Some(vec![
+                    "read_file".to_string(),
+                    "list_dir".to_string(),
+                    "glob".to_string(),
+                    "grep".to_string(),
+                    "git_status".to_string(),
+                    "git_diff".to_string(),
+                ]),
+            },
+        ]
+    }
+
+    pub fn list_agents(&self) -> Result<Vec<AgentProfile>> {
+        let mut agents = Self::builtin_agents();
+        let dir = self.root.join("agents");
+        if !dir.exists() {
+            return Ok(agents);
+        }
+
+        let mut custom = Vec::new();
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_file() || path.extension().and_then(|s| s.to_str()) != Some("md") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let raw = fs::read_to_string(&path)?;
+            custom.push(parse_agent_markdown(stem, &raw));
+        }
+        custom.sort_by(|a, b| a.id.cmp(&b.id));
+        for agent in custom {
+            if let Some(existing) = agents.iter_mut().find(|a| a.id == agent.id) {
+                *existing = agent;
+            } else {
+                agents.push(agent);
+            }
+        }
+        Ok(agents)
+    }
+
+    pub fn save_agent(&self, req: &CreateAgentRequest) -> Result<AgentProfile> {
+        let id = req.id.trim().to_string();
+        if id.is_empty()
+            || !id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+        {
+            return Err(StorageError::InvalidMemoryName(req.id.clone()));
+        }
+        let dir = self.root.join("agents");
+        fs::create_dir_all(&dir)?;
+        let effort = req.effort.unwrap_or(EffortLevel::Medium);
+        let model_line = req
+            .default_model
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+            .map(|m| format!("model: {}\n", m.trim()))
+            .unwrap_or_default();
+        let doc = format!(
+            "---\nname: {}\ndescription: {}\n{model_line}effort: {}\n---\n{}\n",
+            req.name.trim(),
+            req.description.trim(),
+            effort_str(effort),
+            req.system_prompt.trim()
+        );
+        let target = dir.join(format!("{id}.md"));
+        fs::write(target, doc)?;
+        Ok(AgentProfile {
+            id,
+            name: req.name.trim().to_string(),
+            description: req.description.trim().to_string(),
+            system_prompt: req.system_prompt.trim().to_string(),
+            default_model: req.default_model.clone(),
+            effort,
+            builtin: false,
+            allowed_tools: req.allowed_tools.clone(),
+        })
+    }
+
+    pub fn delete_agent(&self, id: &str) -> Result<bool> {
+        if id.is_empty() || !id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') {
+            return Err(StorageError::InvalidMemoryName(id.to_string()));
+        }
+        let target = self.root.join("agents").join(format!("{id}.md"));
+        if !target.exists() {
+            return Ok(false);
+        }
+        fs::remove_file(target)?;
+        Ok(true)
+    }
+
+    pub fn list_skills(&self, workspace_dir: Option<&Path>) -> Result<Vec<SkillSummary>> {
+        let mut results = Vec::new();
+        collect_skills_from(&self.root.join("skills"), "global", &mut results)?;
+        if let Some(ws) = workspace_dir {
+            collect_skills_from(&ws.join(".onethy").join("skills"), "workspace", &mut results)?;
+        }
+        results.sort_by(|a, b| a.name.cmp(&b.name).then(a.source.cmp(&b.source)));
+        Ok(results)
+    }
+
+    pub fn list_instructions(&self, workspace_dir: Option<&Path>) -> Result<Vec<InstructionDoc>> {
+        let mut docs = Vec::new();
+        let global_dir = self.root.join("instructions");
+        if global_dir.exists() {
+            for entry in fs::read_dir(&global_dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("md") {
+                    docs.push(InstructionDoc {
+                        name: entry.file_name().to_string_lossy().to_string(),
+                        path: path.display().to_string(),
+                        content: fs::read_to_string(&path)?,
+                        scope: "global".to_string(),
+                    });
+                }
+            }
+        }
+        if let Some(ws) = workspace_dir {
+            for candidate in ["ONETHY.md", "AGENTS.md"] {
+                let path = ws.join(candidate);
+                if path.is_file() {
+                    docs.push(InstructionDoc {
+                        name: candidate.to_string(),
+                        path: path.display().to_string(),
+                        content: fs::read_to_string(&path)?,
+                        scope: "workspace".to_string(),
+                    });
+                }
+            }
+        }
+        docs.sort_by(|a, b| a.scope.cmp(&b.scope).then(a.name.cmp(&b.name)));
+        Ok(docs)
+    }
+}
+
+fn effort_str(effort: EffortLevel) -> &'static str {
+    match effort {
+        EffortLevel::Low => "low",
+        EffortLevel::Medium => "medium",
+        EffortLevel::High => "high",
+        EffortLevel::Max => "max",
+    }
+}
+
+fn parse_frontmatter(raw: &str) -> (Vec<(String, String)>, String) {
+    let normalized = raw.replace("\r\n", "\n");
+    let Some(rest) = normalized.strip_prefix("---\n") else {
+        return (Vec::new(), normalized);
+    };
+    let Some(end) = rest.find("\n---\n") else {
+        return (Vec::new(), normalized);
+    };
+    let fm = &rest[..end];
+    let body = rest[end + 5..].trim().to_string();
+    let pairs = fm
+        .lines()
+        .filter_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            Some((k.trim().to_lowercase(), v.trim().trim_matches('"').to_string()))
+        })
+        .collect();
+    (pairs, body)
+}
+
+fn parse_agent_markdown(id: &str, raw: &str) -> AgentProfile {
+    let (meta, body) = parse_frontmatter(raw);
+    let find = |key: &str| meta.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+    let effort = match find("effort").as_deref() {
+        Some("low") => EffortLevel::Low,
+        Some("high") => EffortLevel::High,
+        Some("max") => EffortLevel::Max,
+        _ => EffortLevel::Medium,
+    };
+    AgentProfile {
+        id: id.to_string(),
+        name: find("name").unwrap_or_else(|| id.to_string()),
+        description: find("description").unwrap_or_else(|| "Custom markdown agent".to_string()),
+        system_prompt: body,
+        default_model: find("model"),
+        effort,
+        builtin: false,
+        allowed_tools: None,
+    }
+}
+
+fn collect_skills_from(dir: &Path, source: &str, out: &mut Vec<SkillSummary>) -> Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let skill_file = path.join("SKILL.md");
+        if !skill_file.is_file() {
+            continue;
+        }
+        let raw = fs::read_to_string(&skill_file)?;
+        let (meta, _) = parse_frontmatter(&raw);
+        let dir_name = entry.file_name().to_string_lossy().to_string();
+        let name = meta
+            .iter()
+            .find(|(k, _)| k == "name")
+            .map(|(_, v)| v.clone())
+            .unwrap_or(dir_name);
+        let description = meta
+            .iter()
+            .find(|(k, _)| k == "description")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        out.push(SkillSummary {
+            name,
+            description,
+            path: skill_file.display().to_string(),
+            source: source.to_string(),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,6 +721,8 @@ mod tests {
             provider_id: "openai".to_string(),
             model: "gpt-4.1-mini".to_string(),
             permission_mode: PermissionMode::Autopilot,
+            agent_id: Some("omni".to_string()),
+            effort: Some(EffortLevel::Medium),
             created_at: now,
             updated_at: now,
         };
@@ -474,6 +786,49 @@ mod tests {
         let loaded = store.load_or_default().expect("reload");
         assert_eq!(loaded.permission_mode, PermissionMode::Interactive);
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn customizations_store_discovers_agents_skills_and_instructions() {
+        let root = temp_root("custom");
+        let cfg_dir = root.join("cfg");
+        let ws_dir = root.join("ws");
+        fs::create_dir_all(ws_dir.join(".onethy").join("skills").join("rust-audit")).expect("skill dir");
+        fs::write(
+            ws_dir.join(".onethy").join("skills").join("rust-audit").join("SKILL.md"),
+            "---\nname: rust-audit\ndescription: Audit Rust crates\n---\nInstructions",
+        )
+        .expect("skill file");
+        fs::write(ws_dir.join("ONETHY.md"), "Follow strict pure Rust style.").expect("onethy md");
+
+        let store = CustomizationsStore::new(&cfg_dir);
+        let saved = store
+            .save_agent(&CreateAgentRequest {
+                id: "sec_auditor".to_string(),
+                name: "Security Auditor".to_string(),
+                description: "Checks vulnerabilities".to_string(),
+                system_prompt: "Audit carefully.".to_string(),
+                default_model: Some("gpt-4.1".to_string()),
+                effort: Some(EffortLevel::Max),
+                allowed_tools: None,
+            })
+            .expect("save agent");
+        assert_eq!(saved.effort, EffortLevel::Max);
+
+        let agents = store.list_agents().expect("list agents");
+        assert!(agents.iter().any(|a| a.id == "omni" && a.builtin));
+        assert!(agents.iter().any(|a| a.id == "sec_auditor" && !a.builtin));
+
+        let skills = store.list_skills(Some(&ws_dir)).expect("skills");
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "rust-audit");
+
+        let instructions = store.list_instructions(Some(&ws_dir)).expect("instructions");
+        assert_eq!(instructions.len(), 1);
+        assert_eq!(instructions[0].scope, "workspace");
+
+        assert!(store.delete_agent("sec_auditor").expect("delete agent"));
         let _ = fs::remove_dir_all(root);
     }
 }

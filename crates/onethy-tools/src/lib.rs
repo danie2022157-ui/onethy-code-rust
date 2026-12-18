@@ -1,14 +1,16 @@
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use globset::GlobBuilder;
 use ignore::WalkBuilder;
-use onethy_protocol::{PermissionMode, ToolDefinition};
+use onethy_browser::BrowserManager;
+use onethy_protocol::{PermissionDecision, PermissionMode, ToolDefinition};
 use onethy_storage::GlobalMemoryBank;
 use regex::RegexBuilder;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::process::Command;
@@ -31,13 +33,16 @@ pub enum ToolError {
     Execution(String),
 }
 
-pub type ApprovalCallback = Arc<dyn Fn(&str, &Value) -> bool + Send + Sync>;
+pub type ApprovalCallback =
+    Arc<dyn Fn(String, Value) -> BoxFuture<'static, PermissionDecision> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct ToolContext {
     pub workspace_dir: PathBuf,
     pub permission_mode: PermissionMode,
     pub memory_bank: Arc<GlobalMemoryBank>,
+    pub browser: Arc<BrowserManager>,
+    pub always_allowed: Arc<RwLock<BTreeSet<String>>>,
     pub approval: Option<ApprovalCallback>,
 }
 
@@ -80,6 +85,12 @@ impl ToolRegistry {
         registry.register(Arc::new(MemoryListTool));
         registry.register(Arc::new(MemoryReadTool));
         registry.register(Arc::new(MemoryWriteTool));
+        registry.register(Arc::new(BrowserNavigateTool));
+        registry.register(Arc::new(BrowserTabsTool));
+        registry.register(Arc::new(BrowserSnapshotTool));
+        registry.register(Arc::new(BrowserClickTool));
+        registry.register(Arc::new(BrowserTypeTool));
+        registry.register(Arc::new(BrowserScreenshotTool));
         registry
     }
 
@@ -92,6 +103,17 @@ impl ToolRegistry {
         self.tools.values().map(|t| t.definition()).collect()
     }
 
+    pub fn definitions_filtered(&self, allowed: Option<&[String]>) -> Vec<ToolDefinition> {
+        let Some(allowed_list) = allowed else {
+            return self.definitions();
+        };
+        self.tools
+            .values()
+            .map(|t| t.definition())
+            .filter(|def| allowed_list.iter().any(|name| name == &def.name))
+            .collect()
+    }
+
     pub async fn call(&self, name: &str, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
         let tool = self
             .tools
@@ -99,14 +121,27 @@ impl ToolRegistry {
             .ok_or_else(|| ToolError::UnknownTool(name.to_string()))?;
         let def = tool.definition();
 
-        if def.requires_approval && ctx.permission_mode == PermissionMode::Interactive {
-            let allowed = ctx
-                .approval
-                .as_ref()
-                .map(|cb| cb(name, &args))
-                .unwrap_or(false);
-            if !allowed {
-                return Err(ToolError::PermissionDenied(name.to_string()));
+        let is_always_allowed = ctx
+            .always_allowed
+            .read()
+            .map(|set| set.contains(name))
+            .unwrap_or(false);
+
+        if def.requires_approval && ctx.permission_mode == PermissionMode::Interactive && !is_always_allowed {
+            let decision = match &ctx.approval {
+                Some(cb) => cb(name.to_string(), args.clone()).await,
+                None => PermissionDecision::Deny,
+            };
+            match decision {
+                PermissionDecision::AllowOnce => {}
+                PermissionDecision::AllowAlways => {
+                    if let Ok(mut set) = ctx.always_allowed.write() {
+                        set.insert(name.to_string());
+                    }
+                }
+                PermissionDecision::Deny => {
+                    return Err(ToolError::PermissionDenied(name.to_string()));
+                }
             }
         }
 
@@ -138,7 +173,6 @@ fn resolve_workspace_path(workspace: &Path, raw: &str) -> Result<PathBuf, ToolEr
         return Ok(canonical);
     }
 
-    // For new files, verify the nearest existing ancestor resides within the workspace root.
     let mut check = joined.as_path();
     while let Some(parent) = check.parent() {
         if parent.exists() {
@@ -665,6 +699,199 @@ impl Tool for MemoryWriteTool {
     }
 }
 
+struct BrowserNavigateTool;
+
+#[async_trait]
+impl Tool for BrowserNavigateTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "browser_navigate".to_string(),
+            description: "Navigate a native CDP browser tab to a URL (opens Edge/Chrome automatically if needed).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string" },
+                    "tab_id": { "type": "string" }
+                },
+                "required": ["url"]
+            }),
+            requires_approval: false,
+        }
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+        let url = require_str(&args, "url")?;
+        let tab_id = args.get("tab_id").and_then(Value::as_str);
+        let tab = ctx
+            .browser
+            .navigate(url, tab_id)
+            .await
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
+        Ok(ToolExecutionResult {
+            output: serde_json::to_string_pretty(&tab).unwrap_or_default(),
+            is_error: false,
+        })
+    }
+}
+
+struct BrowserTabsTool;
+
+#[async_trait]
+impl Tool for BrowserTabsTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "browser_tabs".to_string(),
+            description: "List open tabs in the native CDP browser.".to_string(),
+            input_schema: json!({ "type": "object", "properties": {} }),
+            requires_approval: false,
+        }
+    }
+
+    async fn execute(&self, _args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+        let tabs = ctx
+            .browser
+            .list_tabs()
+            .await
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
+        Ok(ToolExecutionResult {
+            output: serde_json::to_string_pretty(&tabs).unwrap_or_default(),
+            is_error: false,
+        })
+    }
+}
+
+struct BrowserSnapshotTool;
+
+#[async_trait]
+impl Tool for BrowserSnapshotTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "browser_snapshot".to_string(),
+            description: "Capture interactive DOM elements, page title, and URL from the active CDP tab.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "tab_id": { "type": "string" } }
+            }),
+            requires_approval: false,
+        }
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+        let tab_id = args.get("tab_id").and_then(Value::as_str);
+        let snap = ctx
+            .browser
+            .snapshot(tab_id)
+            .await
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
+        Ok(ToolExecutionResult {
+            output: truncate_output(snap),
+            is_error: false,
+        })
+    }
+}
+
+struct BrowserClickTool;
+
+#[async_trait]
+impl Tool for BrowserClickTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "browser_click".to_string(),
+            description: "Click a CSS selector in the active CDP browser tab.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "selector": { "type": "string" },
+                    "tab_id": { "type": "string" }
+                },
+                "required": ["selector"]
+            }),
+            requires_approval: true,
+        }
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+        let selector = require_str(&args, "selector")?;
+        let tab_id = args.get("tab_id").and_then(Value::as_str);
+        let status = ctx
+            .browser
+            .click(selector, tab_id)
+            .await
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
+        Ok(ToolExecutionResult {
+            output: status.clone(),
+            is_error: status == "not_found",
+        })
+    }
+}
+
+struct BrowserTypeTool;
+
+#[async_trait]
+impl Tool for BrowserTypeTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "browser_type".to_string(),
+            description: "Type text into an input matching a CSS selector in the active CDP browser tab.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "selector": { "type": "string" },
+                    "text": { "type": "string" },
+                    "tab_id": { "type": "string" }
+                },
+                "required": ["selector", "text"]
+            }),
+            requires_approval: true,
+        }
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+        let selector = require_str(&args, "selector")?;
+        let text = require_str(&args, "text")?;
+        let tab_id = args.get("tab_id").and_then(Value::as_str);
+        let status = ctx
+            .browser
+            .type_text(selector, text, tab_id)
+            .await
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
+        Ok(ToolExecutionResult {
+            output: status.clone(),
+            is_error: status == "not_found",
+        })
+    }
+}
+
+struct BrowserScreenshotTool;
+
+#[async_trait]
+impl Tool for BrowserScreenshotTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "browser_screenshot".to_string(),
+            description: "Capture a PNG screenshot of the active CDP browser tab.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "tab_id": { "type": "string" } }
+            }),
+            requires_approval: false,
+        }
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+        let tab_id = args.get("tab_id").and_then(Value::as_str);
+        let path = ctx
+            .browser
+            .screenshot(tab_id)
+            .await
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
+        Ok(ToolExecutionResult {
+            output: format!("Screenshot saved to {}", path.display()),
+            is_error: false,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -678,6 +905,8 @@ mod tests {
             workspace_dir: workspace,
             permission_mode: mode,
             memory_bank: Arc::new(GlobalMemoryBank::new(memory).expect("mem")),
+            browser: Arc::new(BrowserManager::new_default()),
+            always_allowed: Arc::new(RwLock::new(BTreeSet::new())),
             approval: None,
         };
         (root, ctx)
@@ -687,6 +916,7 @@ mod tests {
     async fn file_glob_grep_and_permissions_work() {
         let (root, ctx) = test_ctx(PermissionMode::Autopilot);
         let registry = ToolRegistry::new();
+        assert_eq!(registry.definitions().len(), 18);
 
         let write_res = registry
             .call(
@@ -728,6 +958,18 @@ mod tests {
             .call("write_file", json!({ "path": "blocked.txt", "content": "x" }), &interactive_ctx)
             .await;
         assert!(matches!(denied, Err(ToolError::PermissionDenied(_))));
+
+        let allow_always_ctx = ToolContext {
+            permission_mode: PermissionMode::Interactive,
+            approval: Some(Arc::new(|_, _| Box::pin(async { PermissionDecision::AllowAlways }))),
+            ..ctx.clone()
+        };
+        let allowed = registry
+            .call("write_file", json!({ "path": "allowed.txt", "content": "ok" }), &allow_always_ctx)
+            .await
+            .expect("allowed");
+        assert!(!allowed.is_error);
+        assert!(ctx.always_allowed.read().expect("lock").contains("write_file"));
 
         let escape = registry.call("read_file", json!({ "path": "../../secret.txt" }), &ctx).await;
         assert!(matches!(escape, Err(ToolError::PathOutsideWorkspace(_))));

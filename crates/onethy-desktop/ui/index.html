@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>OnethyCode — Pure Rust</title>
+    <title>OnethyCode — 100% Pure Rust</title>
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
@@ -23,22 +23,80 @@
         <div class="section-label">Memória Global</div>
         <div id="memory-list" class="list memory-list"></div>
         <button id="new-memory-btn" class="btn ghost">+ Nova Memória</button>
+
+        <div class="section-label">Customizações</div>
+        <div class="custom-grid">
+          <button class="btn ghost small" data-custom="agents">Agentes</button>
+          <button class="btn ghost small" data-custom="skills">Skills</button>
+          <button class="btn ghost small" data-custom="instructions">Instruções</button>
+          <button class="btn ghost small" data-custom="mcp">MCPs</button>
+          <button class="btn ghost small" data-custom="hooks">Hooks</button>
+          <button class="btn ghost small" data-custom="tools">Tools</button>
+        </div>
       </aside>
 
       <main class="workspace">
         <header class="topbar">
           <div class="controls">
+            <select id="agent-select" aria-label="Agente"></select>
             <select id="provider-select" aria-label="Provedor"></select>
             <input id="model-input" type="text" placeholder="Modelo" aria-label="Modelo" />
+            <select id="effort-select" aria-label="Esforço">
+              <option value="low">Esforço: Baixo</option>
+              <option value="medium" selected>Esforço: Padrão</option>
+              <option value="high">Esforço: Alto</option>
+              <option value="max">Esforço: Máximo</option>
+            </select>
             <button id="mode-toggle" class="btn mode-autopilot">Autopilot</button>
           </div>
           <div class="status">
             <span id="health-badge" class="badge">Conectando...</span>
-            <button id="tools-btn" class="btn ghost">Tools</button>
+            <button id="terminal-toggle" class="btn ghost">Terminal</button>
+            <button id="browser-toggle" class="btn ghost">Navegador CDP</button>
           </div>
         </header>
 
+        <div id="permission-banner" class="permission-banner hidden">
+          <div id="permission-summary">Ação protegida aguardando aprovação</div>
+          <div class="controls">
+            <button id="perm-once" class="btn primary small">Permitir 1x</button>
+            <button id="perm-always" class="btn small">Sempre Permitir</button>
+            <button id="perm-deny" class="btn danger small">Negar</button>
+          </div>
+        </div>
+
         <section id="messages" class="messages"></section>
+
+        <section id="terminal-drawer" class="drawer hidden">
+          <div class="drawer-head">
+            <strong>Terminal Nativo Rust</strong>
+            <div class="controls">
+              <button id="terminal-new" class="btn small">+ Novo</button>
+              <button id="terminal-close" class="btn ghost small">Fechar</button>
+            </div>
+          </div>
+          <pre id="terminal-output" class="terminal-output"></pre>
+          <div class="terminal-input-row">
+            <input id="terminal-cmd" type="text" placeholder="Comando no shell (Enter para executar)..." />
+          </div>
+        </section>
+
+        <section id="browser-drawer" class="drawer hidden">
+          <div class="drawer-head">
+            <strong>Navegador Nativo CDP (Zero Electron)</strong>
+            <div class="controls">
+              <span id="browser-badge" class="badge">Pronto</span>
+              <button id="browser-snap" class="btn small">Snapshot</button>
+              <button id="browser-shot" class="btn small">Screenshot</button>
+              <button id="browser-close" class="btn ghost small">Fechar</button>
+            </div>
+          </div>
+          <div class="terminal-input-row">
+            <input id="browser-url" type="url" value="https://example.com" placeholder="https://..." />
+            <button id="browser-go" class="btn primary small">Ir</button>
+          </div>
+          <pre id="browser-output" class="terminal-output"></pre>
+        </section>
 
         <footer class="composer">
           <textarea

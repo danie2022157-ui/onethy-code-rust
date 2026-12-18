@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+onethy-browser = { path = "../onethy-browser" }
 onethy-core = { path = "../onethy-core" }
 onethy-protocol = { path = "../onethy-protocol" }
 onethy-server = { path = "../onethy-server" }

@@ -85,6 +85,8 @@ async fn run_loop(
             provider_id: None,
             model: None,
             permission_mode: None,
+            agent_id: None,
+            effort: None,
         })?;
         sessions.push(first);
     }
@@ -245,6 +247,8 @@ async fn run_loop(
                         provider_id: None,
                         model: None,
                         permission_mode: Some(state.permission_mode),
+                        agent_id: None,
+                        effort: None,
                     })?;
                     state.sessions = engine.list_sessions()?;
                     state.selected_idx = state.sessions.iter().position(|s| s.id == created.id).unwrap_or(0);
@@ -289,6 +293,8 @@ async fn run_loop(
                                             provider_id: None,
                                             model: None,
                                             permission_mode: Some(mode),
+                                            agent_id: None,
+                                            effort: None,
                                         },
                                         None,
                                     )

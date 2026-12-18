@@ -8,10 +8,12 @@ license.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
+onethy-browser = { path = "../onethy-browser" }
 onethy-protocol = { path = "../onethy-protocol" }
 onethy-providers = { path = "../onethy-providers" }
 onethy-storage = { path = "../onethy-storage" }
 onethy-tools = { path = "../onethy-tools" }
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
