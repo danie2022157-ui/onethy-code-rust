@@ -696,6 +696,99 @@ mod tests {
             .unwrap();
         assert!(git_sum["data"]["detached"].is_boolean());
 
+        let worktrees: Value = client
+            .get(format!("{base}/api/worktree?projectID=global"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(worktrees.is_array(), "expected worktree list array: {worktrees}");
+
+        let wt_refresh = client
+            .post(format!("{base}/api/worktree/refresh"))
+            .json(&json!({ "projectID": "global" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wt_refresh.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let shells: Value = client
+            .get(format!("{base}/api/config/shell"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(shells.is_array(), "expected shells array: {shells}");
+        assert_eq!(shells[0]["acceptable"], true);
+
+        let plugin_check: Value = client
+            .post(format!("{base}/api/plugin/check"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(plugin_check["data"].is_array(), "expected plugin check array: {plugin_check}");
+
+        let terminals: Value = client
+            .get(format!("{base}/api/experimental/terminals"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(terminals["data"]["ptys"].is_array());
+        assert!(terminals["data"]["shells"].is_array());
+
+        let profiles: Value = client
+            .get(format!("{base}/api/experimental/terminals/profiles"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(profiles["data"].is_array());
+        assert!(profiles["data"][0]["label"].is_string());
+        assert!(profiles["data"][0]["isDefault"].is_boolean());
+
+        let memory_v2: Value = client
+            .get(format!("{base}/api/experimental/memory"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(memory_v2["files"].is_array(), "expected memory files array: {memory_v2}");
+
+        let usage_limits: Value = client
+            .get(format!("{base}/api/experimental/usage/limits"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(usage_limits["data"].is_null(), "expected usage limits null: {usage_limits}");
+
+        let session_stats: Value = client
+            .get(format!("{base}/api/experimental/session/stats"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(session_stats["data"]["sessions"].is_number(), "expected session stats number: {session_stats}");
+
         handle.abort();
         let _ = fs::remove_dir_all(root);
     }

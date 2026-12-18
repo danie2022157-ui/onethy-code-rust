@@ -17,7 +17,6 @@ use onethy_protocol::v2::{
     ProjectTimeV2,
 };
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::fs;
 use std::path::{Path as FsPath, PathBuf};
@@ -37,7 +36,7 @@ pub fn v2_router() -> Router<AppState> {
         .route("/api/project", get(project_list))
         .route("/api/project/:id", patch(project_update))
         .route("/api/worktree", get(worktree_list).post(worktree_create).delete(worktree_remove))
-        .route("/api/worktree/refresh", post(worktree_list))
+        .route("/api/worktree/refresh", post(no_content))
         .route("/api/config", get(config_v2_get).put(crate::put_config))
         .route("/api/config/shell", get(config_shells))
         .route("/api/experimental/config", patch(no_content))
@@ -163,7 +162,7 @@ pub fn v2_router() -> Router<AppState> {
         .route("/api/pty/:id", get(pty_get).put(pty_update).delete(pty_delete))
         .route("/api/pty/:id/connect-token", post(pty_connect_token))
         .route("/api/pty/:id/connect", get(pty_connect_ws))
-        .route("/api/experimental/terminals", get(pty_list))
+        .route("/api/experimental/terminals", get(terminals_inventory))
         .route("/api/experimental/terminals/profiles", get(terminal_profiles))
         .route("/api/shell", get(empty_loc_list))
         // Schedules (Automations), Memory, Usage, WebSearch, Voice
@@ -172,7 +171,7 @@ pub fn v2_router() -> Router<AppState> {
         .route("/api/experimental/schedule/:id/pause", post(schedule_pause))
         .route("/api/experimental/schedule/:id/resume", post(schedule_resume))
         .route("/api/experimental/memory", get(memory_v2_get).put(memory_v2_put))
-        .route("/api/experimental/usage/limits", get(empty_loc_list))
+        .route("/api/experimental/usage/limits", get(empty_loc_null))
         .route("/api/websearch/provider", get(websearch_providers))
         .route("/api/websearch", post(websearch_run))
         .route("/api/experimental/voice/models", get(empty_data_list))
@@ -239,6 +238,11 @@ async fn no_content() -> StatusCode {
 async fn empty_loc_list(headers: HeaderMap, RawQuery(q): RawQuery) -> impl IntoResponse {
     let dir = extract_directory(&headers, q.as_deref());
     loc_env(&dir, Vec::<Value>::new())
+}
+
+async fn empty_loc_null(headers: HeaderMap, RawQuery(q): RawQuery) -> impl IntoResponse {
+    let dir = extract_directory(&headers, q.as_deref());
+    loc_env(&dir, Value::Null)
 }
 
 async fn empty_data_list() -> impl IntoResponse {
@@ -346,9 +350,31 @@ async fn project_update(
     (StatusCode::NOT_FOUND, Json(json!({ "error": "project not found" }))).into_response()
 }
 
-async fn worktree_list(headers: HeaderMap, RawQuery(q): RawQuery) -> impl IntoResponse {
+async fn worktree_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+) -> impl IntoResponse {
     let dir = extract_directory(&headers, q.as_deref());
-    loc_env(&dir, Vec::<Value>::new())
+    let params = parse_query_params(q.as_deref());
+    let project_id = query_param(&params, "projectID");
+    let mut items: Vec<Value> = Vec::new();
+    if let Some(pid) = project_id {
+        if let Some(project) = state
+            .engine
+            .projects_v2(&dir)
+            .into_iter()
+            .find(|p| p.id == pid)
+        {
+            items.push(json!({ "directory": project.canonical }));
+            for sandbox in project.sandboxes {
+                if !sandbox.eq_ignore_ascii_case(&project.canonical) {
+                    items.push(json!({ "directory": sandbox, "strategy": "git" }));
+                }
+            }
+        }
+    }
+    Json(items)
 }
 
 async fn worktree_create(
@@ -364,10 +390,7 @@ async fn worktree_create(
         &["worktree".into(), "add".into(), wt_dir.to_string_lossy().into()],
     )
     .await;
-    loc_env(
-        &dir,
-        json!({ "name": name, "branch": name, "directory": wt_dir.to_string_lossy() }),
-    )
+    Json(json!({ "directory": wt_dir.to_string_lossy() }))
 }
 
 async fn worktree_remove(
@@ -390,14 +413,16 @@ async fn config_v2_get() -> impl IntoResponse {
     Json(Vec::<Value>::new())
 }
 
-async fn config_shells(headers: HeaderMap, RawQuery(q): RawQuery) -> impl IntoResponse {
-    let dir = extract_directory(&headers, q.as_deref());
+async fn config_shells() -> impl IntoResponse {
     let shells = if cfg!(windows) {
-        vec![json!({ "name": "PowerShell", "path": "powershell.exe" })]
+        vec![
+            json!({ "name": "PowerShell", "path": "powershell.exe", "acceptable": true }),
+            json!({ "name": "Command Prompt", "path": "cmd.exe", "acceptable": true }),
+        ]
     } else {
-        vec![json!({ "name": "sh", "path": "/bin/sh" })]
+        vec![json!({ "name": "sh", "path": "/bin/sh", "acceptable": true })]
     };
-    loc_env(&dir, shells)
+    Json(shells)
 }
 
 async fn provider_list(
@@ -578,7 +603,7 @@ async fn plugin_list(
 
 async fn plugin_check(headers: HeaderMap, RawQuery(q): RawQuery) -> impl IntoResponse {
     let dir = extract_directory(&headers, q.as_deref());
-    loc_env(&dir, json!({ "updates": [] }))
+    loc_env(&dir, Vec::<Value>::new())
 }
 
 async fn mcp_list(
@@ -632,22 +657,16 @@ async fn session_active(State(state): State<AppState>) -> impl IntoResponse {
     })
 }
 
-async fn session_stats(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    RawQuery(q): RawQuery,
-) -> impl IntoResponse {
-    let dir = extract_directory(&headers, q.as_deref());
+async fn session_stats(State(state): State<AppState>) -> impl IntoResponse {
     let sessions = state.engine.list_sessions_v2(None, None, None, 500).unwrap_or_default();
     let total_cost: f64 = sessions.iter().map(|s| s.cost).sum();
-    loc_env(
-        &dir,
-        json!({
+    Json(DataEnvelope {
+        data: json!({
             "sessions": sessions.len(),
             "totalCost": total_cost,
             "tools": {}
         }),
-    )
+    })
 }
 
 async fn session_get(
@@ -1388,14 +1407,36 @@ async fn handle_pty_ws(mut socket: WebSocket, state: AppState, id: String, curso
     }
 }
 
+async fn terminals_inventory(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+) -> impl IntoResponse {
+    let dir = extract_directory(&headers, q.as_deref());
+    let ptys: Vec<Value> = state
+        .engine
+        .pty()
+        .list()
+        .into_iter()
+        .map(|p| json!({ "location": { "directory": dir }, "info": p }))
+        .collect();
+    Json(DataEnvelope {
+        data: json!({
+            "ptys": ptys,
+            "persistentPtys": [],
+            "shells": []
+        }),
+    })
+}
+
 async fn terminal_profiles() -> impl IntoResponse {
     let profiles = if cfg!(windows) {
         vec![
-            json!({ "id": "powershell", "name": "PowerShell", "command": "powershell.exe" }),
-            json!({ "id": "cmd", "name": "Command Prompt", "command": "cmd.exe" }),
+            json!({ "id": "powershell", "label": "PowerShell", "command": "powershell.exe", "args": [], "isDefault": true }),
+            json!({ "id": "cmd", "label": "Command Prompt", "command": "cmd.exe", "args": [], "isDefault": false }),
         ]
     } else {
-        vec![json!({ "id": "sh", "name": "Shell", "command": "/bin/sh" })]
+        vec![json!({ "id": "sh", "label": "Shell", "command": "/bin/sh", "args": [], "isDefault": true })]
     };
     Json(DataEnvelope { data: profiles })
 }
@@ -1453,20 +1494,22 @@ async fn schedule_get(
     }
 }
 
-async fn schedule_pause(State(state): State<AppState>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
+async fn schedule_pause(State(state): State<AppState>, Path(id): Path<String>) -> Result<Response, ApiError> {
     if let Some(mut s) = state.engine.list_schedules_v2(None).into_iter().find(|s| s.id == id) {
         s.status = "paused".to_string();
         state.engine.store.put_schedule(&s)?;
+        return Ok(Json(DataEnvelope { data: s }).into_response());
     }
-    Ok(StatusCode::NO_CONTENT)
+    Ok((StatusCode::NOT_FOUND, Json(json!({ "error": "schedule not found" }))).into_response())
 }
 
-async fn schedule_resume(State(state): State<AppState>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
+async fn schedule_resume(State(state): State<AppState>, Path(id): Path<String>) -> Result<Response, ApiError> {
     if let Some(mut s) = state.engine.list_schedules_v2(None).into_iter().find(|s| s.id == id) {
         s.status = "active".to_string();
         state.engine.store.put_schedule(&s)?;
+        return Ok(Json(DataEnvelope { data: s }).into_response());
     }
-    Ok(StatusCode::NO_CONTENT)
+    Ok((StatusCode::NOT_FOUND, Json(json!({ "error": "schedule not found" }))).into_response())
 }
 
 async fn schedule_delete(State(state): State<AppState>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
@@ -1476,23 +1519,41 @@ async fn schedule_delete(State(state): State<AppState>, Path(id): Path<String>) 
 
 async fn memory_v2_get(State(state): State<AppState>) -> impl IntoResponse {
     let docs = state.engine.memory_list().unwrap_or_default();
-    let mut files: BTreeMap<String, String> = BTreeMap::new();
+    let mut files: Vec<Value> = Vec::new();
     for d in docs {
         if let Ok(Some(full)) = state.engine.memory_read(&d.name) {
-            files.insert(d.name, full.content);
+            files.push(json!({
+                "id": d.name,
+                "name": d.name,
+                "exists": true,
+                "content": full.content,
+            }));
         }
     }
-    Json(DataEnvelope { data: files })
+    Json(json!({ "files": files }))
 }
 
 async fn memory_v2_put(
     State(state): State<AppState>,
-    Json(body): Json<HashMap<String, String>>,
-) -> Result<StatusCode, ApiError> {
-    for (name, content) in body {
-        let _ = state.engine.memory_write(&name, &content)?;
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    if let (Some(name), Some(content)) = (
+        body.get("name").and_then(Value::as_str),
+        body.get("content").and_then(Value::as_str),
+    ) {
+        let _ = state.engine.memory_write(name, content)?;
+        return Ok(Json(json!({ "name": name, "exists": true })));
     }
-    Ok(StatusCode::NO_CONTENT)
+    let mut last_name = String::new();
+    if let Some(map) = body.as_object() {
+        for (name, val) in map {
+            if let Some(content) = val.as_str() {
+                let _ = state.engine.memory_write(name, content)?;
+                last_name = name.clone();
+            }
+        }
+    }
+    Ok(Json(json!({ "name": last_name, "exists": true })))
 }
 
 async fn websearch_providers(headers: HeaderMap, RawQuery(q): RawQuery) -> impl IntoResponse {
