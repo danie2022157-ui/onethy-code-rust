@@ -1,0 +1,20 @@
+[package]
+name = "onethy-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+onethy-protocol = { path = "../onethy-protocol" }
+onethy-providers = { path = "../onethy-providers" }
+onethy-storage = { path = "../onethy-storage" }
+onethy-tools = { path = "../onethy-tools" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

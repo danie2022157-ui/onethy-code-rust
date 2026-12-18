@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>OnethyCode — Pure Rust</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div id="app">
+      <aside class="sidebar">
+        <div class="brand">
+          <span class="dot"></span>
+          <span>OnethyCode</span>
+          <span class="pill">RUST</span>
+        </div>
+
+        <button id="new-session-btn" class="btn primary">+ Nova Sessão</button>
+
+        <div class="section-label">Sessões</div>
+        <div id="sessions-list" class="list"></div>
+
+        <div class="section-label">Memória Global</div>
+        <div id="memory-list" class="list memory-list"></div>
+        <button id="new-memory-btn" class="btn ghost">+ Nova Memória</button>
+      </aside>
+
+      <main class="workspace">
+        <header class="topbar">
+          <div class="controls">
+            <select id="provider-select" aria-label="Provedor"></select>
+            <input id="model-input" type="text" placeholder="Modelo" aria-label="Modelo" />
+            <button id="mode-toggle" class="btn mode-autopilot">Autopilot</button>
+          </div>
+          <div class="status">
+            <span id="health-badge" class="badge">Conectando...</span>
+            <button id="tools-btn" class="btn ghost">Tools</button>
+          </div>
+        </header>
+
+        <section id="messages" class="messages"></section>
+
+        <footer class="composer">
+          <textarea
+            id="prompt-input"
+            rows="3"
+            placeholder="Digite seu comando para o agente Rust nativo (Ctrl+Enter para enviar)..."
+          ></textarea>
+          <button id="send-btn" class="btn primary">Enviar</button>
+        </footer>
+      </main>
+    </div>
+
+    <dialog id="modal">
+      <div class="modal-card">
+        <div class="modal-head">
+          <strong id="modal-title">Detalhes</strong>
+          <button id="modal-close" class="btn ghost">Fechar</button>
+        </div>
+        <div id="modal-body" class="modal-body"></div>
+      </div>
+    </dialog>
+
+    <script src="/app.js"></script>
+  </body>
+</html>

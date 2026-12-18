@@ -1,0 +1,23 @@
+[package]
+name = "onethy-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+futures-util.workspace = true
+onethy-core = { path = "../onethy-core" }
+onethy-protocol = { path = "../onethy-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+uuid.workspace = true
+onethy-storage = { path = "../onethy-storage" }

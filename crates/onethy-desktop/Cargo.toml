@@ -1,0 +1,17 @@
+[package]
+name = "onethy-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native OnethyCode Desktop shell powered by Tauri v2 (WebView2, zero Electron)"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+onethy-core = { path = "../onethy-core" }
+onethy-server = { path = "../onethy-server" }
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = [] }
+tokio.workspace = true

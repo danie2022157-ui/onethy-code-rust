@@ -1,0 +1,237 @@
+(() => {
+  let apiBase = "";
+  let currentSessionId = null;
+  let permissionMode = "autopilot";
+  let providers = [];
+  let streamingText = "";
+
+  const els = {
+    sessions: document.getElementById("sessions-list"),
+    memories: document.getElementById("memory-list"),
+    messages: document.getElementById("messages"),
+    providerSelect: document.getElementById("provider-select"),
+    modelInput: document.getElementById("model-input"),
+    modeToggle: document.getElementById("mode-toggle"),
+    healthBadge: document.getElementById("health-badge"),
+    promptInput: document.getElementById("prompt-input"),
+    sendBtn: document.getElementById("send-btn"),
+    newSessionBtn: document.getElementById("new-session-btn"),
+    newMemoryBtn: document.getElementById("new-memory-btn"),
+    toolsBtn: document.getElementById("tools-btn"),
+    modal: document.getElementById("modal"),
+    modalTitle: document.getElementById("modal-title"),
+    modalBody: document.getElementById("modal-body"),
+    modalClose: document.getElementById("modal-close"),
+  };
+
+  async function resolveApiBase() {
+    if (window.__TAURI__?.core?.invoke) {
+      apiBase = await window.__TAURI__.core.invoke("get_server_url");
+    } else {
+      apiBase = window.location.origin;
+    }
+  }
+
+  async function api(path, options) {
+    const res = await fetch(`${apiBase}${path}`, {
+      headers: { "Content-Type": "application/json" },
+      ...options,
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    if (res.status === 204) return null;
+    return res.json();
+  }
+
+  function renderMode() {
+    const isAuto = permissionMode === "autopilot";
+    els.modeToggle.textContent = isAuto ? "Autopilot" : "Interativo";
+    els.modeToggle.className = `btn ${isAuto ? "mode-autopilot" : "mode-interactive"}`;
+  }
+
+  async function loadProviders() {
+    providers = await api("/api/providers");
+    const cfg = await api("/api/config");
+    permissionMode = cfg.permission_mode || "autopilot";
+    renderMode();
+
+    els.providerSelect.innerHTML = "";
+    for (const p of providers) {
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      opt.textContent = `${p.label}`;
+      if (p.id === cfg.default_provider) opt.selected = true;
+      els.providerSelect.appendChild(opt);
+    }
+    els.modelInput.value = cfg.default_model || "";
+  }
+
+  async function loadSessions() {
+    const list = await api("/api/sessions");
+    if (list.length === 0) {
+      const created = await api("/api/sessions", { method: "POST", body: "{}" });
+      currentSessionId = created.id;
+      return loadSessions();
+    }
+    if (!currentSessionId || !list.some((s) => s.id === currentSessionId)) {
+      currentSessionId = list[0].id;
+    }
+    els.sessions.innerHTML = "";
+    for (const s of list) {
+      const btn = document.createElement("button");
+      btn.className = `list-item ${s.id === currentSessionId ? "active" : ""}`;
+      btn.textContent = s.title || s.id;
+      btn.onclick = () => {
+        currentSessionId = s.id;
+        streamingText = "";
+        void loadSessions();
+        void loadMessages();
+      };
+      els.sessions.appendChild(btn);
+    }
+  }
+
+  async function loadMessages() {
+    if (!currentSessionId) return;
+    const msgs = await api(`/api/sessions/${currentSessionId}/messages`);
+    els.messages.innerHTML = "";
+    for (const m of msgs) {
+      const div = document.createElement("div");
+      div.className = `msg ${m.role}`;
+      const lines = (m.parts || []).map((p) => {
+        if (p.type === "text") return p.text;
+        if (p.type === "reasoning") return `[Pensamento]\n${p.text}`;
+        if (p.type === "tool_use") return `[Tool -> ${p.name}] ${JSON.stringify(p.input)}`;
+        if (p.type === "tool_result") return `[Tool <- ${p.name}] ${p.output}`;
+        return "";
+      });
+      div.textContent = lines.filter(Boolean).join("\n\n");
+      if (div.textContent) els.messages.appendChild(div);
+    }
+    if (streamingText) {
+      const live = document.createElement("div");
+      live.className = "msg assistant";
+      live.textContent = streamingText;
+      els.messages.appendChild(live);
+    }
+    els.messages.scrollTop = els.messages.scrollHeight;
+  }
+
+  async function loadMemory() {
+    const items = await api("/api/memory");
+    els.memories.innerHTML = "";
+    for (const item of items) {
+      const btn = document.createElement("button");
+      btn.className = "list-item";
+      btn.textContent = item.name;
+      btn.onclick = async () => {
+        const doc = await api(`/api/memory/${encodeURIComponent(item.name)}`);
+        openMemoryEditor(doc.name, doc.content);
+      };
+      els.memories.appendChild(btn);
+    }
+  }
+
+  function openMemoryEditor(name, content) {
+    els.modalTitle.textContent = `Memória: ${name}`;
+    els.modalBody.innerHTML = "";
+    const area = document.createElement("textarea");
+    area.rows = 12;
+    area.value = content;
+    const saveBtn = document.createElement("button");
+    saveBtn.className = "btn primary";
+    saveBtn.textContent = "Salvar";
+    saveBtn.onclick = async () => {
+      await api(`/api/memory/${encodeURIComponent(name)}`, {
+        method: "PUT",
+        body: JSON.stringify({ content: area.value }),
+      });
+      els.modal.close();
+      await loadMemory();
+    };
+    els.modalBody.append(area, saveBtn);
+    els.modal.showModal();
+  }
+
+  async function sendPrompt() {
+    const text = els.promptInput.value.trim();
+    if (!text || !currentSessionId) return;
+    els.promptInput.value = "";
+    streamingText = "";
+    await api(`/api/sessions/${currentSessionId}/prompt`, {
+      method: "POST",
+      body: JSON.stringify({
+        prompt: text,
+        provider_id: els.providerSelect.value,
+        model: els.modelInput.value.trim() || undefined,
+        permission_mode: permissionMode,
+      }),
+    });
+  }
+
+  function connectEvents() {
+    const events = new EventSource(`${apiBase}/api/events`);
+    events.onmessage = (ev) => {
+      const payload = JSON.parse(ev.data);
+      if (payload.event === "text_delta" && payload.data.session_id === currentSessionId) {
+        streamingText += payload.data.delta;
+        void loadMessages();
+      } else if (payload.event === "message_appended" && payload.data.message.session_id === currentSessionId) {
+        streamingText = "";
+        void loadMessages();
+      } else if (payload.event === "run_finished") {
+        streamingText = "";
+        void loadSessions();
+        void loadMessages();
+      } else if (payload.event === "run_error") {
+        streamingText = `[Erro] ${payload.data.error}`;
+        void loadMessages();
+      }
+    };
+  }
+
+  async function boot() {
+    await resolveApiBase();
+    const h = await api("/api/health");
+    els.healthBadge.textContent = `Rust v${h.version}`;
+    await Promise.all([loadProviders(), loadSessions(), loadMemory()]);
+    await loadMessages();
+    connectEvents();
+  }
+
+  els.sendBtn.onclick = () => void sendPrompt();
+  els.promptInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && e.ctrlKey) {
+      e.preventDefault();
+      void sendPrompt();
+    }
+  });
+  els.providerSelect.onchange = () => {
+    const selected = providers.find((p) => p.id === els.providerSelect.value);
+    if (selected) els.modelInput.value = selected.default_model;
+  };
+  els.modeToggle.onclick = () => {
+    permissionMode = permissionMode === "autopilot" ? "interactive" : "autopilot";
+    renderMode();
+  };
+  els.newSessionBtn.onclick = async () => {
+    const created = await api("/api/sessions", { method: "POST", body: "{}" });
+    currentSessionId = created.id;
+    await loadSessions();
+    await loadMessages();
+  };
+  els.newMemoryBtn.onclick = () => {
+    const name = window.prompt("Nome do documento (.md):");
+    if (name) openMemoryEditor(name, "# Nova Nota\n");
+  };
+  els.toolsBtn.onclick = async () => {
+    const tools = await api("/api/tools");
+    els.modalTitle.textContent = `Ferramentas Nativas Rust (${tools.length})`;
+    els.modalBody.innerHTML = `<pre>${tools.map((t) => `${t.name} — ${t.description}`).join("\n")}</pre>`;
+    els.modal.showModal();
+  };
+  els.modalClose.onclick = () => els.modal.close();
+
+  void boot();
+})();

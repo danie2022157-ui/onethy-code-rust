@@ -1,0 +1,7 @@
+target/
+crates/onethy-desktop/target/
+crates/onethy-desktop/gen/
+**/*.rs.bk
+*.pdb
+.DS_Store
+Thumbs.db

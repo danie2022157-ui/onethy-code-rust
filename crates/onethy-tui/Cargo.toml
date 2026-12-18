@@ -1,0 +1,13 @@
+[package]
+name = "onethy-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+crossterm.workspace = true
+onethy-core = { path = "../onethy-core" }
+onethy-protocol = { path = "../onethy-protocol" }
+ratatui.workspace = true
+tokio.workspace = true
