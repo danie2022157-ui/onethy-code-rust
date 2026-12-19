@@ -608,8 +608,11 @@ async fn integration_connect_key(
     let key = body
         .get("key")
         .or_else(|| body.get("apiKey"))
+        .or_else(|| body.pointer("/value/key"))
+        .or_else(|| body.get("token"))
         .and_then(Value::as_str)
         .unwrap_or_default()
+        .trim()
         .to_string();
     let label = body.get("label").and_then(Value::as_str).map(ToString::to_string);
     let entry = state.engine.connect_integration_key(&id, key, label)?;
@@ -663,6 +666,8 @@ async fn credential_activate(
         return Ok(StatusCode::NOT_FOUND);
     }
     state.engine.emit_v2("credential.updated", None, json!({}));
+    state.engine.emit_v2("provider.updated", None, json!({}));
+    state.engine.emit_v2("model.updated", None, json!({}));
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -672,6 +677,8 @@ async fn credential_delete(
 ) -> Result<StatusCode, ApiError> {
     let _ = state.engine.store.delete_credential(&id)?;
     state.engine.emit_v2("credential.updated", None, json!({}));
+    state.engine.emit_v2("provider.updated", None, json!({}));
+    state.engine.emit_v2("model.updated", None, json!({}));
     Ok(StatusCode::NO_CONTENT)
 }
 

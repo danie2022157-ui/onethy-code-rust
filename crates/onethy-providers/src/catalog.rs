@@ -335,6 +335,24 @@ impl ModelsCatalog {
                         "api": { "generate-content": { "base_url": "https://generativelanguage.googleapis.com/v1beta" } }
                     }
                 }
+            },
+            "openrouter": {
+                "name": "OpenRouter",
+                "env": ["OPENROUTER_API_KEY"],
+                "models": {
+                    "openrouter/free": {
+                        "id": "openrouter/free",
+                        "type": "chat",
+                        "name": "OpenRouter Free Router",
+                        "family": "openrouter",
+                        "release_date": "2025-06-01",
+                        "modalities": { "input": ["text"], "output": ["text"] },
+                        "capabilities": { "tools": { "supported": true }, "temperature": true },
+                        "limit": { "context": 128000, "output": 16384 },
+                        "cost": { "text": { "input": { "price": 0 }, "output": { "price": 0 } } },
+                        "api": { "chat-completions": { "base_url": "https://openrouter.ai/api/v1", "compatibility": { "reasoning_field": "reasoning" } } }
+                    }
+                }
             }
         });
         Self::from_json_str(&fallback.to_string()).unwrap_or(Self {
@@ -536,6 +554,17 @@ impl ModelsCatalog {
                 }
             })
             .collect()
+    }
+
+    pub fn model_supports_tools(&self, provider_id: &str, model_id: &str) -> bool {
+        let Some(rec) = self.providers.get(provider_id) else {
+            return true;
+        };
+        rec.models
+            .iter()
+            .find(|m| m.id == model_id)
+            .map(|m| m.capabilities.tools)
+            .unwrap_or(true)
     }
 
     pub fn resolve_route(&self, provider_id: &str, model_id: &str) -> Option<ModelRoute> {
@@ -840,6 +869,12 @@ fn resolve_api_route(
             "@opencode/ai/providers/google".to_string(),
             None,
         ),
+        "openrouter" => (
+            ProviderKind::OpenAiCompatible,
+            "https://openrouter.ai/api/v1".to_string(),
+            "@opencode/ai/providers/openrouter".to_string(),
+            Some("reasoning".to_string()),
+        ),
         _ => (
             ProviderKind::OpenAiCompatible,
             "https://api.openai.com/v1".to_string(),
@@ -943,5 +978,49 @@ mod tests {
         let route = catalog.resolve_route("opencode", "big-pickle").unwrap();
         assert_eq!(route.default_api_key.as_deref(), Some("public"));
         assert_eq!(route.base_url, "https://opencode.ai/inference/openai/v1");
+    }
+
+    #[test]
+    fn openrouter_fallback_route_and_tool_capability_helper() {
+        let catalog = ModelsCatalog::builtin_fallback();
+        let mut saved = HashMap::new();
+        saved.insert("openrouter".to_string(), "sk-or-test".to_string());
+
+        let providers = catalog.available_providers(&saved, &[]);
+        assert!(providers.iter().any(|p| p.id == "openrouter"));
+
+        let models = catalog.available_models(Some("chat"), &saved, &[]);
+        assert!(models
+            .iter()
+            .any(|m| m.provider_id == "openrouter" && m.id == "openrouter/free"));
+
+        let route = catalog.resolve_route("openrouter", "openrouter/free").unwrap();
+        assert_eq!(route.base_url, "https://openrouter.ai/api/v1");
+        assert_eq!(route.reasoning_field.as_deref(), Some("reasoning"));
+
+        let (kind, base, pkg, reasoning) = resolve_api_route("openrouter", None);
+        assert_eq!(kind, ProviderKind::OpenAiCompatible);
+        assert_eq!(base, "https://openrouter.ai/api/v1");
+        assert_eq!(pkg, "@opencode/ai/providers/openrouter");
+        assert_eq!(reasoning.as_deref(), Some("reasoning"));
+
+        let no_tools_json = json!({
+            "openrouter": {
+                "name": "OpenRouter",
+                "env": ["OPENROUTER_API_KEY"],
+                "models": {
+                    "test/no-tools:free": {
+                        "id": "test/no-tools:free",
+                        "type": "chat",
+                        "name": "No Tools Free",
+                        "capabilities": { "tools": { "supported": false } },
+                        "cost": { "text": { "input": { "price": 0 }, "output": { "price": 0 } } }
+                    }
+                }
+            }
+        });
+        let parsed = ModelsCatalog::from_json_str(&no_tools_json.to_string()).unwrap();
+        assert!(!parsed.model_supports_tools("openrouter", "test/no-tools:free"));
+        assert!(parsed.model_supports_tools("openrouter", "unknown/model"));
     }
 }

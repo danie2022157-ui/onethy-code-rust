@@ -152,7 +152,12 @@ pub fn build_openai_payload(request: &CompletionRequest) -> Value {
                         | ContentPart::ToolResult { .. } => {}
                     }
                 }
-                let mut entry = json!({ "role": "assistant", "content": text });
+                let content = if !tool_calls.is_empty() && text.is_empty() {
+                    Value::Null
+                } else {
+                    Value::String(text)
+                };
+                let mut entry = json!({ "role": "assistant", "content": content });
                 if !tool_calls.is_empty() {
                     entry["tool_calls"] = Value::Array(tool_calls);
                 }
@@ -336,6 +341,86 @@ pub fn build_gemini_payload(request: &CompletionRequest) -> Value {
     payload
 }
 
+fn provider_extra_headers(provider_id: &str, base_url: &str) -> Vec<(&'static str, &'static str)> {
+    let mut headers = Vec::new();
+    let base_lower = base_url.to_ascii_lowercase();
+    let id_lower = provider_id.to_ascii_lowercase();
+
+    if id_lower == "opencode" || base_lower.contains("opencode.ai") {
+        headers.push(("User-Agent", "opencode/latest/1.4.0/desktop"));
+        headers.push(("x-opencode-client", "desktop"));
+    } else {
+        headers.push(("User-Agent", "OnethyCode/2.3.0 (Rust)"));
+    }
+
+    let needs_attribution = matches!(
+        id_lower.as_str(),
+        "openrouter" | "nvidia" | "kilo" | "llmgateway" | "zenmux"
+    ) || base_lower.contains("openrouter.ai");
+    if needs_attribution {
+        headers.push(("HTTP-Referer", "https://onethycode.dev/"));
+        headers.push(("X-Title", "OnethyCode"));
+    }
+    headers
+}
+
+fn extract_openai_reasoning(delta: &Value) -> Option<String> {
+    if let Some(reasoning) = delta
+        .get("reasoning_content")
+        .or_else(|| delta.get("reasoning"))
+        .and_then(Value::as_str)
+    {
+        if !reasoning.is_empty() {
+            return Some(reasoning.to_string());
+        }
+    }
+    if let Some(details) = delta.get("reasoning_details").and_then(Value::as_array) {
+        let mut combined = String::new();
+        for item in details {
+            if item.get("type").and_then(Value::as_str) == Some("reasoning.text") {
+                if let Some(text) = item.get("text").and_then(Value::as_str) {
+                    combined.push_str(text);
+                }
+            }
+        }
+        if !combined.is_empty() {
+            return Some(combined);
+        }
+    }
+    None
+}
+
+fn extract_sse_error(val: &Value) -> Option<ProviderError> {
+    let err = val.get("error")?;
+    let (status, body) = match err {
+        Value::String(msg) => (502, msg.clone()),
+        Value::Object(map) => {
+            let status = map
+                .get("code")
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                })
+                .and_then(|code| u16::try_from(code).ok())
+                .unwrap_or(502);
+            let raw = map
+                .get("metadata")
+                .and_then(|m| m.get("raw"))
+                .and_then(Value::as_str);
+            let msg = map.get("message").and_then(Value::as_str);
+            let body = match (msg, raw) {
+                (Some(m), Some(r)) if !r.is_empty() && !m.contains(r) => format!("{m} ({r})"),
+                (Some(m), _) => m.to_string(),
+                (None, Some(r)) => r.to_string(),
+                (None, None) => err.to_string(),
+            };
+            (status, body)
+        }
+        other => (502, other.to_string()),
+    };
+    Some(ProviderError::Api { status, body })
+}
+
 #[derive(Default)]
 struct OpenAiToolAccumulator {
     id: String,
@@ -376,14 +461,8 @@ pub fn parse_openai_sse_lines(lines: &[&str]) -> Vec<StreamDelta> {
                     deltas.push(StreamDelta::TextDelta(text.to_string()));
                 }
             }
-            if let Some(reasoning) = delta
-                .get("reasoning_content")
-                .or_else(|| delta.get("reasoning"))
-                .and_then(Value::as_str)
-            {
-                if !reasoning.is_empty() {
-                    deltas.push(StreamDelta::ReasoningDelta(reasoning.to_string()));
-                }
+            if let Some(reasoning) = extract_openai_reasoning(delta) {
+                deltas.push(StreamDelta::ReasoningDelta(reasoning));
             }
             if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                 for call in calls {
@@ -440,12 +519,16 @@ impl LlmProvider for ConfiguredProvider {
         let api_key = self.resolve_api_key()?;
         let base = self.config.base_url.trim_end_matches('/');
 
+        let extra_headers = provider_extra_headers(&self.config.id, base);
         let resp = match self.config.kind {
             ProviderKind::OpenAiCompatible => {
                 let mut builder = self
                     .client
                     .post(format!("{base}/chat/completions"))
                     .json(&build_openai_payload(&request));
+                for (name, val) in &extra_headers {
+                    builder = builder.header(*name, *val);
+                }
                 if let Some(key) = api_key {
                     builder = builder.bearer_auth(key);
                 }
@@ -458,20 +541,30 @@ impl LlmProvider for ConfiguredProvider {
                 } else {
                     format!("{base}/v1/messages")
                 };
-                self.client
+                let mut builder = self
+                    .client
                     .post(url)
                     .header("x-api-key", key)
                     .header("anthropic-version", "2023-06-01")
-                    .json(&build_anthropic_payload(&request))
+                    .json(&build_anthropic_payload(&request));
+                for (name, val) in &extra_headers {
+                    builder = builder.header(*name, *val);
+                }
+                builder
                     .send()
                     .await
                     .map_err(|e| ProviderError::Http(e.to_string()))?
             }
             ProviderKind::Gemini => {
                 let key = api_key.ok_or_else(|| ProviderError::MissingApiKey(self.config.id.clone()))?;
-                self.client
+                let mut builder = self
+                    .client
                     .post(format!("{base}/models/{}:streamGenerateContent?alt=sse&key={key}", request.model))
-                    .json(&build_gemini_payload(&request))
+                    .json(&build_gemini_payload(&request));
+                for (name, val) in &extra_headers {
+                    builder = builder.header(*name, *val);
+                }
+                builder
                     .send()
                     .await
                     .map_err(|e| ProviderError::Http(e.to_string()))?
@@ -529,6 +622,12 @@ impl LlmProvider for ConfiguredProvider {
                         let mut emitted = Vec::new();
                         match kind {
                             ProviderKind::OpenAiCompatible => {
+                                if let Some(err) = extract_sse_error(&val) {
+                                    return Some((
+                                        stream::iter(vec![Err(err)]),
+                                        (inner, buf, oai_tools, ant_tools),
+                                    ));
+                                }
                                 if let Some(choice) = val.get("choices").and_then(|c| c.get(0)) {
                                     if let Some(delta) = choice.get("delta") {
                                         if let Some(text) = delta.get("content").and_then(Value::as_str) {
@@ -536,14 +635,8 @@ impl LlmProvider for ConfiguredProvider {
                                                 emitted.push(Ok(StreamDelta::TextDelta(text.to_string())));
                                             }
                                         }
-                                        if let Some(reasoning) = delta
-                                            .get("reasoning_content")
-                                            .or_else(|| delta.get("reasoning"))
-                                            .and_then(Value::as_str)
-                                        {
-                                            if !reasoning.is_empty() {
-                                                emitted.push(Ok(StreamDelta::ReasoningDelta(reasoning.to_string())));
-                                            }
+                                        if let Some(reasoning) = extract_openai_reasoning(delta) {
+                                            emitted.push(Ok(StreamDelta::ReasoningDelta(reasoning)));
                                         }
                                         if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                                             for call in calls {
@@ -786,5 +879,67 @@ mod tests {
             gemini["contents"][0]["parts"][1]["inlineData"]["mimeType"],
             "image/png"
         );
+    }
+
+    #[test]
+    fn openrouter_headers_and_null_content_with_tool_calls() {
+        let or_headers = provider_extra_headers("openrouter", "https://openrouter.ai/api/v1");
+        assert!(or_headers.contains(&("HTTP-Referer", "https://onethycode.dev/")));
+        assert!(or_headers.contains(&("X-Title", "OnethyCode")));
+        assert!(or_headers.contains(&("User-Agent", "OnethyCode/2.3.0 (Rust)")));
+
+        let oc_headers = provider_extra_headers("opencode", "https://opencode.ai/inference/openai/v1");
+        assert!(oc_headers.contains(&("User-Agent", "opencode/latest/1.4.0/desktop")));
+        assert!(oc_headers.contains(&("x-opencode-client", "desktop")));
+
+        let req = CompletionRequest {
+            model: "openrouter/free".to_string(),
+            system_prompt: "You are OnethyCode.".to_string(),
+            messages: vec![Message {
+                id: "m_asst".to_string(),
+                session_id: "s1".to_string(),
+                role: MessageRole::Assistant,
+                parts: vec![ContentPart::ToolUse {
+                    call_id: "call_1".to_string(),
+                    name: "read_file".to_string(),
+                    input: json!({ "path": "Cargo.toml" }),
+                }],
+                created_at: Utc::now(),
+            }],
+            tools: Vec::new(),
+        };
+        let payload = build_openai_payload(&req);
+        assert!(payload["messages"][1]["content"].is_null());
+        assert_eq!(payload["messages"][1]["tool_calls"][0]["id"], "call_1");
+    }
+
+    #[test]
+    fn parses_openrouter_reasoning_details_and_stream_errors() {
+        let lines = vec![
+            r#"data: {"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"Thinking... "}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"content":"Done"}}]}"#,
+            "data: [DONE]",
+        ];
+        let parsed = parse_openai_sse_lines(&lines);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0], StreamDelta::ReasoningDelta("Thinking... ".to_string()));
+        assert_eq!(parsed[1], StreamDelta::TextDelta("Done".to_string()));
+        assert_eq!(parsed[2], StreamDelta::Done);
+
+        let err_val = json!({
+            "error": {
+                "code": 429,
+                "message": "Provider returned error",
+                "metadata": { "raw": "Rate limit exceeded: free-models-per-min" }
+            }
+        });
+        let err = extract_sse_error(&err_val).expect("should detect SSE error");
+        match err {
+            ProviderError::Api { status, body } => {
+                assert_eq!(status, 429);
+                assert!(body.contains("Rate limit exceeded"));
+            }
+            other => panic!("expected ProviderError::Api, got {other:?}"),
+        }
     }
 }

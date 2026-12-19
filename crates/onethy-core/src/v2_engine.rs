@@ -964,10 +964,21 @@ impl OnethyEngine {
             .clone()
             .unwrap_or_else(|| "You are OnethyCode (100% pure Rust).".to_string());
         let dir = ws_path.to_string_lossy().to_string();
+        let supports_tools = self
+            .v2
+            .catalog
+            .read()
+            .expect("catalog")
+            .model_supports_tools(&model_ref.provider_id, &model_ref.id);
         let available_tools = {
             let mut defs = self.tools.definitions();
             defs.extend(self.mcp.active_tool_definitions());
             defs
+        };
+        let mut step_tools = if supports_tools {
+            available_tools.clone()
+        } else {
+            Vec::new()
         };
 
         let cfg = self.config();
@@ -1007,28 +1018,59 @@ impl OnethyEngine {
                 model_ref.provider_id,
                 model_ref.id,
                 history.len(),
-                available_tools.len()
+                step_tools.len()
             );
 
             let mut parts: Vec<AssistantContentPart> = Vec::new();
-            let mut stream = provider
+            let first_attempt = provider
                 .stream_completion(CompletionRequest {
                     model: model_ref.id.clone(),
                     system_prompt: system_prompt.clone(),
-                    messages: history,
-                    tools: available_tools.clone(),
+                    messages: history.clone(),
+                    tools: step_tools.clone(),
                 })
-                .await
-                .map_err(|e| {
+                .await;
+            let mut stream = match first_attempt {
+                Ok(stream) => stream,
+                Err(e) => {
                     let raw = e.to_string();
-                    tracing::error!(
-                        "[llm] Provider error provider={} model={}: {}",
-                        model_ref.provider_id,
-                        model_ref.id,
-                        raw
-                    );
-                    friendly_provider_error(&raw)
-                })?;
+                    if !step_tools.is_empty() && is_tool_unsupported_error(&raw) {
+                        tracing::warn!(
+                            "[llm] Model rejected tools; retrying without tools provider={} model={}: {}",
+                            model_ref.provider_id,
+                            model_ref.id,
+                            raw
+                        );
+                        step_tools.clear();
+                        provider
+                            .stream_completion(CompletionRequest {
+                                model: model_ref.id.clone(),
+                                system_prompt: system_prompt.clone(),
+                                messages: history,
+                                tools: Vec::new(),
+                            })
+                            .await
+                            .map_err(|retry_err| {
+                                let retry_raw = retry_err.to_string();
+                                tracing::error!(
+                                    "[llm] Provider error provider={} model={}: {}",
+                                    model_ref.provider_id,
+                                    model_ref.id,
+                                    retry_raw
+                                );
+                                friendly_provider_error(&retry_raw)
+                            })?
+                    } else {
+                        tracing::error!(
+                            "[llm] Provider error provider={} model={}: {}",
+                            model_ref.provider_id,
+                            model_ref.id,
+                            raw
+                        );
+                        return Err(friendly_provider_error(&raw));
+                    }
+                }
+            };
 
             let mut text_open = false;
             let mut text_buf = String::new();
@@ -1136,7 +1178,16 @@ impl OnethyEngine {
                         pending_calls.push((call_id, name, arguments));
                     }
                     Ok(StreamDelta::Done) => {}
-                    Err(e) => return Err(e.to_string()),
+                    Err(e) => {
+                        let raw = e.to_string();
+                        tracing::error!(
+                            "[llm] Stream error provider={} model={}: {}",
+                            model_ref.provider_id,
+                            model_ref.id,
+                            raw
+                        );
+                        return Err(friendly_provider_error(&raw));
+                    }
                 }
             }
 
@@ -2771,7 +2822,17 @@ pub async fn check_github_updates_v2() -> Value {
     })
 }
 
+fn is_tool_unsupported_error(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("support tool")
+        || lower.contains("tool use")
+        || lower.contains("tool calling")
+        || lower.contains("function calling")
+        || lower.contains("tools is not supported")
+}
+
 fn friendly_provider_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
     if raw.contains("FreeUsageLimitError") {
         return "Limite de uso gratuito atingido no gateway OpenCode. Conecte uma chave de API (Gemini, Groq, OpenRouter, OpenAI, Anthropic), use um modelo local (Ollama/LM Studio) ou assine o OpenCode Go.".to_string();
     }
@@ -2781,10 +2842,22 @@ fn friendly_provider_error(raw: &str) -> String {
     if raw.contains("BudgetLimitError") {
         return "Limite de orcamento do workspace atingido. Troque de modelo ou revise o limite configurado.".to_string();
     }
+    if lower.contains("missing api key") {
+        return "Chave de API ausente para este provedor. Conecte a credencial em Configuracoes > Provedores.".to_string();
+    }
     if raw.contains("status 401") || raw.contains("status 403") {
         return "Chave de API invalida ou sem permissao para este modelo. Revise a credencial em Configuracoes > Provedores.".to_string();
     }
+    if raw.contains("status 402") {
+        return "Saldo insuficiente no provedor (402). Recarregue creditos ou selecione um modelo gratuito (:free).".to_string();
+    }
+    if lower.contains("no endpoints found") || is_tool_unsupported_error(raw) {
+        return "Nenhum endpoint ativo disponivel para este modelo/recurso (ex.: suporte a ferramentas ou roteador :free). Troque de modelo ou tente novamente.".to_string();
+    }
     if raw.contains("status 429") {
+        if lower.contains("openrouter") || lower.contains("free-models") {
+            return "Limite de requisicoes (429) atingido nos modelos gratuitos (:free) do OpenRouter. Aguarde alguns segundos ou tente `openrouter/free`.".to_string();
+        }
         return "Limite de requisicoes (429) atingido no provedor. Aguarde alguns instantes ou troque de modelo.".to_string();
     }
     raw.to_string()
@@ -2913,5 +2986,24 @@ mod tests {
         assert_eq!(msgs[0]["message"], "status ok");
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn detects_tool_unsupported_and_formats_provider_errors() {
+        assert!(is_tool_unsupported_error(
+            "api returned status 404: No endpoints found that support tool use."
+        ));
+        assert!(is_tool_unsupported_error(
+            "api returned status 400: This model does not support function calling"
+        ));
+        assert!(!is_tool_unsupported_error("api returned status 500: internal error"));
+
+        assert!(friendly_provider_error("api returned status 402: insufficient credits").contains("402"));
+        assert!(friendly_provider_error("api returned status 429: free-models-per-min").contains("OpenRouter"));
+        assert!(friendly_provider_error("missing API key for provider `openrouter`").contains("ausente"));
+        assert!(
+            friendly_provider_error("api returned status 404: No endpoints found that support tool use")
+                .contains("endpoint")
+        );
     }
 }

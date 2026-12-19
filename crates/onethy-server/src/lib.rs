@@ -605,16 +605,35 @@ mod tests {
         assert_eq!(bstate["mcp"]["name"], "onethy-playwright");
         assert_eq!(bstate["mcp"]["status"], "connected");
 
+        let test_bm_url = "http://127.0.0.1:39999/test-bm";
         let bm: Value = client
             .post(format!("{base}/api/browser/bookmarks/toggle"))
-            .json(&json!({ "url": "http://localhost:3000", "title": "Dev" }))
+            .json(&json!({ "url": test_bm_url, "title": "Test BM" }))
             .send()
             .await
             .expect("bm")
             .json()
             .await
             .expect("bm json");
-        assert_eq!(bm["items"].as_array().unwrap().len(), 1);
+        assert!(bm["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["url"] == test_bm_url));
+        let bm_removed: Value = client
+            .post(format!("{base}/api/browser/bookmarks/toggle"))
+            .json(&json!({ "url": test_bm_url, "title": "Test BM" }))
+            .send()
+            .await
+            .expect("bm remove")
+            .json()
+            .await
+            .expect("bm remove json");
+        assert!(!bm_removed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["url"] == test_bm_url));
 
         let mcp_list: Value = client.get(format!("{base}/api/mcp")).send().await.expect("mcp").json().await.expect("mcp json");
         assert!(mcp_list["data"]
