@@ -240,6 +240,15 @@ pub fn v2_router() -> Router<AppState> {
         .route("/api/experimental/desktop/check-updates", get(desktop_check_updates))
 }
 
+fn tagged_error(
+    status: StatusCode,
+    tag: &str,
+    id_fields: &[(&str, &str)],
+    message: impl Into<String>,
+) -> Response {
+    ApiError::tagged(status, tag, id_fields, message).into_response()
+}
+
 fn parse_query_params(raw_query: Option<&str>) -> Vec<(String, String)> {
     let Some(q) = raw_query else {
         return Vec::new();
@@ -429,7 +438,12 @@ async fn project_update(
             .emit_v2("project.updated", None, serde_json::to_value(&p).unwrap_or_default());
         return Json(p).into_response();
     }
-    (StatusCode::NOT_FOUND, Json(json!({ "error": "project not found" }))).into_response()
+    tagged_error(
+        StatusCode::NOT_FOUND,
+        "ProjectNotFoundError",
+        &[("projectID", &id)],
+        format!("Project not found: {id}"),
+    )
 }
 
 async fn project_delete(
@@ -550,7 +564,12 @@ async fn provider_get(
     let found = state.engine.providers_v2().into_iter().find(|p| p.id == id);
     match found {
         Some(p) => loc_env(&dir, p).into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "provider not found" }))).into_response(),
+        None => tagged_error(
+            StatusCode::NOT_FOUND,
+            "ProviderNotFoundError",
+            &[("providerID", &id)],
+            format!("Provider not found: {id}"),
+        ),
     }
 }
 
@@ -593,7 +612,12 @@ async fn integration_get(
     let found = state.engine.integrations_v2().into_iter().find(|i| i.id == id);
     match found {
         Some(i) => loc_env(&dir, i).into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "integration not found" }))).into_response(),
+        None => tagged_error(
+            StatusCode::NOT_FOUND,
+            "IntegrationNotFoundError",
+            &[("integrationID", &id)],
+            format!("Integration not found: {id}"),
+        ),
     }
 }
 
@@ -705,7 +729,12 @@ async fn agent_get(
         .find(|a| a.id == id);
     match found {
         Some(a) => loc_env(&dir, a).into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "agent not found" }))).into_response(),
+        None => tagged_error(
+            StatusCode::NOT_FOUND,
+            "AgentNotFoundError",
+            &[("agentID", &id)],
+            format!("Agent not found: {id}"),
+        ),
     }
 }
 
@@ -813,7 +842,12 @@ async fn session_get(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let Some(s) = state.engine.get_session_v2(&id)? else {
-        return Ok((StatusCode::NOT_FOUND, Json(json!({ "error": "session not found" }))).into_response());
+        return Ok(tagged_error(
+            StatusCode::NOT_FOUND,
+            "SessionNotFoundError",
+            &[("sessionID", &id)],
+            format!("Session not found: {id}"),
+        ));
     };
     Ok(Json(DataEnvelope { data: s }).into_response())
 }
@@ -822,9 +856,14 @@ async fn session_patch(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(body): Json<Value>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     let Some(mut s) = state.engine.get_session_v2(&id)? else {
-        return Ok(StatusCode::NOT_FOUND);
+        return Ok(tagged_error(
+            StatusCode::NOT_FOUND,
+            "SessionNotFoundError",
+            &[("sessionID", &id)],
+            format!("Session not found: {id}"),
+        ));
     };
     if let Some(title) = body.get("title").and_then(Value::as_str) {
         s.title = Some(title.to_string());
@@ -857,7 +896,7 @@ async fn session_patch(
         Some(&s.location.directory),
         serde_json::to_value(&s).unwrap_or_default(),
     );
-    Ok(StatusCode::NO_CONTENT)
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 async fn session_delete(
@@ -950,12 +989,21 @@ async fn session_diff(
 async fn session_messages(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
+    if state.engine.get_session_v2(&id)?.is_none() {
+        return Ok(tagged_error(
+            StatusCode::NOT_FOUND,
+            "SessionNotFoundError",
+            &[("sessionID", &id)],
+            format!("Session not found: {id}"),
+        ));
+    }
     let data = state.engine.list_messages_v2(&id)?;
     Ok(Json(CursorPage {
         data,
         cursor: PageCursor::default(),
-    }))
+    })
+    .into_response())
 }
 
 async fn session_message_get(
@@ -978,7 +1026,12 @@ async fn session_message_get(
     });
     match found {
         Some(m) => Ok(Json(DataEnvelope { data: m }).into_response()),
-        None => Ok((StatusCode::NOT_FOUND, Json(json!({ "error": "message not found" }))).into_response()),
+        None => Ok(tagged_error(
+            StatusCode::NOT_FOUND,
+            "MessageNotFoundError",
+            &[("sessionID", &id), ("messageID", &msg_id)],
+            format!("Message not found: {msg_id}"),
+        )),
     }
 }
 
@@ -1152,10 +1205,20 @@ async fn fs_read(
         .map(|(_, v)| v.into_owned())
         .unwrap_or(raw_path);
     let Some(target) = safe_join_dir(&dir, decoded.trim_start_matches('/')) else {
-        return (StatusCode::FORBIDDEN, "forbidden").into_response();
+        return tagged_error(
+            StatusCode::FORBIDDEN,
+            "ForbiddenError",
+            &[],
+            format!("Forbidden path: {decoded}"),
+        );
     };
     let Ok(bytes) = fs::read(&target) else {
-        return (StatusCode::NOT_FOUND, "not found").into_response();
+        return tagged_error(
+            StatusCode::NOT_FOUND,
+            "FileNotFoundError",
+            &[("path", &decoded)],
+            format!("File not found: {decoded}"),
+        );
     };
     let mime = guess_mime(&target);
     Response::builder()
@@ -1448,7 +1511,12 @@ async fn pty_get(
     let dir = extract_directory(&headers, q.as_deref());
     match state.engine.pty().get(&id) {
         Some(p) => loc_env(&dir, p).into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "pty not found" }))).into_response(),
+        None => tagged_error(
+            StatusCode::NOT_FOUND,
+            "PtyNotFoundError",
+            &[("ptyID", &id)],
+            format!("PTY not found: {id}"),
+        ),
     }
 }
 
@@ -1462,15 +1530,25 @@ async fn pty_update(
     let dir = extract_directory(&headers, q.as_deref());
     match state.engine.pty().update(&id, req) {
         Some(p) => loc_env(&dir, p).into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "pty not found" }))).into_response(),
+        None => tagged_error(
+            StatusCode::NOT_FOUND,
+            "PtyNotFoundError",
+            &[("ptyID", &id)],
+            format!("PTY not found: {id}"),
+        ),
     }
 }
 
-async fn pty_delete(State(state): State<AppState>, Path(id): Path<String>) -> StatusCode {
+async fn pty_delete(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     if state.engine.pty().delete(&id).await {
-        StatusCode::NO_CONTENT
+        StatusCode::NO_CONTENT.into_response()
     } else {
-        StatusCode::NOT_FOUND
+        tagged_error(
+            StatusCode::NOT_FOUND,
+            "PtyNotFoundError",
+            &[("ptyID", &id)],
+            format!("PTY not found: {id}"),
+        )
     }
 }
 
@@ -1490,7 +1568,12 @@ async fn pty_connect_token(
             },
         )
         .into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "pty not found" }))).into_response(),
+        None => tagged_error(
+            StatusCode::NOT_FOUND,
+            "PtyNotFoundError",
+            &[("ptyID", &id)],
+            format!("PTY not found: {id}"),
+        ),
     }
 }
 
@@ -1643,7 +1726,12 @@ async fn schedule_get(
     let found = state.engine.list_schedules_v2(None).into_iter().find(|s| s.id == id);
     match found {
         Some(s) => Json(DataEnvelope { data: s }).into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "schedule not found" }))).into_response(),
+        None => tagged_error(
+            StatusCode::NOT_FOUND,
+            "ScheduleNotFoundError",
+            &[("scheduleID", &id)],
+            format!("Schedule not found: {id}"),
+        ),
     }
 }
 
@@ -1653,7 +1741,12 @@ async fn schedule_pause(State(state): State<AppState>, Path(id): Path<String>) -
         state.engine.store.put_schedule(&s)?;
         return Ok(Json(DataEnvelope { data: s }).into_response());
     }
-    Ok((StatusCode::NOT_FOUND, Json(json!({ "error": "schedule not found" }))).into_response())
+    Ok(tagged_error(
+        StatusCode::NOT_FOUND,
+        "ScheduleNotFoundError",
+        &[("scheduleID", &id)],
+        format!("Schedule not found: {id}"),
+    ))
 }
 
 async fn schedule_resume(State(state): State<AppState>, Path(id): Path<String>) -> Result<Response, ApiError> {
@@ -1662,7 +1755,12 @@ async fn schedule_resume(State(state): State<AppState>, Path(id): Path<String>) 
         state.engine.store.put_schedule(&s)?;
         return Ok(Json(DataEnvelope { data: s }).into_response());
     }
-    Ok((StatusCode::NOT_FOUND, Json(json!({ "error": "schedule not found" }))).into_response())
+    Ok(tagged_error(
+        StatusCode::NOT_FOUND,
+        "ScheduleNotFoundError",
+        &[("scheduleID", &id)],
+        format!("Schedule not found: {id}"),
+    ))
 }
 
 async fn schedule_delete(State(state): State<AppState>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
@@ -1734,14 +1832,19 @@ async fn integration_oauth_start(
 
 async fn integration_oauth_status(
     State(state): State<AppState>,
-    Path((_id, attempt_id)): Path<(String, String)>,
+    Path((id, attempt_id)): Path<(String, String)>,
     headers: HeaderMap,
     RawQuery(q): RawQuery,
 ) -> Response {
     let dir = extract_directory(&headers, q.as_deref());
     match state.engine.oauth().get_status(&attempt_id) {
         Some(val) => loc_env(&dir, val).into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "oauth attempt not found" }))).into_response(),
+        None => tagged_error(
+            StatusCode::NOT_FOUND,
+            "IntegrationAttemptNotFoundError",
+            &[("integrationID", &id), ("attemptID", &attempt_id)],
+            format!("OAuth attempt not found: {attempt_id}"),
+        ),
     }
 }
 
@@ -1887,7 +1990,12 @@ async fn session_form_get(
         .find(|f| f.get("id").and_then(Value::as_str) == Some(form_id.as_str()));
     match found {
         Some(f) => Json(DataEnvelope { data: f }).into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "form not found" }))).into_response(),
+        None => tagged_error(
+            StatusCode::NOT_FOUND,
+            "FormNotFoundError",
+            &[("id", &form_id)],
+            format!("Form not found: {form_id}"),
+        ),
     }
 }
 
@@ -2155,12 +2263,17 @@ async fn permission_saved_patch(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(body): Json<Value>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     let ok = state.engine.store.update_saved_permission(&id, &body)?;
     Ok(if ok {
-        StatusCode::NO_CONTENT
+        StatusCode::NO_CONTENT.into_response()
     } else {
-        StatusCode::NOT_FOUND
+        tagged_error(
+            StatusCode::NOT_FOUND,
+            "PermissionSavedNotFoundError",
+            &[("id", &id)],
+            format!("Saved permission not found: {id}"),
+        )
     })
 }
 
@@ -2204,7 +2317,12 @@ async fn session_permission_get(
         .find(|p| p.session_id == id && p.id == req_id);
     match found {
         Some(p) => Json(DataEnvelope { data: p }).into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "permission not found" }))).into_response(),
+        None => tagged_error(
+            StatusCode::NOT_FOUND,
+            "PermissionNotFoundError",
+            &[("requestID", &req_id)],
+            format!("Permission request not found: {req_id}"),
+        ),
     }
 }
 
@@ -2258,7 +2376,12 @@ async fn shell_get(
     let dir = extract_directory(&headers, q.as_deref());
     match state.engine.shells().get(&id) {
         Some(info) => loc_env(&dir, info).into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "shell not found" }))).into_response(),
+        None => tagged_error(
+            StatusCode::NOT_FOUND,
+            "ShellNotFoundError",
+            &[("id", &id)],
+            format!("Shell not found: {id}"),
+        ),
     }
 }
 
@@ -2276,7 +2399,12 @@ async fn shell_output(
     let limit = query_param(&params, "limit").and_then(|s| s.parse::<usize>().ok());
     match state.engine.shells().output(&id, cursor, limit) {
         Some(out) => loc_env(&dir, out).into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "shell not found" }))).into_response(),
+        None => tagged_error(
+            StatusCode::NOT_FOUND,
+            "ShellNotFoundError",
+            &[("id", &id)],
+            format!("Shell not found: {id}"),
+        ),
     }
 }
 
@@ -2332,7 +2460,12 @@ async fn persistent_pty_get(
 ) -> Response {
     match state.engine.get_persistent_pty_v2(&id) {
         Some(info) => Json(DataEnvelope { data: info }).into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "persistent pty not found" }))).into_response(),
+        None => tagged_error(
+            StatusCode::NOT_FOUND,
+            "PtyNotFoundError",
+            &[("ptyID", &id)],
+            format!("Persistent PTY not found: {id}"),
+        ),
     }
 }
 
@@ -2348,7 +2481,12 @@ async fn persistent_pty_update(
     let _ = state.engine.pty().update(&id, UpdatePtyRequestV2 { title, size });
     match state.engine.get_persistent_pty_v2(&id) {
         Some(info) => Json(DataEnvelope { data: info }).into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "persistent pty not found" }))).into_response(),
+        None => tagged_error(
+            StatusCode::NOT_FOUND,
+            "PtyNotFoundError",
+            &[("ptyID", &id)],
+            format!("Persistent PTY not found: {id}"),
+        ),
     }
 }
 
@@ -2363,7 +2501,12 @@ async fn persistent_pty_snapshot(
 ) -> Response {
     match state.engine.snapshot_persistent_pty_v2(&id) {
         Some(snap) => Json(DataEnvelope { data: snap }).into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "persistent pty not found" }))).into_response(),
+        None => tagged_error(
+            StatusCode::NOT_FOUND,
+            "PtyNotFoundError",
+            &[("ptyID", &id)],
+            format!("Persistent PTY not found: {id}"),
+        ),
     }
 }
 
@@ -2379,7 +2522,12 @@ async fn persistent_pty_connect_token(
             },
         })
         .into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "persistent pty not found" }))).into_response(),
+        None => tagged_error(
+            StatusCode::NOT_FOUND,
+            "PtyNotFoundError",
+            &[("ptyID", &id)],
+            format!("Persistent PTY not found: {id}"),
+        ),
     }
 }
 

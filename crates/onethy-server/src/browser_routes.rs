@@ -157,7 +157,7 @@ async fn browser_tabs(State(state): State<AppState>) -> Result<impl IntoResponse
         .browser()
         .list_tabs()
         .await
-        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
+        .map_err(|e| ApiError::message(StatusCode::BAD_GATEWAY, e.to_string()))?;
     Ok(Json(tabs))
 }
 
@@ -170,7 +170,7 @@ async fn browser_tabs_new(
         .browser()
         .new_tab(req.url.as_deref())
         .await
-        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
+        .map_err(|e| ApiError::message(StatusCode::BAD_GATEWAY, e.to_string()))?;
     Ok(Json(tab))
 }
 
@@ -184,7 +184,7 @@ async fn browser_tabs_select(
         .browser()
         .select_tab(&tid)
         .await
-        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
+        .map_err(|e| ApiError::message(StatusCode::BAD_GATEWAY, e.to_string()))?;
     Ok(Json(tab))
 }
 
@@ -197,7 +197,7 @@ async fn browser_tabs_close(
         .browser()
         .close_tab(req.tab_id.as_deref())
         .await
-        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
+        .map_err(|e| ApiError::message(StatusCode::BAD_GATEWAY, e.to_string()))?;
     Ok(Json(remaining))
 }
 
@@ -210,7 +210,7 @@ async fn browser_navigate(
         .browser()
         .navigate(&req.url, req.tab_id.as_deref())
         .await
-        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
+        .map_err(|e| ApiError::message(StatusCode::BAD_GATEWAY, e.to_string()))?;
     Ok(Json(tab))
 }
 
@@ -223,7 +223,7 @@ async fn browser_back(
         .browser()
         .go_back(query.tab_id.as_deref())
         .await
-        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
+        .map_err(|e| ApiError::message(StatusCode::BAD_GATEWAY, e.to_string()))?;
     Ok(Json(tab))
 }
 
@@ -236,7 +236,7 @@ async fn browser_forward(
         .browser()
         .go_forward(query.tab_id.as_deref())
         .await
-        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
+        .map_err(|e| ApiError::message(StatusCode::BAD_GATEWAY, e.to_string()))?;
     Ok(Json(tab))
 }
 
@@ -249,7 +249,7 @@ async fn browser_reload(
         .browser()
         .reload(query.tab_id.as_deref())
         .await
-        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
+        .map_err(|e| ApiError::message(StatusCode::BAD_GATEWAY, e.to_string()))?;
     Ok(Json(tab))
 }
 
@@ -262,7 +262,7 @@ async fn browser_stop(
         .browser()
         .stop(query.tab_id.as_deref())
         .await
-        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
+        .map_err(|e| ApiError::message(StatusCode::BAD_GATEWAY, e.to_string()))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -275,7 +275,7 @@ async fn browser_snapshot(
         .browser()
         .snapshot(query.tab_id.as_deref())
         .await
-        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
+        .map_err(|e| ApiError::message(StatusCode::BAD_GATEWAY, e.to_string()))?;
     Ok(Json(json!({ "snapshot": snap })))
 }
 
@@ -288,7 +288,7 @@ async fn browser_screenshot(
         .browser()
         .screenshot(query.tab_id.as_deref())
         .await
-        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
+        .map_err(|e| ApiError::message(StatusCode::BAD_GATEWAY, e.to_string()))?;
     Ok(Json(json!({ "path": path.display().to_string() })))
 }
 
@@ -301,7 +301,7 @@ async fn browser_pdf(
         .browser()
         .pdf_save(query.tab_id.as_deref(), false, true)
         .await
-        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
+        .map_err(|e| ApiError::message(StatusCode::BAD_GATEWAY, e.to_string()))?;
     Ok(Json(json!({ "path": path.display().to_string() })))
 }
 
@@ -314,7 +314,7 @@ async fn browser_frame_jpg(
         .browser()
         .screenshot_bytes(query.tab_id.as_deref(), "jpeg", 72, false)
         .await
-        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
+        .map_err(|e| ApiError::message(StatusCode::BAD_GATEWAY, e.to_string()))?;
     Ok((
         [
             (header::CONTENT_TYPE, "image/jpeg"),
@@ -331,7 +331,7 @@ async fn browser_input(
 ) -> Result<StatusCode, ApiError> {
     dispatch_input(&state, payload)
         .await
-        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
+        .map_err(|e| ApiError::message(StatusCode::BAD_GATEWAY, e))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -457,7 +457,7 @@ async fn browser_viewport(
             req.tab_id.as_deref(),
         )
         .await
-        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
+        .map_err(|e| ApiError::message(StatusCode::BAD_GATEWAY, e.to_string()))?;
     Ok(Json(json!({ "width": req.width, "height": req.height })))
 }
 
@@ -474,7 +474,7 @@ async fn browser_evaluate(
             req.tab_id.as_deref(),
         )
         .await
-        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
+        .map_err(|e| ApiError::message(StatusCode::BAD_GATEWAY, e.to_string()))?;
     Ok(Json(val))
 }
 
@@ -487,7 +487,7 @@ async fn browser_find(
         .browser()
         .find_text(&req.query, req.tab_id.as_deref())
         .await
-        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
+        .map_err(|e| ApiError::message(StatusCode::BAD_GATEWAY, e.to_string()))?;
     Ok(Json(val))
 }
 
@@ -500,7 +500,7 @@ async fn browser_inspect(
         .browser()
         .inspect_at(req.x, req.y, req.tab_id.as_deref())
         .await
-        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
+        .map_err(|e| ApiError::message(StatusCode::BAD_GATEWAY, e.to_string()))?;
     Ok(Json(val))
 }
 

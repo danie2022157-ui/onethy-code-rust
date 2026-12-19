@@ -36,30 +36,88 @@ pub struct AppState {
     pub engine: Arc<OnethyEngine>,
 }
 
-struct ApiError(StatusCode, String);
+pub(crate) struct ApiError(pub(crate) StatusCode, pub(crate) serde_json::Value);
+
+impl ApiError {
+    pub(crate) fn message(status: StatusCode, msg: impl Into<String>) -> Self {
+        let message = msg.into();
+        let tag = match status {
+            StatusCode::BAD_REQUEST => "InvalidRequestError",
+            StatusCode::UNAUTHORIZED => "UnauthorizedError",
+            StatusCode::FORBIDDEN => "ForbiddenError",
+            StatusCode::CONFLICT => "ConflictError",
+            StatusCode::SERVICE_UNAVAILABLE => "ServiceUnavailableError",
+            _ => "UnknownError",
+        };
+        Self(
+            status,
+            json!({
+                "_tag": tag,
+                "message": message,
+                "error": message,
+            }),
+        )
+    }
+
+    pub(crate) fn tagged(
+        status: StatusCode,
+        tag: &str,
+        id_fields: &[(&str, &str)],
+        msg: impl Into<String>,
+    ) -> Self {
+        let message = msg.into();
+        let mut obj = serde_json::Map::new();
+        obj.insert("_tag".to_string(), json!(tag));
+        obj.insert("message".to_string(), json!(message));
+        obj.insert("error".to_string(), json!(message));
+        for (k, v) in id_fields {
+            obj.insert((*k).to_string(), json!(v));
+        }
+        Self(status, serde_json::Value::Object(obj))
+    }
+}
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({ "error": self.1 }))).into_response()
+        (self.0, Json(self.1)).into_response()
     }
 }
 
 impl From<EngineError> for ApiError {
     fn from(err: EngineError) -> Self {
-        let status = match &err {
-            EngineError::SessionNotFound(_)
-            | EngineError::UnknownProvider(_)
-            | EngineError::PermissionNotFound(_)
-            | EngineError::TerminalNotFound(_) => StatusCode::NOT_FOUND,
-            _ => StatusCode::INTERNAL_SERVER_ERROR,
-        };
-        Self(status, err.to_string())
+        match err {
+            EngineError::SessionNotFound(id) => Self::tagged(
+                StatusCode::NOT_FOUND,
+                "SessionNotFoundError",
+                &[("sessionID", &id)],
+                format!("Session not found: {id}"),
+            ),
+            EngineError::UnknownProvider(id) => Self::tagged(
+                StatusCode::NOT_FOUND,
+                "ProviderNotFoundError",
+                &[("providerID", &id)],
+                format!("Provider not found: {id}"),
+            ),
+            EngineError::PermissionNotFound(id) => Self::tagged(
+                StatusCode::NOT_FOUND,
+                "PermissionNotFoundError",
+                &[("requestID", &id)],
+                format!("Permission request not found: {id}"),
+            ),
+            EngineError::TerminalNotFound(id) => Self::tagged(
+                StatusCode::NOT_FOUND,
+                "PtyNotFoundError",
+                &[("ptyID", &id)],
+                format!("PTY not found: {id}"),
+            ),
+            other => Self::message(StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+        }
     }
 }
 
 impl From<onethy_storage::StorageError> for ApiError {
     fn from(err: onethy_storage::StorageError) -> Self {
-        Self(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+        Self::message(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
     }
 }
 
@@ -227,7 +285,7 @@ async fn get_session(
     let session = state
         .engine
         .get_session(&id)?
-        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("session `{id}` not found")))?;
+        .ok_or_else(|| ApiError::tagged(StatusCode::NOT_FOUND, "SessionNotFoundError", &[("sessionID", &id)], format!("Session not found: {id}")))?;
     Ok(Json(session))
 }
 
@@ -237,7 +295,7 @@ async fn delete_session(
 ) -> Result<impl IntoResponse, ApiError> {
     let removed = state.engine.delete_session(&id)?;
     if !removed {
-        return Err(ApiError(StatusCode::NOT_FOUND, format!("session `{id}` not found")));
+        return Err(ApiError::tagged(StatusCode::NOT_FOUND, "SessionNotFoundError", &[("sessionID", &id)], format!("Session not found: {id}")));
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -289,7 +347,7 @@ async fn read_memory(
     let doc = state
         .engine
         .memory_read(&name)?
-        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("memory `{name}` not found")))?;
+        .ok_or_else(|| ApiError::tagged(StatusCode::NOT_FOUND, "FileNotFoundError", &[("path", &name)], format!("Memory not found: {name}")))?;
     Ok(Json(doc))
 }
 
@@ -307,7 +365,7 @@ async fn delete_memory(
 ) -> Result<impl IntoResponse, ApiError> {
     let removed = state.engine.memory_delete(&name)?;
     if !removed {
-        return Err(ApiError(StatusCode::NOT_FOUND, format!("memory `{name}` not found")));
+        return Err(ApiError::tagged(StatusCode::NOT_FOUND, "FileNotFoundError", &[("path", &name)], format!("Memory not found: {name}")));
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -366,7 +424,7 @@ async fn delete_agent(
 ) -> Result<impl IntoResponse, ApiError> {
     let removed = state.engine.delete_agent(&id)?;
     if !removed {
-        return Err(ApiError(StatusCode::NOT_FOUND, format!("agent `{id}` not found")));
+        return Err(ApiError::tagged(StatusCode::NOT_FOUND, "AgentNotFoundError", &[("agentID", &id)], format!("Agent not found: {id}")));
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -679,6 +737,50 @@ mod tests {
         let ev_text = String::from_utf8_lossy(&first_chunk);
         assert!(ev_text.contains("\"server.connected\""), "unexpected sse: {ev_text}");
         drop(ev_resp);
+
+        // Protocol-tagged 404 error assertions
+        let ses_404 = client
+            .get(format!("{base}/api/session/ses_missing_123"))
+            .send()
+            .await
+            .expect("session 404");
+        assert_eq!(ses_404.status(), reqwest::StatusCode::NOT_FOUND);
+        let ses_404_body: Value = ses_404.json().await.expect("session 404 json");
+        assert_eq!(ses_404_body["_tag"], "SessionNotFoundError");
+        assert_eq!(ses_404_body["sessionID"], "ses_missing_123");
+        assert!(ses_404_body["message"].as_str().is_some_and(|m| !m.is_empty()));
+
+        let msg_404 = client
+            .get(format!("{base}/api/session/ses_missing_123/message"))
+            .send()
+            .await
+            .expect("session messages 404");
+        assert_eq!(msg_404.status(), reqwest::StatusCode::NOT_FOUND);
+        let msg_404_body: Value = msg_404.json().await.expect("session messages 404 json");
+        assert_eq!(msg_404_body["_tag"], "SessionNotFoundError");
+        assert_eq!(msg_404_body["sessionID"], "ses_missing_123");
+
+        let pty_404 = client
+            .get(format!("{base}/api/pty/pty_missing_123"))
+            .send()
+            .await
+            .expect("pty 404");
+        assert_eq!(pty_404.status(), reqwest::StatusCode::NOT_FOUND);
+        let pty_404_body: Value = pty_404.json().await.expect("pty 404 json");
+        assert_eq!(pty_404_body["_tag"], "PtyNotFoundError");
+        assert_eq!(pty_404_body["ptyID"], "pty_missing_123");
+
+        let fs_404 = client
+            .get(format!("{base}/api/fs/read/does_not_exist_12345.txt"))
+            .send()
+            .await
+            .expect("fs 404");
+        assert_eq!(fs_404.status(), reqwest::StatusCode::NOT_FOUND);
+        let fs_404_body: Value = fs_404.json().await.expect("fs 404 json");
+        assert_eq!(fs_404_body["_tag"], "FileNotFoundError");
+        assert!(fs_404_body["path"]
+            .as_str()
+            .is_some_and(|p| p.contains("does_not_exist_12345.txt")));
 
         let providers: Value = client.get(format!("{base}/api/provider")).send().await.unwrap().json().await.unwrap();
         assert!(providers["data"].as_array().unwrap().iter().any(|p| p["id"] == "opencode"));
