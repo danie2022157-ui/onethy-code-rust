@@ -93,16 +93,43 @@ pub fn build_openai_payload(request: &CompletionRequest) -> Value {
         match msg.role {
             MessageRole::System => {}
             MessageRole::User => {
-                let text = msg
+                let has_image = msg
                     .parts
                     .iter()
-                    .filter_map(|p| match p {
-                        ContentPart::Text { text } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                api_messages.push(json!({ "role": "user", "content": text }));
+                    .any(|p| matches!(p, ContentPart::Image { .. }));
+                if has_image {
+                    let blocks: Vec<Value> = msg
+                        .parts
+                        .iter()
+                        .filter_map(|p| match p {
+                            ContentPart::Text { text } => {
+                                Some(json!({ "type": "text", "text": text }))
+                            }
+                            ContentPart::Image {
+                                mime_type,
+                                data_base64,
+                            } => Some(json!({
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": format!("data:{mime_type};base64,{data_base64}")
+                                }
+                            })),
+                            _ => None,
+                        })
+                        .collect();
+                    api_messages.push(json!({ "role": "user", "content": blocks }));
+                } else {
+                    let text = msg
+                        .parts
+                        .iter()
+                        .filter_map(|p| match p {
+                            ContentPart::Text { text } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    api_messages.push(json!({ "role": "user", "content": text }));
+                }
             }
             MessageRole::Assistant => {
                 let mut text = String::new();
@@ -120,7 +147,9 @@ pub fn build_openai_payload(request: &CompletionRequest) -> Value {
                                 }
                             }));
                         }
-                        ContentPart::Reasoning { .. } | ContentPart::ToolResult { .. } => {}
+                        ContentPart::Image { .. }
+                        | ContentPart::Reasoning { .. }
+                        | ContentPart::ToolResult { .. } => {}
                     }
                 }
                 let mut entry = json!({ "role": "assistant", "content": text });
@@ -183,6 +212,19 @@ pub fn build_anthropic_payload(request: &CompletionRequest) -> Value {
                 ContentPart::Text { text } if !text.is_empty() => {
                     blocks.push(json!({ "type": "text", "text": text }));
                 }
+                ContentPart::Image {
+                    mime_type,
+                    data_base64,
+                } => {
+                    blocks.push(json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": mime_type,
+                            "data": data_base64
+                        }
+                    }));
+                }
                 ContentPart::ToolUse { call_id, name, input } => {
                     blocks.push(json!({ "type": "tool_use", "id": call_id, "name": name, "input": input }));
                 }
@@ -244,6 +286,15 @@ pub fn build_gemini_payload(request: &CompletionRequest) -> Value {
         for part in &msg.parts {
             match part {
                 ContentPart::Text { text } if !text.is_empty() => parts.push(json!({ "text": text })),
+                ContentPart::Image {
+                    mime_type,
+                    data_base64,
+                } => parts.push(json!({
+                    "inlineData": {
+                        "mimeType": mime_type,
+                        "data": data_base64
+                    }
+                })),
                 ContentPart::ToolUse { name, input, .. } => {
                     parts.push(json!({ "functionCall": { "name": name, "args": input } }));
                 }
@@ -691,5 +742,49 @@ mod tests {
         let gemini = build_gemini_payload(&req);
         assert_eq!(gemini["systemInstruction"]["parts"][0]["text"], "You are OnethyCode.");
         assert_eq!(gemini["tools"][0]["functionDeclarations"][0]["name"], "read_file");
+    }
+
+    #[test]
+    fn builds_multimodal_image_payloads_for_all_providers() {
+        let req = CompletionRequest {
+            model: "test-vision".to_string(),
+            system_prompt: "Describe image".to_string(),
+            messages: vec![Message {
+                id: "m1".to_string(),
+                session_id: "s1".to_string(),
+                role: MessageRole::User,
+                parts: vec![
+                    ContentPart::Text {
+                        text: "What is this?".to_string(),
+                    },
+                    ContentPart::Image {
+                        mime_type: "image/png".to_string(),
+                        data_base64: "iVBORw0KGgo=".to_string(),
+                    },
+                ],
+                created_at: Utc::now(),
+            }],
+            tools: Vec::new(),
+        };
+
+        let openai = build_openai_payload(&req);
+        assert_eq!(openai["messages"][1]["content"][1]["type"], "image_url");
+        assert_eq!(
+            openai["messages"][1]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,iVBORw0KGgo="
+        );
+
+        let anthropic = build_anthropic_payload(&req);
+        assert_eq!(anthropic["messages"][0]["content"][1]["type"], "image");
+        assert_eq!(
+            anthropic["messages"][0]["content"][1]["source"]["media_type"],
+            "image/png"
+        );
+
+        let gemini = build_gemini_payload(&req);
+        assert_eq!(
+            gemini["contents"][0]["parts"][1]["inlineData"]["mimeType"],
+            "image/png"
+        );
     }
 }

@@ -14,6 +14,9 @@ use std::process::Command;
     about = "OnethyCode - Pure Rust AI Engineering Platform (Zero Electron)"
 )]
 struct Cli {
+    /// Connect TUI to an already running server URL (avoids redb lock)
+    #[arg(long, global = true)]
+    server: Option<String>,
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -192,13 +195,25 @@ async fn main() -> Result<()> {
     };
     onethy_core::logging::init_logging(log_source);
 
+    if cli.command.is_none() {
+        if let Some(live_url) =
+            onethy_tui::client::probe_live_server(cli.server.as_deref()).await
+        {
+            tracing::info!("[boot] Connecting OnethyCode Rust TUI to live server {live_url}");
+            let remote = onethy_tui::client::RemoteClient::connect(live_url);
+            onethy_tui::run_tui_with_backend(onethy_tui::client::TuiBackend::Remote(remote)).await?;
+            return Ok(());
+        }
+        let engine = OnethyEngine::open_default()?;
+        tracing::info!("[boot] Starting OnethyCode Rust TUI (local) v{}", env!("CARGO_PKG_VERSION"));
+        onethy_tui::run_tui(engine).await?;
+        return Ok(());
+    }
+
     let engine = OnethyEngine::open_default()?;
 
     match cli.command {
-        None => {
-            tracing::info!("[boot] Starting OnethyCode Rust TUI v{}", env!("CARGO_PKG_VERSION"));
-            onethy_tui::run_tui(engine).await?;
-        }
+        None => unreachable!(),
         Some(Commands::Serve { host, port }) => {
             let addr = SocketAddr::new(host, port);
             tracing::info!(

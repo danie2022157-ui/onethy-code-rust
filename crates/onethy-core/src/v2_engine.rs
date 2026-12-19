@@ -39,6 +39,10 @@ pub struct V2Runtime {
     pub oauth: Arc<OAuthManager>,
     pub pty: Arc<PtyManager>,
     pub shells: Arc<crate::shell_runner::ShellManager>,
+    pub snapshots: Arc<crate::snapshots::SnapshotManager>,
+    pub watcher: Arc<crate::watcher::FileWatcherManager>,
+    pub ssh: Arc<crate::ssh::SshManager>,
+    pub discovery_cache: Arc<RwLock<HashMap<String, (std::time::Instant, Value)>>>,
     pub persistent_ptys: Arc<RwLock<HashMap<String, String>>>,
     pub session_env: Arc<RwLock<HashMap<String, HashMap<String, String>>>>,
     pub session_reviews: Arc<RwLock<HashMap<String, Vec<Value>>>>,
@@ -90,6 +94,10 @@ impl V2Runtime {
             oauth: Arc::new(OAuthManager::new()),
             pty: Arc::new(PtyManager::new()),
             shells: Arc::new(crate::shell_runner::ShellManager::new()),
+            snapshots: Arc::new(crate::snapshots::SnapshotManager::new()),
+            watcher: Arc::new(crate::watcher::FileWatcherManager::new()),
+            ssh: Arc::new(crate::ssh::SshManager::new()),
+            discovery_cache: Arc::new(RwLock::new(HashMap::new())),
             persistent_ptys: Arc::new(RwLock::new(HashMap::new())),
             session_env: Arc::new(RwLock::new(HashMap::new())),
             session_reviews: Arc::new(RwLock::new(HashMap::new())),
@@ -106,6 +114,25 @@ impl OnethyEngine {
 
     pub fn shells(&self) -> Arc<crate::shell_runner::ShellManager> {
         Arc::clone(&self.v2.shells)
+    }
+
+    pub fn watcher(&self) -> Arc<crate::watcher::FileWatcherManager> {
+        Arc::clone(&self.v2.watcher)
+    }
+
+    pub fn ssh(&self) -> Arc<crate::ssh::SshManager> {
+        Arc::clone(&self.v2.ssh)
+    }
+
+    pub fn invalidate_discovery_cache(&self) {
+        if let Ok(mut guard) = self.v2.discovery_cache.write() {
+            guard.clear();
+        }
+        tracing::debug!("[cache] Invalidated customization discovery cache");
+    }
+
+    pub async fn mcp_resources_v2(&self) -> onethy_protocol::v2::McpResourceCatalog {
+        self.mcp.list_resources(&self.config().mcp_servers).await
     }
 
     pub fn subscribe_v2(&self) -> broadcast::Receiver<EventEnvelopeV2> {
@@ -150,8 +177,12 @@ impl OnethyEngine {
     }
 
     pub fn projects_v2(&self, default_dir: &str) -> Vec<ProjectInfoV2> {
-        let _ = self.ensure_project_v2(default_dir);
-        self.store.list_projects_v2().unwrap_or_default()
+        let existing = self.store.list_projects_v2().unwrap_or_default();
+        if existing.is_empty() {
+            let _ = self.ensure_project_v2(default_dir);
+            return self.store.list_projects_v2().unwrap_or_default();
+        }
+        existing
     }
 
     pub fn saved_keys_map(&self) -> HashMap<String, String> {
@@ -233,19 +264,72 @@ impl OnethyEngine {
     }
 
     pub fn agents_v2(&self, workspace: Option<&Path>) -> Vec<AgentInfoV2> {
-        WindowsCustomizations::list_agents_v2(self.customizations.root(), workspace)
+        let key = format!(
+            "agents:{}",
+            workspace.map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
+        );
+        if let Some(cached) = self.read_discovery_cache::<Vec<AgentInfoV2>>(&key) {
+            return cached;
+        }
+        let items = WindowsCustomizations::list_agents_v2(self.customizations.root(), workspace);
+        self.write_discovery_cache(key, &items);
+        items
     }
 
     pub fn skills_v2(&self, workspace: Option<&Path>) -> Vec<SkillInfoV2> {
-        WindowsCustomizations::list_skills_v2(self.customizations.root(), workspace)
+        let key = format!(
+            "skills:{}",
+            workspace.map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
+        );
+        if let Some(cached) = self.read_discovery_cache::<Vec<SkillInfoV2>>(&key) {
+            return cached;
+        }
+        let items = WindowsCustomizations::list_skills_v2(self.customizations.root(), workspace);
+        self.write_discovery_cache(key, &items);
+        items
     }
 
     pub fn plugins_v2(&self, workspace: Option<&Path>) -> Vec<PluginInfoV2> {
-        WindowsCustomizations::list_plugins_v2(self.customizations.root(), workspace)
+        let key = format!(
+            "plugins:{}",
+            workspace.map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
+        );
+        if let Some(cached) = self.read_discovery_cache::<Vec<PluginInfoV2>>(&key) {
+            return cached;
+        }
+        let items = WindowsCustomizations::list_plugins_v2(self.customizations.root(), workspace);
+        self.write_discovery_cache(key, &items);
+        items
     }
 
     pub fn commands_v2(&self, workspace: Option<&Path>) -> Vec<CommandInfoV2> {
-        WindowsCustomizations::list_commands_v2(self.customizations.root(), workspace)
+        let key = format!(
+            "commands:{}",
+            workspace.map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
+        );
+        if let Some(cached) = self.read_discovery_cache::<Vec<CommandInfoV2>>(&key) {
+            return cached;
+        }
+        let items = WindowsCustomizations::list_commands_v2(self.customizations.root(), workspace);
+        self.write_discovery_cache(key, &items);
+        items
+    }
+
+    fn read_discovery_cache<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> {
+        let guard = self.v2.discovery_cache.read().ok()?;
+        let (ts, val) = guard.get(key)?;
+        if ts.elapsed() > std::time::Duration::from_secs(30) {
+            return None;
+        }
+        serde_json::from_value(val.clone()).ok()
+    }
+
+    fn write_discovery_cache<T: serde::Serialize>(&self, key: String, items: &T) {
+        if let Ok(val) = serde_json::to_value(items) {
+            if let Ok(mut guard) = self.v2.discovery_cache.write() {
+                guard.insert(key, (std::time::Instant::now(), val));
+            }
+        }
     }
 
     pub fn mcp_servers_v2(&self, workspace: Option<&Path>) -> Vec<McpServerV2> {
@@ -421,18 +505,42 @@ impl OnethyEngine {
     }
 
     pub fn delete_session_v2(&self, id: &str) -> Result<bool, EngineError> {
-        if let Some(existing) = self.store.get_session_v2(id)? {
-            let deleted = self.store.delete_session_v2(id)?;
-            if deleted {
+        let all = self.store.list_sessions_v2()?;
+        let Some(root) = all.iter().find(|s| s.id == id).cloned() else {
+            return Ok(false);
+        };
+        let mut to_delete = vec![root.id.clone()];
+        let mut idx = 0usize;
+        while idx < to_delete.len() {
+            let current = to_delete[idx].clone();
+            for s in &all {
+                if s.parent_id.as_deref() == Some(current.as_str())
+                    && !to_delete.contains(&s.id)
+                {
+                    to_delete.push(s.id.clone());
+                }
+            }
+            idx += 1;
+        }
+        for sid in to_delete.iter().rev() {
+            if let Some(handle) = self.v2.active_runs.write().expect("runs").remove(sid) {
+                handle.abort();
+            }
+            let dir = all
+                .iter()
+                .find(|s| s.id == *sid)
+                .map(|s| s.location.directory.as_str())
+                .unwrap_or(root.location.directory.as_str());
+            if self.store.delete_session_v2(sid)? {
+                tracing::info!("[session] Deleted id={}", sid);
                 self.emit_v2(
                     "session.deleted",
-                    Some(&existing.location.directory),
-                    json!({ "sessionID": id }),
+                    Some(dir),
+                    json!({ "sessionID": sid }),
                 );
             }
-            return Ok(deleted);
         }
-        Ok(false)
+        Ok(true)
     }
 
     pub fn switch_session_agent_v2(
@@ -901,13 +1009,14 @@ impl OnethyEngine {
                 })
                 .await
                 .map_err(|e| {
+                    let raw = e.to_string();
                     tracing::error!(
                         "[llm] Provider error provider={} model={}: {}",
                         model_ref.provider_id,
                         model_ref.id,
-                        e
+                        raw
                     );
-                    e.to_string()
+                    friendly_provider_error(&raw)
                 })?;
 
             let mut text_open = false;
@@ -1132,6 +1241,27 @@ impl OnethyEngine {
                     session_id: Some(session_id.to_string()),
                     bridge: Some(Arc::new(EngineBridge(Arc::clone(self)))),
                 };
+                let edited_target_path: Option<PathBuf> = if matches!(
+                    name.as_str(),
+                    "write" | "write_file" | "edit" | "edit_file" | "patch" | "apply_patch"
+                ) {
+                    arguments
+                        .get("filePath")
+                        .or_else(|| arguments.get("path"))
+                        .and_then(Value::as_str)
+                        .map(|p| {
+                            let pb = PathBuf::from(p);
+                            if pb.is_absolute() { pb } else { ws_path.join(pb) }
+                        })
+                } else {
+                    None
+                };
+                if let Some(ref target) = edited_target_path {
+                    self.v2
+                        .snapshots
+                        .record_file_before_edit(session_id, &assistant_id, target);
+                }
+
                 let tool_started = std::time::Instant::now();
                 tracing::info!("[tool] start name={} call_id={} session={}", name, call_id, session_id);
                 let (output, is_error) = if self.mcp.has_tool(name) {
@@ -1149,6 +1279,11 @@ impl OnethyEngine {
                         Err(e) => (e.to_string(), true),
                     }
                 };
+                if !is_error {
+                    if let Some(ref target) = edited_target_path {
+                        crate::formatter::format_file_if_supported(target).await;
+                    }
+                }
                 if is_error {
                     tracing::warn!(
                         "[tool] failed name={} call_id={} duration_ms={} bytes={}",
@@ -1415,20 +1550,41 @@ impl OnethyEngine {
             .collect()
     }
 
-    pub fn stage_revert_v2(&self, session_id: &str, message_id: &str) -> Result<Value, EngineError> {
+    pub fn stage_revert_v2(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        restore_files: bool,
+    ) -> Result<Value, EngineError> {
         let mut session = self
             .store
             .get_session_v2(session_id)?
             .ok_or_else(|| EngineError::SessionNotFound(session_id.to_string()))?;
         let msgs = self.store.list_messages_v2(session_id)?;
-        if !msgs.iter().any(|m| v2_message_id(m) == message_id) {
+        let Some(pos) = msgs.iter().position(|m| v2_message_id(m) == message_id) else {
             return Err(EngineError::Mcp(format!("message `{message_id}` not found")));
+        };
+        let mut restored_files = Vec::new();
+        if restore_files {
+            let ws = PathBuf::from(&session.location.directory);
+            for m in msgs[pos..].iter().rev() {
+                let mid = v2_message_id(m);
+                restored_files.extend(self.v2.snapshots.restore_snapshot(session_id, mid, &ws));
+            }
         }
-        let revert = json!({ "messageID": message_id });
+        let mut revert = json!({ "messageID": message_id });
+        if !restored_files.is_empty() {
+            revert["files"] = serde_json::to_value(&restored_files).unwrap_or_else(|_| json!([]));
+        }
         session.revert = Some(revert.clone());
         session.time.updated = now_ms();
         self.store.put_session_v2(&session)?;
-        tracing::info!("[session] Revert staged session={} message={}", session_id, message_id);
+        tracing::info!(
+            "[session] Revert staged session={} message={} restored_files={}",
+            session_id,
+            message_id,
+            restored_files.len()
+        );
         self.emit_v2(
             "session.updated",
             Some(&session.location.directory),
@@ -2463,12 +2619,22 @@ fn convert_v2_to_completion_messages(
     let mut out = Vec::new();
     for msg in messages {
         match msg {
-            PublicSessionMessage::User { id, text, .. } => {
+            PublicSessionMessage::User { id, text, files, .. } => {
+                let mut parts = vec![ContentPart::Text { text: text.clone() }];
+                if let Some(items) = files {
+                    for file in items {
+                        if let Some(img) = decode_attachment_image(file) {
+                            parts.push(img);
+                        } else if let Some(note) = decode_attachment_text(file) {
+                            parts.push(ContentPart::Text { text: note });
+                        }
+                    }
+                }
                 out.push(Message {
                     id: id.clone(),
                     session_id: session_id.to_string(),
                     role: MessageRole::User,
-                    parts: vec![ContentPart::Text { text: text.clone() }],
+                    parts,
                     created_at: chrono::Utc::now(),
                 });
             }
@@ -2550,6 +2716,110 @@ fn convert_v2_to_completion_messages(
         }
     }
     out
+}
+
+pub async fn check_github_updates_v2() -> Value {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let url = "https://api.github.com/repos/danie2022157-ui/onethy-code-rust/releases/latest";
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .user_agent("OnethyCode-Rust")
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => {
+            return json!({ "current": current, "latest": current, "updateAvailable": false, "url": Value::Null });
+        }
+    };
+    let Ok(resp) = client.get(url).send().await else {
+        return json!({ "current": current, "latest": current, "updateAvailable": false, "url": Value::Null });
+    };
+    let Ok(val) = resp.json::<Value>().await else {
+        return json!({ "current": current, "latest": current, "updateAvailable": false, "url": Value::Null });
+    };
+    let tag = val
+        .get("tag_name")
+        .and_then(Value::as_str)
+        .unwrap_or(&current);
+    let latest = tag.trim_start_matches('v').to_string();
+    let html_url = val.get("html_url").cloned().unwrap_or(Value::Null);
+    json!({
+        "current": current,
+        "latest": latest,
+        "updateAvailable": latest != current,
+        "url": html_url,
+    })
+}
+
+fn friendly_provider_error(raw: &str) -> String {
+    if raw.contains("FreeUsageLimitError") {
+        return "Limite de uso gratuito atingido no gateway OpenCode. Conecte uma chave de API (Gemini, Groq, OpenRouter, OpenAI, Anthropic), use um modelo local (Ollama/LM Studio) ou assine o OpenCode Go.".to_string();
+    }
+    if raw.contains("GoUsageLimitError") {
+        return "Limite de uso do plano OpenCode Go atingido. Troque de provedor/modelo ou aguarde a renovacao da cota.".to_string();
+    }
+    if raw.contains("BudgetLimitError") {
+        return "Limite de orcamento do workspace atingido. Troque de modelo ou revise o limite configurado.".to_string();
+    }
+    if raw.contains("status 401") || raw.contains("status 403") {
+        return "Chave de API invalida ou sem permissao para este modelo. Revise a credencial em Configuracoes > Provedores.".to_string();
+    }
+    if raw.contains("status 429") {
+        return "Limite de requisicoes (429) atingido no provedor. Aguarde alguns instantes ou troque de modelo.".to_string();
+    }
+    raw.to_string()
+}
+
+fn decode_attachment_image(file: &Value) -> Option<ContentPart> {
+    let url = file
+        .get("url")
+        .or_else(|| file.get("data"))
+        .or_else(|| file.get("uri"))
+        .and_then(Value::as_str)?;
+    if let Some(rest) = url.strip_prefix("data:") {
+        let (meta, b64) = rest.split_once(',')?;
+        let mime = meta.strip_suffix(";base64")?;
+        if mime.starts_with("image/") && !b64.is_empty() {
+            return Some(ContentPart::Image {
+                mime_type: mime.to_string(),
+                data_base64: b64.to_string(),
+            });
+        }
+    }
+    if let Some(mime) = file.get("mime").or_else(|| file.get("mimeType")).and_then(Value::as_str) {
+        if mime.starts_with("image/") && Path::new(url).is_file() {
+            if let Ok(bytes) = std::fs::read(url) {
+                if bytes.len() <= 8 * 1024 * 1024 {
+                    return Some(ContentPart::Image {
+                        mime_type: mime.to_string(),
+                        data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+fn decode_attachment_text(file: &Value) -> Option<String> {
+    let name = file
+        .get("filename")
+        .or_else(|| file.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("attachment");
+    let path = file
+        .get("path")
+        .or_else(|| file.get("url"))
+        .and_then(Value::as_str)?;
+    if path.starts_with("data:") || !Path::new(path).is_file() {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() > 200_000 {
+        return None;
+    }
+    let txt = String::from_utf8(bytes).ok()?;
+    Some(format!("[Attached file: {name}]\n{txt}"))
 }
 
 fn v2_message_id(m: &PublicSessionMessage) -> &str {

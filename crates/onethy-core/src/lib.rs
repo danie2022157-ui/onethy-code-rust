@@ -1,10 +1,14 @@
+pub mod formatter;
 pub mod git;
 pub mod logging;
 pub mod oauth;
 pub mod pty;
 pub mod scheduler;
 pub mod shell_runner;
+pub mod snapshots;
+pub mod ssh;
 pub mod v2_engine;
+pub mod watcher;
 
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
@@ -220,6 +224,66 @@ impl McpManager {
         }
     }
 
+    pub async fn list_resources(
+        &self,
+        servers: &[McpServerConfig],
+    ) -> onethy_protocol::v2::McpResourceCatalog {
+        let mut resources = Vec::new();
+        let mut templates = Vec::new();
+        for srv in servers {
+            if !srv.enabled {
+                continue;
+            }
+            let res = match &srv.transport {
+                McpTransportConfig::Stdio { command, args, env } => {
+                    Self::stdio_rpc(command, args, env, "resources/list", json!({})).await
+                }
+                McpTransportConfig::Http { url, headers } => {
+                    self.http_rpc(url, headers, "resources/list", json!({})).await
+                }
+            };
+            if let Ok(val) = res {
+                if let Some(arr) = val.pointer("/result/resources").and_then(Value::as_array) {
+                    for item in arr {
+                        let mut entry = item.clone();
+                        if let Some(obj) = entry.as_object_mut() {
+                            obj.entry("server".to_string())
+                                .or_insert_with(|| json!(srv.name));
+                        }
+                        resources.push(entry);
+                    }
+                }
+            }
+            let tmpl = match &srv.transport {
+                McpTransportConfig::Stdio { command, args, env } => {
+                    Self::stdio_rpc(command, args, env, "resources/templates/list", json!({})).await
+                }
+                McpTransportConfig::Http { url, headers } => {
+                    self.http_rpc(url, headers, "resources/templates/list", json!({})).await
+                }
+            };
+            if let Ok(val) = tmpl {
+                if let Some(arr) = val
+                    .pointer("/result/resourceTemplates")
+                    .and_then(Value::as_array)
+                {
+                    for item in arr {
+                        let mut entry = item.clone();
+                        if let Some(obj) = entry.as_object_mut() {
+                            obj.entry("server".to_string())
+                                .or_insert_with(|| json!(srv.name));
+                        }
+                        templates.push(entry);
+                    }
+                }
+            }
+        }
+        onethy_protocol::v2::McpResourceCatalog {
+            resources,
+            templates,
+        }
+    }
+
     pub async fn call_tool(
         &self,
         full_name: &str,
@@ -391,6 +455,31 @@ impl McpManager {
             .await
             .map_err(|e| EngineError::Mcp(e.to_string()))?;
         Ok(extract_mcp_call_output(&val))
+    }
+
+    async fn http_rpc(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, EngineError> {
+        let mut builder = self.client.post(url).json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params
+        }));
+        for (k, v) in headers {
+            builder = builder.header(k, v);
+        }
+        builder
+            .send()
+            .await
+            .map_err(|e| EngineError::Mcp(e.to_string()))?
+            .json()
+            .await
+            .map_err(|e| EngineError::Mcp(e.to_string()))
     }
 }
 

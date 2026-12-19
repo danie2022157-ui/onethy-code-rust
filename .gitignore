@@ -5,3 +5,5 @@ crates/onethy-desktop/gen/
 *.pdb
 .DS_Store
 Thumbs.db
+
+web-ui/

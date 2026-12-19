@@ -24,7 +24,12 @@ function Setup-Env {
         }
     }
     if (-not $env:ONETHY_WEB_UI_DIR) {
-        $env:ONETHY_WEB_UI_DIR = Join-Path $InstallDir "web-ui"
+        $repoWebUi = Join-Path $RepoRoot "web-ui"
+        if (Test-Path (Join-Path $repoWebUi "index.html")) {
+            $env:ONETHY_WEB_UI_DIR = $repoWebUi
+        } else {
+            $env:ONETHY_WEB_UI_DIR = Join-Path $InstallDir "web-ui"
+        }
     }
     if (-not $env:ONETHY_MODELS_CATALOG) {
         $env:ONETHY_MODELS_CATALOG = Join-Path $InstallDir "models-catalog.json"
@@ -112,6 +117,7 @@ function Show-Help {
     Write-Host "Uso:"
     Write-Host "  onethydev              Compila em debug rapido (sem LTO), abre a janela e recarrega automaticamente ao salvar .rs/Cargo.toml"
     Write-Host "  onethydev tui          Compila incrementalmente e abre a TUI nativa em Rust"
+    Write-Host "  onethydev desktop      Compila debug do app Desktop Tauri nativo (sem tocar producao)"
     Write-Host "  onethydev ui           Sobe o backend Rust + Vite HMR (<100ms) para editar a UI sem recompilar Rust"
     Write-Host "  onethydev logs         Acompanha os logs organizados em tempo real (onethycode-dev/logs/onethy.log)"
     Write-Host "  onethydev sync         Sincroniza packages/app/dist -> web-ui instalada (sem arquivos .map)"
@@ -173,6 +179,29 @@ switch ($normalized) {
         }
         & $DebugExe doctor
         exit $LASTEXITCODE
+    }
+    "desktop" {
+        $env:CARGO_TARGET_DIR = "C:\Users\Public\onethy-target-dev"
+        $drive = @("O:", "R:", "T:", "X:", "Y:", "Z:") | Where-Object { -not (Test-Path "$_\\") } | Select-Object -First 1
+        if (-not $drive) { throw "Nenhuma letra de unidade livre para subst" }
+        subst $drive $RepoRoot
+        if ($LASTEXITCODE -ne 0) { throw "subst falhou" }
+        try {
+            Write-Host "[onethydev] Compilando onethy-desktop em debug (isolado da producao)..." -ForegroundColor Cyan
+            Push-Location "$drive\crates\onethy-desktop"
+            try {
+                & cargo build
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } finally {
+                Pop-Location
+            }
+        } finally {
+            subst $drive /D | Out-Null
+        }
+        $desktopExe = "C:\Users\Public\onethy-target-dev\debug\onethy-desktop.exe"
+        Write-Host "[onethydev] Abrindo OnethyCode Desktop Dev..." -ForegroundColor Green
+        Start-Process -FilePath $desktopExe | Out-Null
+        exit 0
     }
     "logs" {
         if (-not (Test-Path $DebugExe)) {

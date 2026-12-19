@@ -1285,6 +1285,7 @@ dependencies = [
  "chrono",
  "dirs",
  "futures-util",
+ "ignore",
  "onethy-browser",
  "onethy-protocol",
  "onethy-providers",
@@ -1393,9 +1394,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "crossterm",
+ "futures-util",
  "onethy-core",
  "onethy-protocol",
  "ratatui",
+ "reqwest",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 

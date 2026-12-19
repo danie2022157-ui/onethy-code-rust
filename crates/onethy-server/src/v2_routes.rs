@@ -11,7 +11,7 @@ use futures_util::stream::{self, Stream};
 use onethy_core::git;
 use onethy_protocol::v2::{
     CreatePtyRequestV2, CreateSessionRequestV2, CursorPage, DataEnvelope, EventEnvelopeV2,
-    FsEntryV2, LocationEnvelope, LocationPublicRef, McpResourceCatalog, MigrationStatusV2,
+    FsEntryV2, LocationEnvelope, LocationPublicRef, MigrationStatusV2,
     ModelRef, PageCursor, PermissionReplyRequestV2, PromptRequestV2, PtyConnectTokenResponse,
     ScheduleInfoV2, ServerCapabilities, ServerInfoResponse, ServerPaths, UpdatePtyRequestV2,
     ProjectTimeV2,
@@ -32,9 +32,9 @@ pub fn v2_router() -> Router<AppState> {
         .route("/api/experimental/migration/v1", get(migration_v1))
         // Location, project, worktree, config
         .route("/api/location", get(location_get))
-        .route("/api/location/reload", post(no_content))
+        .route("/api/location/reload", post(location_reload))
         .route("/api/project", get(project_list))
-        .route("/api/project/:id", patch(project_update))
+        .route("/api/project/:id", patch(project_update).delete(project_delete))
         .route("/api/worktree", get(worktree_list).post(worktree_create).delete(worktree_remove))
         .route("/api/worktree/refresh", post(no_content))
         .route("/api/config", get(config_v2_get).put(crate::put_config))
@@ -77,6 +77,7 @@ pub fn v2_router() -> Router<AppState> {
         .route("/api/experimental/mcp/:server/connect", post(mcp_connect))
         .route("/api/experimental/mcp/:server/disconnect", post(mcp_disconnect))
         .route("/api/experimental/client-mcp/token", post(mcp_client_token))
+        .route("/api/experimental/client-mcp", get(mcp_client_ws))
         // Sessions, messages, prompt, permissions, forms
         .route("/api/session", get(session_list).post(session_create))
         .route("/api/session/active", get(session_active))
@@ -153,7 +154,7 @@ pub fn v2_router() -> Router<AppState> {
         .route("/api/fs/read/*path", get(fs_read))
         .route("/api/experimental/fs/write", post(fs_write))
         .route("/api/experimental/fs/mkdir", post(fs_mkdir))
-        .route("/api/experimental/fs/watch", post(no_content).delete(no_content))
+        .route("/api/experimental/fs/watch", post(fs_watch_start).delete(fs_watch_stop))
         .route("/api/vcs", get(vcs_get))
         .route("/api/vcs/init", post(vcs_init))
         .route("/api/vcs/base", get(vcs_base))
@@ -228,6 +229,15 @@ pub fn v2_router() -> Router<AppState> {
         .route("/api/experimental/logs", get(logs_read).delete(logs_clear))
         .route("/api/experimental/logs/export", post(logs_export))
         .route("/api/experimental/logs/stream", get(logs_stream_sse))
+        .route("/api/experimental/ssh/hosts", get(ssh_hosts))
+        .route("/api/experimental/ssh/tunnels", get(ssh_tunnels))
+        .route("/api/experimental/ssh/connect", post(ssh_connect))
+        .route("/api/experimental/ssh/disconnect", post(ssh_disconnect))
+        .route("/api/experimental/desktop/pick-directory", post(desktop_pick_directory))
+        .route("/api/experimental/desktop/pick-files", post(desktop_pick_files))
+        .route("/api/experimental/desktop/open-path", post(desktop_open_path))
+        .route("/api/experimental/desktop/reveal-path", post(desktop_reveal_path))
+        .route("/api/experimental/desktop/check-updates", get(desktop_check_updates))
 }
 
 fn parse_query_params(raw_query: Option<&str>) -> Vec<(String, String)> {
@@ -373,8 +383,16 @@ async fn location_get(
     Json(state.engine.location_info_v2(&dir))
 }
 
-async fn project_list(State(state): State<AppState>) -> impl IntoResponse {
-    Json(state.engine.projects_v2(&default_workspace_dir()))
+async fn project_list(State(state): State<AppState>, RawQuery(q): RawQuery) -> impl IntoResponse {
+    let params = parse_query_params(q.as_deref());
+    let include_archived = query_param(&params, "archived")
+        .map(|v| v == "true")
+        .unwrap_or(false);
+    let mut projects = state.engine.projects_v2(&default_workspace_dir());
+    if !include_archived {
+        projects.retain(|p| p.time.archived.is_none());
+    }
+    Json(projects)
 }
 
 async fn project_update(
@@ -382,16 +400,60 @@ async fn project_update(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
-    let projects = state.engine.projects_v2(&default_workspace_dir());
+    let projects = state.engine.store.list_projects_v2().unwrap_or_default();
     if let Some(mut p) = projects.into_iter().find(|p| p.id == id) {
         if let Some(name) = body.get("name").and_then(Value::as_str) {
             p.name = Some(name.to_string());
         }
+        if let Some(canonical) = body.get("canonical").and_then(Value::as_str) {
+            p.canonical = canonical.to_string();
+        }
+        if let Some(icon) = body.get("icon") {
+            p.icon = if icon.is_null() { None } else { Some(icon.clone()) };
+        }
+        if let Some(commands) = body.get("commands") {
+            p.commands = if commands.is_null() {
+                None
+            } else {
+                Some(commands.clone())
+            };
+        }
+        if let Some(archived) = body.get("archived").and_then(Value::as_bool) {
+            p.time.archived = archived.then(onethy_storage::v2_store::now_ms);
+        }
+        p.time.updated = onethy_storage::v2_store::now_ms();
         let _ = state.engine.store.upsert_project_v2(&p);
-        state.engine.emit_v2("project.updated", None, serde_json::to_value(&p).unwrap_or_default());
+        tracing::info!("[project] Updated id={} archived={:?}", p.id, p.time.archived);
+        state
+            .engine
+            .emit_v2("project.updated", None, serde_json::to_value(&p).unwrap_or_default());
         return Json(p).into_response();
     }
     (StatusCode::NOT_FOUND, Json(json!({ "error": "project not found" }))).into_response()
+}
+
+async fn project_delete(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let projects = state.engine.store.list_projects_v2().unwrap_or_default();
+    if let Some(mut p) = projects.into_iter().find(|p| p.id == id) {
+        let now = onethy_storage::v2_store::now_ms();
+        p.time.archived = Some(now);
+        p.time.updated = now;
+        let _ = state.engine.store.upsert_project_v2(&p);
+        state
+            .engine
+            .emit_v2("project.updated", None, serde_json::to_value(&p).unwrap_or_default());
+    }
+    let sessions = state.engine.store.list_sessions_v2()?;
+    for s in sessions {
+        if s.project_id == id {
+            let _ = state.engine.delete_session_v2(&s.id)?;
+        }
+    }
+    tracing::info!("[project] Deleted/archived id={} and its sessions", id);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn worktree_list(
@@ -681,9 +743,13 @@ async fn mcp_list(
     loc_env(&dir, state.engine.mcp_servers_v2(Some(FsPath::new(&dir))))
 }
 
-async fn mcp_resources(headers: HeaderMap, RawQuery(q): RawQuery) -> impl IntoResponse {
+async fn mcp_resources(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+) -> impl IntoResponse {
     let dir = extract_directory(&headers, q.as_deref());
-    loc_env(&dir, McpResourceCatalog::default())
+    loc_env(&dir, state.engine.mcp_resources_v2().await)
 }
 
 async fn session_list(
@@ -749,9 +815,9 @@ async fn session_patch(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(body): Json<Value>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<StatusCode, ApiError> {
     let Some(mut s) = state.engine.get_session_v2(&id)? else {
-        return Ok((StatusCode::NOT_FOUND, Json(json!({ "error": "session not found" }))).into_response());
+        return Ok(StatusCode::NOT_FOUND);
     };
     if let Some(title) = body.get("title").and_then(Value::as_str) {
         s.title = Some(title.to_string());
@@ -760,6 +826,14 @@ async fn session_patch(
             Some(&s.location.directory),
             json!({ "sessionID": id, "title": title }),
         );
+    }
+    if let Some(meta) = body.get("metadata") {
+        s.metadata = if meta.is_null() { None } else { Some(meta.clone()) };
+    }
+    if let Some(perms) = body.get("permissions") {
+        if let Ok(parsed) = serde_json::from_value(perms.clone()) {
+            s.permissions = Some(parsed);
+        }
     }
     if let Some(archived) = body.get("archived").and_then(Value::as_bool) {
         s.time.archived = archived.then(onethy_storage::v2_store::now_ms);
@@ -771,13 +845,19 @@ async fn session_patch(
     }
     s.time.updated = onethy_storage::v2_store::now_ms();
     state.engine.store.put_session_v2(&s)?;
-    Ok(Json(DataEnvelope { data: s }).into_response())
+    state.engine.emit_v2(
+        "session.updated",
+        Some(&s.location.directory),
+        serde_json::to_value(&s).unwrap_or_default(),
+    );
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn session_delete(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
+    tracing::info!("[session] DELETE /api/session/{}", id);
     let _ = state.engine.delete_session_v2(&id)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1943,7 +2023,8 @@ async fn session_revert_stage(
         .get("messageID")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let revert = state.engine.stage_revert_v2(&id, msg_id)?;
+    let restore_files = body.get("files").and_then(Value::as_bool).unwrap_or(false);
+    let revert = state.engine.stage_revert_v2(&id, msg_id, restore_files)?;
     Ok(Json(DataEnvelope { data: revert }))
 }
 
@@ -2562,7 +2643,7 @@ pub async fn serve_web_asset(Path(file): Path<String>) -> Response {
 
     if file.starts_with("index-") && file.ends_with(".js") {
         if let Ok(text) = String::from_utf8(bytes.clone()) {
-            let patch = r#"platform:`web`,async readLogs(o={}){const p=new URLSearchParams();if(o.source)p.set("source",o.source);if(o.level)p.set("level",o.level);if(o.search)p.set("search",o.search);if(o.lines)p.set("lines",String(o.lines));const r=await fetch("/api/experimental/logs?"+p.toString());if(!r.ok)throw new Error("HTTP "+r.status);return r.json()},async exportDebugLogs(){const r=await fetch("/api/experimental/logs/export",{method:"POST"});if(!r.ok)throw new Error("HTTP "+r.status);const d=await r.json();return d.path},draftStore:"#;
+            let patch = r#"platform:`web`,async openDirectoryPickerDialog(){const r=await fetch("/api/experimental/desktop/pick-directory",{method:"POST"});if(!r.ok)return null;const d=await r.json();return d.path||null},async openPath(path,app){await fetch("/api/experimental/desktop/open-path",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path,app})})},async revealPath(path){const r=await fetch("/api/experimental/desktop/reveal-path",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path})});return r.ok},async readLogs(o={}){const p=new URLSearchParams();if(o.source)p.set("source",o.source);if(o.level)p.set("level",o.level);if(o.search)p.set("search",o.search);if(o.lines)p.set("lines",String(o.lines));const r=await fetch("/api/experimental/logs?"+p.toString());if(!r.ok)throw new Error("HTTP "+r.status);return r.json()},async exportDebugLogs(){const r=await fetch("/api/experimental/logs/export",{method:"POST"});if(!r.ok)throw new Error("HTTP "+r.status);const d=await r.json();return d.path},draftStore:"#;
             let patched = text
                 .replace("platform:`web`,draftStore:", patch)
                 .replace("platform:\"web\",draftStore:", patch);
@@ -2580,4 +2661,213 @@ pub async fn serve_web_asset(Path(file): Path<String>) -> Response {
     }
 
     ([(header::CONTENT_TYPE, mime)], Body::from(bytes)).into_response()
+}
+
+async fn location_reload(State(state): State<AppState>) -> StatusCode {
+    state.engine.invalidate_discovery_cache();
+    StatusCode::NO_CONTENT
+}
+
+async fn fs_watch_start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+) -> StatusCode {
+    let dir = extract_directory(&headers, q.as_deref());
+    state
+        .engine
+        .watcher()
+        .watch(dir, state.engine.v2.events.clone());
+    StatusCode::NO_CONTENT
+}
+
+async fn fs_watch_stop(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+) -> StatusCode {
+    let dir = extract_directory(&headers, q.as_deref());
+    let _ = state.engine.watcher().unwatch(&dir);
+    StatusCode::NO_CONTENT
+}
+
+async fn mcp_client_ws(ws: WebSocketUpgrade) -> impl IntoResponse {
+    ws.on_upgrade(|mut socket| async move {
+        tracing::info!("[mcp] Client MCP WebSocket attached");
+        while let Some(Ok(msg)) = socket.recv().await {
+            match msg {
+                WsMessage::Text(txt) => {
+                    if let Ok(req) = serde_json::from_str::<Value>(&txt) {
+                        let id = req.get("id").cloned().unwrap_or(Value::Null);
+                        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                        let reply = match method {
+                            "initialize" => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocolVersion": "2024-11-05",
+                                    "capabilities": { "tools": {} },
+                                    "serverInfo": { "name": "OnethyCode-Rust", "version": env!("CARGO_PKG_VERSION") }
+                                }
+                            }),
+                            "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                            "tools/list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": [] } }),
+                            _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                        };
+                        let _ = socket.send(WsMessage::Text(reply.to_string())).await;
+                    }
+                }
+                WsMessage::Close(_) => break,
+                _ => {}
+            }
+        }
+        tracing::info!("[mcp] Client MCP WebSocket detached");
+    })
+}
+
+async fn ssh_hosts() -> impl IntoResponse {
+    Json(onethy_core::ssh::SshManager::list_hosts())
+}
+
+async fn ssh_tunnels(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.engine.ssh().list_tunnels())
+}
+
+async fn ssh_connect(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+    let host = body.get("host").and_then(Value::as_str).unwrap_or("");
+    let remote_port = body
+        .get("remotePort")
+        .and_then(Value::as_u64)
+        .unwrap_or(4096) as u16;
+    let local_port = body
+        .get("localPort")
+        .and_then(Value::as_u64)
+        .map(|p| p as u16);
+    match state.engine.ssh().connect(host, remote_port, local_port).await {
+        Ok(info) => Json(info).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn ssh_disconnect(State(state): State<AppState>, Json(body): Json<Value>) -> StatusCode {
+    if let Some(id) = body.get("id").and_then(Value::as_str) {
+        let _ = state.engine.ssh().disconnect(id).await;
+    }
+    StatusCode::NO_CONTENT
+}
+
+async fn desktop_pick_directory() -> impl IntoResponse {
+    let selected = tokio::task::spawn_blocking(pick_directory_native)
+        .await
+        .ok()
+        .flatten();
+    Json(json!({ "path": selected }))
+}
+
+async fn desktop_pick_files() -> impl IntoResponse {
+    let selected = tokio::task::spawn_blocking(pick_files_native)
+        .await
+        .unwrap_or_default();
+    Json(json!({ "paths": selected }))
+}
+
+async fn desktop_open_path(Json(body): Json<Value>) -> StatusCode {
+    let target = body.get("path").and_then(Value::as_str).unwrap_or("");
+    let app = body.get("app").and_then(Value::as_str);
+    if !target.is_empty() {
+        open_path_native(target, app);
+    }
+    StatusCode::NO_CONTENT
+}
+
+async fn desktop_reveal_path(Json(body): Json<Value>) -> impl IntoResponse {
+    let target = body.get("path").and_then(Value::as_str).unwrap_or("");
+    let ok = if !target.is_empty() {
+        reveal_path_native(target)
+    } else {
+        false
+    };
+    Json(json!({ "ok": ok }))
+}
+
+async fn desktop_check_updates() -> impl IntoResponse {
+    Json(onethy_core::v2_engine::check_github_updates_v2().await)
+}
+
+fn pick_directory_native() -> Option<String> {
+    #[cfg(windows)]
+    {
+        let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.ShowNewFolderButton = $true; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }";
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-STA", "-Command", script])
+            .output()
+            .ok()?;
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!path.is_empty()).then_some(path)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+fn pick_files_native() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Multiselect = $true; if ($d.ShowDialog() -eq 'OK') { $d.FileNames | ForEach-Object { Write-Output $_ } }";
+        let Ok(out) = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-STA", "-Command", script])
+            .output()
+        else {
+            return Vec::new();
+        };
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+fn open_path_native(target: &str, app: Option<&str>) {
+    #[cfg(windows)]
+    {
+        let prog = match app.unwrap_or("explorer") {
+            "vscode" | "code" => "code",
+            "cursor" => "cursor",
+            "terminal" | "wt" => "wt.exe",
+            _ => "explorer.exe",
+        };
+        let mut cmd = std::process::Command::new(prog);
+        if prog == "wt.exe" {
+            cmd.args(["-d", target]);
+        } else {
+            cmd.arg(target);
+        }
+        let _ = cmd.spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (target, app);
+        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+    }
+}
+
+fn reveal_path_native(target: &str) -> bool {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(format!("/select,{target}"))
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("xdg-open").arg(target).spawn().is_ok()
+    }
 }

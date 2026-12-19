@@ -349,6 +349,10 @@ pub enum ContentPart {
     Text {
         text: String,
     },
+    Image {
+        mime_type: String,
+        data_base64: String,
+    },
     Reasoning {
         text: String,
     },

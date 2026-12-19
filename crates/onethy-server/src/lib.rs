@@ -117,7 +117,7 @@ pub fn build_router(engine: Arc<OnethyEngine>) -> Router {
             .route("/sw.js", get(v2_routes::noop_service_worker))
             .route("/_assets/:file", get(v2_routes::serve_web_asset))
             .fallback_service(
-                ServeDir::new(web_ui_dir).not_found_service(ServeFile::new(index_file)),
+                ServeDir::new(web_ui_dir).fallback(ServeFile::new(index_file)),
             )
     } else {
         api_router
@@ -1083,6 +1083,152 @@ mod tests {
         let exp_path = exp_resp["path"].as_str().unwrap().to_string();
         assert!(std::path::Path::new(&exp_path).is_file(), "exported bundle missing: {exp_path}");
         let _ = fs::remove_file(&exp_path);
+
+        // Watcher, SSH, location reload, MCP resources
+        let watch_on = client
+            .post(format!("{base}/api/experimental/fs/watch"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(watch_on.status(), reqwest::StatusCode::NO_CONTENT);
+        let watch_off = client
+            .delete(format!("{base}/api/experimental/fs/watch"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(watch_off.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let ssh_hosts: Value = client
+            .get(format!("{base}/api/experimental/ssh/hosts"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(ssh_hosts.is_array());
+        let ssh_tunnels: Value = client
+            .get(format!("{base}/api/experimental/ssh/tunnels"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(ssh_tunnels.is_array());
+
+        let reloaded = client
+            .post(format!("{base}/api/location/reload"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reloaded.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let mcp_res: Value = client
+            .get(format!("{base}/api/mcp/resource"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(mcp_res["data"]["resources"].is_array());
+
+        // Project archive/unarchive & Session archive + recursive delete
+        let projects_before: Value = client
+            .get(format!("{base}/api/project"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let pid = projects_before[0]["id"].as_str().unwrap().to_string();
+        let archived_proj: Value = client
+            .patch(format!("{base}/api/project/{pid}"))
+            .json(&json!({ "archived": true }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(archived_proj["time"]["archived"].is_number(), "expected archived timestamp: {archived_proj}");
+        let active_after: Value = client
+            .get(format!("{base}/api/project"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            !active_after
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["id"] == pid),
+            "archived project should be hidden by default: {active_after}"
+        );
+        let with_archived: Value = client
+            .get(format!("{base}/api/project?archived=true"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(with_archived
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == pid));
+        let unarchived_proj: Value = client
+            .patch(format!("{base}/api/project/{pid}"))
+            .json(&json!({ "archived": false }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(unarchived_proj["time"]["archived"].is_null());
+
+        let child_ses: Value = client
+            .post(format!("{base}/api/session"))
+            .json(&json!({ "title": "Child", "parentID": sid }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let child_id = child_ses["data"]["id"].as_str().unwrap().to_string();
+        let patch_arch = client
+            .patch(format!("{base}/api/session/{sid}"))
+            .json(&json!({ "archived": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(patch_arch.status(), reqwest::StatusCode::NO_CONTENT);
+        let del_parent = client
+            .delete(format!("{base}/api/session/{sid}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_parent.status(), reqwest::StatusCode::NO_CONTENT);
+        let get_parent = client
+            .get(format!("{base}/api/session/{sid}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get_parent.status(), reqwest::StatusCode::NOT_FOUND);
+        let get_child = client
+            .get(format!("{base}/api/session/{child_id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get_child.status(), reqwest::StatusCode::NOT_FOUND);
 
         handle.abort();
         let _ = fs::remove_dir_all(root);

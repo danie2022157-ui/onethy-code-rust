@@ -10,6 +10,7 @@ base64.workspace = true
 chrono.workspace = true
 dirs.workspace = true
 futures-util.workspace = true
+ignore.workspace = true
 onethy-browser = { path = "../onethy-browser" }
 onethy-protocol = { path = "../onethy-protocol" }
 onethy-providers = { path = "../onethy-providers" }
