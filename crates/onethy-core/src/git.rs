@@ -375,6 +375,123 @@ pub async fn git_run_simple(cwd: &Path, args: &[String]) -> Result<String, Strin
     Ok(stdout)
 }
 
+pub async fn git_commit_detail(cwd: &Path, hash: &str) -> Result<Value, String> {
+    let (code, meta_out, stderr) = git_cmd(
+        cwd,
+        &[
+            "show",
+            "--no-patch",
+            "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%ct%x1f%s%x1f%b%x1f%D",
+            hash,
+        ],
+    )
+    .await?;
+    if code != 0 {
+        return Err(if stderr.trim().is_empty() {
+            format!("git show failed for {hash}")
+        } else {
+            stderr
+        });
+    }
+    let fields: Vec<&str> = meta_out.trim_end_matches(['\r', '\n']).split('\x1f').collect();
+    let full_hash = fields.first().copied().unwrap_or(hash);
+    let short_hash = fields.get(1).copied().unwrap_or(hash);
+    let parents: Vec<&str> = fields
+        .get(2)
+        .copied()
+        .unwrap_or("")
+        .split_whitespace()
+        .collect();
+    let author_name = fields.get(3).copied().unwrap_or("");
+    let author_email = fields.get(4).copied().unwrap_or("");
+    let date_ms = fields
+        .get(5)
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(0)
+        * 1000;
+    let subject = fields.get(6).copied().unwrap_or("");
+    let body_raw = fields.get(7).copied().unwrap_or("").trim();
+    let refs: Vec<&str> = fields
+        .get(8)
+        .copied()
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut status_map = std::collections::HashMap::<String, String>::new();
+    if let Ok((0, ns_out, _)) = git_cmd(cwd, &["show", "--name-status", "--format=", hash]).await {
+        for line in ns_out.lines() {
+            let mut parts = line.split('\t');
+            if let (Some(st), Some(path)) = (parts.next(), parts.next_back()) {
+                if !path.trim().is_empty() {
+                    status_map.insert(path.trim().to_string(), st.trim().to_string());
+                }
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    if let Ok((0, num_out, _)) = git_cmd(cwd, &["show", "--numstat", "--format=", hash]).await {
+        for line in num_out.lines() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() >= 3 {
+                let additions = parts[0].parse::<u64>().unwrap_or(0);
+                let deletions = parts[1].parse::<u64>().unwrap_or(0);
+                let path = parts[2].trim().to_string();
+                let status = status_map
+                    .get(&path)
+                    .cloned()
+                    .unwrap_or_else(|| "M".to_string());
+                files.push(json!({
+                    "path": path,
+                    "status": status,
+                    "additions": additions,
+                    "deletions": deletions,
+                }));
+            }
+        }
+    }
+
+    let raw_patch = git_cmd(cwd, &["show", "--format=", hash])
+        .await
+        .map(|(_, out, _)| out)
+        .unwrap_or_default();
+    const MAX_PATCH_BYTES: usize = 200_000;
+    let truncated = raw_patch.len() > MAX_PATCH_BYTES;
+    let patch = if truncated {
+        let mut end = MAX_PATCH_BYTES;
+        while end > 0 && !raw_patch.is_char_boundary(end) {
+            end -= 1;
+        }
+        raw_patch[..end].to_string()
+    } else {
+        raw_patch
+    };
+
+    let mut commit = json!({
+        "hash": full_hash,
+        "shortHash": short_hash,
+        "parents": parents,
+        "authorName": author_name,
+        "authorEmail": author_email,
+        "date": date_ms,
+        "subject": subject,
+        "refs": refs,
+    });
+    if !body_raw.is_empty() {
+        commit["body"] = json!(body_raw);
+    }
+
+    Ok(json!({
+        "commit": commit,
+        "files": files,
+        "patch": patch,
+        "truncated": truncated,
+    }))
+}
+
 fn split_unified_diff(raw: &str) -> Vec<FileDiffInfoV2> {
     let mut diffs = Vec::new();
     let mut current_patch = String::new();

@@ -385,6 +385,106 @@ impl OnethyStore {
         txn.commit()?;
         Ok(existed)
     }
+
+    pub fn truncate_messages_from_v2(
+        &self,
+        session_id: &str,
+        from_message_id: &str,
+    ) -> Result<usize> {
+        let prefix = format!("{session_id}\0");
+        let keys_to_remove: Vec<String> = {
+            let txn = self.db.begin_read()?;
+            let table = txn.open_table(V2_MESSAGES_TABLE)?;
+            let mut found = false;
+            let mut out = Vec::new();
+            for entry in table.iter()? {
+                let (k, val) = entry?;
+                if !k.value().starts_with(&prefix) {
+                    continue;
+                }
+                if !found {
+                    if let Ok(msg) = serde_json::from_slice::<PublicSessionMessage>(val.value()) {
+                        if message_id(&msg) == from_message_id {
+                            found = true;
+                        }
+                    }
+                }
+                if found {
+                    out.push(k.value().to_string());
+                }
+            }
+            out
+        };
+        if keys_to_remove.is_empty() {
+            return Ok(0);
+        }
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(V2_MESSAGES_TABLE)?;
+            for key in &keys_to_remove {
+                table.remove(key.as_str())?;
+            }
+        }
+        txn.commit()?;
+        Ok(keys_to_remove.len())
+    }
+
+    pub fn update_credential_label(&self, id: &str, label: &str) -> Result<bool> {
+        let creds = self.list_credentials()?;
+        let Some(mut target) = creds.into_iter().find(|c| c.id == id) else {
+            return Ok(false);
+        };
+        target.label = Some(label.to_string());
+        target.time.updated = now_ms();
+        self.put_credential(&target)?;
+        Ok(true)
+    }
+
+    pub fn activate_credential(&self, id: &str) -> Result<bool> {
+        let creds = self.list_credentials()?;
+        let Some(integration_id) = creds
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| c.integration_id.clone())
+        else {
+            return Ok(false);
+        };
+        let now = now_ms();
+        for mut cred in creds {
+            if cred.integration_id == integration_id {
+                cred.active = cred.id == id;
+                cred.time.updated = now;
+                self.put_credential(&cred)?;
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn update_saved_permission(&self, id: &str, patch: &Value) -> Result<bool> {
+        let perms = self.list_saved_permissions()?;
+        let Some(mut target) = perms.into_iter().find(|p| p.id == id) else {
+            return Ok(false);
+        };
+        if let Some(action) = patch
+            .get("action")
+            .or_else(|| patch.get("permission"))
+            .and_then(Value::as_str)
+        {
+            target.action = action.to_string();
+        }
+        if let Some(resource) = patch
+            .get("resource")
+            .or_else(|| patch.get("pattern"))
+            .and_then(Value::as_str)
+        {
+            target.resource = resource.to_string();
+        }
+        if let Some(effect) = patch.get("effect").and_then(Value::as_str) {
+            target.effect = effect.to_string();
+        }
+        self.put_saved_permission(&target)?;
+        Ok(true)
+    }
 }
 
 fn message_id(m: &PublicSessionMessage) -> &str {

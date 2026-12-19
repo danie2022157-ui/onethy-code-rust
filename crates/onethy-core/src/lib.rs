@@ -2,6 +2,7 @@ pub mod git;
 pub mod oauth;
 pub mod pty;
 pub mod scheduler;
+pub mod shell_runner;
 pub mod v2_engine;
 
 use chrono::{DateTime, Utc};

@@ -38,6 +38,11 @@ pub struct V2Runtime {
     pub bus: Arc<RwLock<Vec<Value>>>,
     pub oauth: Arc<OAuthManager>,
     pub pty: Arc<PtyManager>,
+    pub shells: Arc<crate::shell_runner::ShellManager>,
+    pub persistent_ptys: Arc<RwLock<HashMap<String, String>>>,
+    pub session_env: Arc<RwLock<HashMap<String, HashMap<String, String>>>>,
+    pub session_reviews: Arc<RwLock<HashMap<String, Vec<Value>>>>,
+    pub inbox: Arc<RwLock<HashMap<String, Vec<Value>>>>,
     pub scheduler_started: AtomicBool,
 }
 
@@ -84,6 +89,11 @@ impl V2Runtime {
             bus: Arc::new(RwLock::new(Vec::new())),
             oauth: Arc::new(OAuthManager::new()),
             pty: Arc::new(PtyManager::new()),
+            shells: Arc::new(crate::shell_runner::ShellManager::new()),
+            persistent_ptys: Arc::new(RwLock::new(HashMap::new())),
+            session_env: Arc::new(RwLock::new(HashMap::new())),
+            session_reviews: Arc::new(RwLock::new(HashMap::new())),
+            inbox: Arc::new(RwLock::new(HashMap::new())),
             scheduler_started: AtomicBool::new(false),
         }
     }
@@ -92,6 +102,10 @@ impl V2Runtime {
 impl OnethyEngine {
     pub fn pty(&self) -> Arc<PtyManager> {
         Arc::clone(&self.v2.pty)
+    }
+
+    pub fn shells(&self) -> Arc<crate::shell_runner::ShellManager> {
+        Arc::clone(&self.v2.shells)
     }
 
     pub fn subscribe_v2(&self) -> broadcast::Receiver<EventEnvelopeV2> {
@@ -1315,6 +1329,674 @@ impl OnethyEngine {
             .collect()
     }
 
+    pub fn stage_revert_v2(&self, session_id: &str, message_id: &str) -> Result<Value, EngineError> {
+        let mut session = self
+            .store
+            .get_session_v2(session_id)?
+            .ok_or_else(|| EngineError::SessionNotFound(session_id.to_string()))?;
+        let msgs = self.store.list_messages_v2(session_id)?;
+        if !msgs.iter().any(|m| v2_message_id(m) == message_id) {
+            return Err(EngineError::Mcp(format!("message `{message_id}` not found")));
+        }
+        let revert = json!({ "messageID": message_id });
+        session.revert = Some(revert.clone());
+        session.time.updated = now_ms();
+        self.store.put_session_v2(&session)?;
+        self.emit_v2(
+            "session.updated",
+            Some(&session.location.directory),
+            serde_json::to_value(&session).unwrap_or_default(),
+        );
+        Ok(revert)
+    }
+
+    pub fn clear_revert_v2(&self, session_id: &str) -> Result<(), EngineError> {
+        let mut session = self
+            .store
+            .get_session_v2(session_id)?
+            .ok_or_else(|| EngineError::SessionNotFound(session_id.to_string()))?;
+        session.revert = None;
+        session.time.updated = now_ms();
+        self.store.put_session_v2(&session)?;
+        self.emit_v2(
+            "session.updated",
+            Some(&session.location.directory),
+            serde_json::to_value(&session).unwrap_or_default(),
+        );
+        Ok(())
+    }
+
+    pub fn commit_revert_v2(&self, session_id: &str) -> Result<(), EngineError> {
+        let mut session = self
+            .store
+            .get_session_v2(session_id)?
+            .ok_or_else(|| EngineError::SessionNotFound(session_id.to_string()))?;
+        if let Some(msg_id) = session
+            .revert
+            .as_ref()
+            .and_then(|v| v.get("messageID"))
+            .and_then(Value::as_str)
+        {
+            let _ = self.store.truncate_messages_from_v2(session_id, msg_id)?;
+        }
+        session.revert = None;
+        session.time.updated = now_ms();
+        self.store.put_session_v2(&session)?;
+        self.emit_v2(
+            "session.updated",
+            Some(&session.location.directory),
+            serde_json::to_value(&session).unwrap_or_default(),
+        );
+        Ok(())
+    }
+
+    pub fn session_context_v2(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<PublicSessionMessage>, EngineError> {
+        let msgs = self.store.list_messages_v2(session_id)?;
+        let last_compaction = msgs.iter().rposition(|m| {
+            matches!(m, PublicSessionMessage::System { text, .. } if text.starts_with("[Compaction]"))
+        });
+        Ok(match last_compaction {
+            Some(idx) => msgs[idx..].to_vec(),
+            None => msgs,
+        })
+    }
+
+    pub fn compact_session_v2(
+        &self,
+        session_id: &str,
+        id: Option<String>,
+        delivery: Option<String>,
+    ) -> Result<Value, EngineError> {
+        let session = self
+            .store
+            .get_session_v2(session_id)?
+            .ok_or_else(|| EngineError::SessionNotFound(session_id.to_string()))?;
+        let msgs = self.store.list_messages_v2(session_id)?;
+        let mut lines = Vec::new();
+        for m in msgs.iter().rev().take(12).rev() {
+            match m {
+                PublicSessionMessage::User { text, .. } => {
+                    let snippet: String = text.chars().take(160).collect();
+                    lines.push(format!("User: {snippet}"));
+                }
+                PublicSessionMessage::Assistant { content, .. } => {
+                    let text: String = content
+                        .iter()
+                        .filter_map(|p| match p {
+                            AssistantContentPart::Text { text, .. } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if !text.is_empty() {
+                        let snippet: String = text.chars().take(160).collect();
+                        lines.push(format!("Assistant: {snippet}"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let summary = if lines.is_empty() {
+            "[Compaction] Empty conversation.".to_string()
+        } else {
+            format!("[Compaction] Summary of {} messages:\n{}", msgs.len(), lines.join("\n"))
+        };
+        let msg_id = id.unwrap_or_else(|| format!("msg_{}", uuid::Uuid::new_v4().simple()));
+        let now = now_ms();
+        let sys_msg = PublicSessionMessage::System {
+            id: msg_id.clone(),
+            text: summary,
+            description: Some("compaction".to_string()),
+            time: MessageTimeV2 {
+                created: now,
+                streamed: None,
+                completed: Some(now),
+            },
+        };
+        self.store.append_message_v2(session_id, &sys_msg)?;
+        self.emit_v2(
+            "session.message.created",
+            Some(&session.location.directory),
+            json!({ "sessionID": session_id, "message": sys_msg }),
+        );
+        Ok(json!({
+            "id": msg_id,
+            "type": "compaction",
+            "delivery": delivery.unwrap_or_else(|| "steer".to_string()),
+        }))
+    }
+
+    pub fn mark_session_viewed_v2(&self, session_id: &str) -> Result<(), EngineError> {
+        let mut session = self
+            .store
+            .get_session_v2(session_id)?
+            .ok_or_else(|| EngineError::SessionNotFound(session_id.to_string()))?;
+        session.time.viewed = Some(now_ms());
+        self.store.put_session_v2(&session)?;
+        self.emit_v2(
+            "session.updated",
+            Some(&session.location.directory),
+            serde_json::to_value(&session).unwrap_or_default(),
+        );
+        Ok(())
+    }
+
+    pub fn set_session_env_v2(&self, session_id: &str, env: HashMap<String, String>) {
+        self.v2
+            .session_env
+            .write()
+            .expect("session env lock")
+            .insert(session_id.to_string(), env);
+    }
+
+    pub fn list_session_reviews_v2(&self, session_id: &str) -> Vec<Value> {
+        self.v2
+            .session_reviews
+            .read()
+            .expect("reviews lock")
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn decide_session_review_v2(&self, session_id: &str, file: &str, status: &str) -> Value {
+        let now = now_ms();
+        let mut map = self.v2.session_reviews.write().expect("reviews lock");
+        let list = map.entry(session_id.to_string()).or_default();
+        if let Some(existing) = list
+            .iter_mut()
+            .find(|r| r.get("file").and_then(Value::as_str) == Some(file))
+        {
+            let next_ver = existing
+                .get("version")
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                + 1;
+            existing["status"] = json!(status);
+            existing["version"] = json!(next_ver);
+            existing["timeUpdated"] = json!(now);
+            return existing.clone();
+        }
+        let item = json!({
+            "sessionID": session_id,
+            "file": file,
+            "status": status,
+            "startSnapshot": "snap_0",
+            "endSnapshot": "snap_1",
+            "version": 1,
+            "timeCreated": now,
+            "timeUpdated": now,
+        });
+        list.push(item.clone());
+        item
+    }
+
+    pub fn list_inbox_v2(&self, session_id: &str) -> Vec<Value> {
+        self.v2
+            .inbox
+            .read()
+            .expect("inbox lock")
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn cancel_inbox_v2(&self, session_id: &str, inbox_id: &str) {
+        if let Some(list) = self
+            .v2
+            .inbox
+            .write()
+            .expect("inbox lock")
+            .get_mut(session_id)
+        {
+            list.retain(|item| item.get("id").and_then(Value::as_str) != Some(inbox_id));
+        }
+    }
+
+    pub fn update_inbox_v2(&self, session_id: &str, inbox_id: &str, delivery: &str) -> bool {
+        if let Some(list) = self
+            .v2
+            .inbox
+            .write()
+            .expect("inbox lock")
+            .get_mut(session_id)
+        {
+            if let Some(item) = list
+                .iter_mut()
+                .find(|i| i.get("id").and_then(Value::as_str) == Some(inbox_id))
+            {
+                item["delivery"] = json!(delivery);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub async fn wait_session_idle_v2(&self, session_id: &str) {
+        for _ in 0..300 {
+            let busy = self
+                .v2
+                .active_runs
+                .read()
+                .expect("runs")
+                .contains_key(session_id);
+            if !busy {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    pub async fn generate_text_v2(
+        &self,
+        prompt: &str,
+        model_ref: Option<ModelRef>,
+        session_id: Option<&str>,
+    ) -> Result<String, EngineError> {
+        let keys = self.saved_keys_map();
+        let local = self.v2.local_active.read().expect("local").clone();
+        let resolved_ref = model_ref.unwrap_or_else(|| {
+            self.v2
+                .catalog
+                .read()
+                .expect("catalog")
+                .default_model_ref(&keys, &local)
+        });
+        let (route, explicit_key) = {
+            let catalog = self.v2.catalog.read().expect("catalog");
+            let route = catalog
+                .resolve_route(&resolved_ref.provider_id, &resolved_ref.id)
+                .ok_or_else(|| EngineError::UnknownProvider(resolved_ref.provider_id.clone()))?;
+            let key = catalog.has_explicit_key(&resolved_ref.provider_id, &keys);
+            (route, key)
+        };
+        let provider_cfg = self
+            .v2
+            .catalog
+            .read()
+            .expect("catalog")
+            .to_provider_config(&route, explicit_key);
+        let provider = ConfiguredProvider::new(provider_cfg);
+
+        let mut messages = Vec::new();
+        if let Some(sid) = session_id {
+            if let Ok(history_v2) = self.store.list_messages_v2(sid) {
+                messages = convert_v2_to_completion_messages(sid, &history_v2);
+            }
+        }
+        messages.push(Message {
+            id: format!("gen_{}", uuid::Uuid::new_v4().simple()),
+            session_id: session_id.unwrap_or("stateless").to_string(),
+            role: MessageRole::User,
+            parts: vec![ContentPart::Text {
+                text: prompt.to_string(),
+            }],
+            created_at: chrono::Utc::now(),
+        });
+
+        let req = CompletionRequest {
+            model: route.model_id,
+            system_prompt: "You are OnethyCode (100% pure Rust). Respond concisely.".to_string(),
+            messages,
+            tools: Vec::new(),
+        };
+        let mut stream = provider.stream_completion(req).await?;
+        let mut output = String::new();
+        while let Some(chunk) = stream.next().await {
+            match chunk? {
+                StreamDelta::TextDelta(t) => output.push_str(&t),
+                StreamDelta::Done => break,
+                _ => {}
+            }
+        }
+        Ok(output)
+    }
+
+    pub fn voice_models_v2(&self) -> Value {
+        let keys = self.saved_keys_map();
+        let openai_ok = keys.contains_key("openai")
+            || std::env::var("OPENAI_API_KEY")
+                .map(|v| !v.is_empty())
+                .unwrap_or(false);
+        let google_ok = keys.contains_key("google")
+            || keys.contains_key("gemini")
+            || std::env::var("GEMINI_API_KEY")
+                .map(|v| !v.is_empty())
+                .unwrap_or(false);
+        json!({
+            "models": [
+                { "model": "gpt-4o-realtime-preview", "provider": "openai", "transports": ["webrtc", "websocket"], "available": openai_ok },
+                { "model": "gpt-4o-mini-realtime-preview", "provider": "openai", "transports": ["webrtc", "websocket"], "available": openai_ok },
+                { "model": "gemini-2.0-flash-live-001", "provider": "google", "transports": ["websocket"], "available": google_ok }
+            ],
+            "default": "gpt-4o-realtime-preview"
+        })
+    }
+
+    pub async fn create_voice_session_v2(
+        &self,
+        model: &str,
+        transport: &Value,
+        session_cfg: Option<&Value>,
+    ) -> Result<Value, (u16, String)> {
+        let keys = self.saved_keys_map();
+        let api_key = keys
+            .get("openai")
+            .cloned()
+            .or_else(|| std::env::var("OPENAI_API_KEY").ok())
+            .filter(|k| !k.trim().is_empty())
+            .ok_or_else(|| (503, "OpenAI API key not configured for voice session".to_string()))?;
+
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .map_err(|e| (500, e.to_string()))?;
+        let t_type = transport
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("websocket");
+        if t_type == "webrtc" {
+            let sdp = transport
+                .get("sdp")
+                .and_then(Value::as_str)
+                .ok_or_else(|| (400, "missing WebRTC SDP offer".to_string()))?;
+            let resp = client
+                .post("https://api.openai.com/v1/realtime")
+                .query(&[("model", model)])
+                .bearer_auth(&api_key)
+                .header("Content-Type", "application/sdp")
+                .body(sdp.to_string())
+                .send()
+                .await
+                .map_err(|e| (502, e.to_string()))?;
+            if !resp.status().is_success() {
+                let txt = resp.text().await.unwrap_or_default();
+                return Err((502, format!("voice webrtc error: {txt}")));
+            }
+            let answer = resp.text().await.unwrap_or_default();
+            return Ok(json!({ "transport": { "type": "webrtc", "sdp": answer } }));
+        }
+
+        let mut payload = json!({ "model": model });
+        if let Some(Value::Object(map)) = session_cfg {
+            for (k, v) in map {
+                payload[k] = v.clone();
+            }
+        }
+        let resp = client
+            .post("https://api.openai.com/v1/realtime/sessions")
+            .bearer_auth(&api_key)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| (502, e.to_string()))?;
+        if !resp.status().is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            return Err((502, format!("voice session error: {txt}")));
+        }
+        let data: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+        let token = data
+            .pointer("/client_secret/value")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let expires_at = data
+            .pointer("/client_secret/expires_at")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| (now_ms() / 1000) + 60);
+        Ok(json!({
+            "transport": {
+                "type": "websocket",
+                "url": format!("wss://api.openai.com/v1/realtime?model={model}"),
+                "token": token,
+                "expiresAt": expires_at
+            }
+        }))
+    }
+
+    pub async fn upsert_mcp_v2(&self, name: &str, raw_cfg: &Value) -> Result<(), EngineError> {
+        let enabled = raw_cfg
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let cfg_obj = raw_cfg.get("config").unwrap_or(raw_cfg);
+        let transport = if cfg_obj.get("type").and_then(Value::as_str) == Some("remote")
+            || cfg_obj.get("url").and_then(Value::as_str).is_some()
+        {
+            let url = cfg_obj
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let headers = cfg_obj
+                .get("headers")
+                .and_then(Value::as_object)
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            onethy_protocol::McpTransportConfig::Http { url, headers }
+        } else {
+            let (command, args) = if let Some(arr) = cfg_obj.get("command").and_then(Value::as_array)
+            {
+                let mut iter = arr.iter().filter_map(Value::as_str).map(ToString::to_string);
+                let cmd = iter.next().unwrap_or_default();
+                let rest = iter.collect();
+                (cmd, rest)
+            } else {
+                let cmd = cfg_obj
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let rest = cfg_obj
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (cmd, rest)
+            };
+            let env = cfg_obj
+                .get("environment")
+                .or_else(|| cfg_obj.get("env"))
+                .and_then(Value::as_object)
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            onethy_protocol::McpTransportConfig::Stdio { command, args, env }
+        };
+        let srv = onethy_protocol::McpServerConfig {
+            name: name.to_string(),
+            transport,
+            enabled,
+        };
+        let mut cfg = self.config();
+        cfg.mcp_servers.retain(|s| s.name != name);
+        cfg.mcp_servers.push(srv.clone());
+        self.update_config(cfg)?;
+        if enabled {
+            let _ = self.mcp.connect(&srv).await;
+        }
+        self.emit_v2("mcp.updated", None, json!({ "server": name }));
+        Ok(())
+    }
+
+    pub fn remove_mcp_v2(&self, name: &str) -> Result<bool, EngineError> {
+        let mut cfg = self.config();
+        let before = cfg.mcp_servers.len();
+        cfg.mcp_servers.retain(|s| s.name != name);
+        let removed = cfg.mcp_servers.len() != before;
+        if removed {
+            self.update_config(cfg)?;
+            self.emit_v2("mcp.updated", None, json!({ "server": name }));
+        }
+        Ok(removed)
+    }
+
+    pub async fn set_mcp_connected_v2(&self, name: &str, connect: bool) -> Result<bool, EngineError> {
+        let mut cfg = self.config();
+        let Some(pos) = cfg.mcp_servers.iter().position(|s| s.name == name) else {
+            return Ok(false);
+        };
+        cfg.mcp_servers[pos].enabled = connect;
+        let srv = cfg.mcp_servers[pos].clone();
+        self.update_config(cfg)?;
+        if connect {
+            let _ = self.mcp.connect(&srv).await;
+        }
+        self.emit_v2("mcp.updated", None, json!({ "server": name }));
+        Ok(true)
+    }
+
+    pub fn patch_config_v2(&self, patch: &Value) -> Result<(), EngineError> {
+        let mut cfg = self.config();
+        if let Some(p) = patch
+            .get("default_provider")
+            .or_else(|| patch.get("defaultProvider"))
+            .and_then(Value::as_str)
+        {
+            cfg.default_provider = p.to_string();
+        }
+        if let Some(m) = patch
+            .get("default_model")
+            .or_else(|| patch.get("defaultModel"))
+            .and_then(Value::as_str)
+        {
+            cfg.default_model = m.to_string();
+        }
+        if let Some(mode) = patch
+            .get("permission_mode")
+            .or_else(|| patch.get("permissionMode"))
+            .and_then(Value::as_str)
+        {
+            cfg.permission_mode = if mode == "interactive" {
+                PermissionMode::Interactive
+            } else {
+                PermissionMode::Autopilot
+            };
+        }
+        if let Some(steps) = patch
+            .get("max_steps")
+            .or_else(|| patch.get("maxSteps"))
+            .and_then(Value::as_u64)
+        {
+            cfg.max_steps = steps.max(1) as usize;
+        }
+        self.update_config(cfg)?;
+        Ok(())
+    }
+
+    pub fn create_persistent_pty_v2(
+        &self,
+        session_id: &str,
+        default_cwd: &Path,
+        body: &Value,
+    ) -> Result<Value, EngineError> {
+        let req = onethy_protocol::v2::CreatePtyRequestV2 {
+            command: body.get("command").and_then(Value::as_str).map(ToString::to_string),
+            args: body.get("args").and_then(Value::as_array).map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            }),
+            cwd: body.get("cwd").and_then(Value::as_str).map(ToString::to_string),
+            title: body.get("title").and_then(Value::as_str).map(ToString::to_string),
+            size: body.get("size").and_then(|s| serde_json::from_value(s.clone()).ok()),
+        };
+        let info = self.v2.pty.spawn(default_cwd, req)?;
+        self.v2
+            .persistent_ptys
+            .write()
+            .expect("persistent pty lock")
+            .insert(info.id.clone(), session_id.to_string());
+        Ok(format_persistent_pty(session_id, &info))
+    }
+
+    pub fn list_persistent_ptys_v2(&self, session_id: &str) -> Vec<Value> {
+        let map = self.v2.persistent_ptys.read().expect("persistent pty lock");
+        self.v2
+            .pty
+            .list()
+            .into_iter()
+            .filter(|p| map.get(&p.id).map(String::as_str) == Some(session_id))
+            .map(|p| format_persistent_pty(session_id, &p))
+            .collect()
+    }
+
+    pub fn get_persistent_pty_v2(&self, pty_id: &str) -> Option<Value> {
+        let sid = self
+            .v2
+            .persistent_ptys
+            .read()
+            .expect("persistent pty lock")
+            .get(pty_id)
+            .cloned()?;
+        let info = self.v2.pty.get(pty_id)?;
+        Some(format_persistent_pty(&sid, &info))
+    }
+
+    pub fn read_persistent_pty_v2(&self, session_id: &str, lines: usize) -> Option<Value> {
+        let pty_id = {
+            let map = self.v2.persistent_ptys.read().expect("persistent pty lock");
+            map.iter()
+                .find(|(_, sid)| sid.as_str() == session_id)
+                .map(|(pid, _)| pid.clone())?
+        };
+        let info = self.v2.pty.get(&pty_id)?;
+        let (replay, _, _) = self.v2.pty.attach(&pty_id, 0)?;
+        let text_all = String::from_utf8_lossy(&replay);
+        let tail: Vec<&str> = text_all.lines().rev().take(lines.max(1)).collect();
+        let text = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+        let cols = info.size.as_ref().map(|s| s.cols).unwrap_or(80);
+        let rows = info.size.as_ref().map(|s| s.rows).unwrap_or(24);
+        Some(json!({
+            "ptyID": info.id,
+            "title": info.title,
+            "cwd": info.cwd,
+            "foregroundProcess": Value::Null,
+            "screen": {
+                "text": text,
+                "cols": cols,
+                "rows": rows,
+                "cursor": { "x": 0, "y": 0 }
+            }
+        }))
+    }
+
+    pub fn snapshot_persistent_pty_v2(&self, pty_id: &str) -> Option<Value> {
+        let info_val = self.get_persistent_pty_v2(pty_id)?;
+        let (replay, _, _) = self.v2.pty.attach(pty_id, 0)?;
+        Some(json!({
+            "info": info_val,
+            "text": String::from_utf8_lossy(&replay),
+            "checkpoint": [],
+            "cursor": { "x": 0, "y": 0 }
+        }))
+    }
+
+    pub async fn remove_persistent_pty_v2(&self, pty_id: &str) -> bool {
+        self.v2
+            .persistent_ptys
+            .write()
+            .expect("persistent pty lock")
+            .remove(pty_id);
+        self.v2.pty.delete(pty_id).await
+    }
+
     pub fn fork_session_v2(&self, session_id: &str) -> Result<PublicSessionInfo, EngineError> {
         let orig = self
             .store
@@ -1769,6 +2451,37 @@ fn convert_v2_to_completion_messages(
         }
     }
     out
+}
+
+fn v2_message_id(m: &PublicSessionMessage) -> &str {
+    match m {
+        PublicSessionMessage::User { id, .. }
+        | PublicSessionMessage::Assistant { id, .. }
+        | PublicSessionMessage::Idle { id, .. }
+        | PublicSessionMessage::AgentSwitched { id, .. }
+        | PublicSessionMessage::ModelSwitched { id, .. }
+        | PublicSessionMessage::System { id, .. }
+        | PublicSessionMessage::Synthetic { id, .. }
+        | PublicSessionMessage::Skill { id, .. } => id,
+    }
+}
+
+fn format_persistent_pty(session_id: &str, p: &onethy_protocol::v2::PtyInfoV2) -> Value {
+    let cols = p.size.as_ref().map(|s| s.cols).unwrap_or(80);
+    let rows = p.size.as_ref().map(|s| s.rows).unwrap_or(24);
+    json!({
+        "id": p.id,
+        "title": p.title,
+        "command": p.command,
+        "args": p.args,
+        "cwd": p.cwd,
+        "status": p.status,
+        "pid": p.pid,
+        "sessionID": session_id,
+        "foregroundProcess": Value::Null,
+        "size": { "cols": cols, "rows": rows },
+        "output": { "head": 0, "tail": 0 }
+    })
 }
 
 #[cfg(test)]

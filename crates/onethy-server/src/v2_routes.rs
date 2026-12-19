@@ -39,7 +39,9 @@ pub fn v2_router() -> Router<AppState> {
         .route("/api/worktree/refresh", post(no_content))
         .route("/api/config", get(config_v2_get).put(crate::put_config))
         .route("/api/config/shell", get(config_shells))
-        .route("/api/experimental/config", patch(no_content))
+        .route("/api/experimental/config", patch(config_v2_patch))
+        .route("/api/debug/location", get(debug_locations).delete(no_content))
+        .route("/api/pair", post(server_pair))
         // Providers, models, integrations, credentials
         .route("/api/provider", get(provider_list))
         .route("/api/provider/:id", get(provider_get))
@@ -58,8 +60,8 @@ pub fn v2_router() -> Router<AppState> {
             post(integration_oauth_status),
         )
         .route("/api/credential", get(credential_list).post(credential_create))
-        .route("/api/credential/:id", patch(credential_noop).delete(credential_delete))
-        .route("/api/credential/:id/activate", post(credential_noop))
+        .route("/api/credential/:id", patch(credential_update).delete(credential_delete))
+        .route("/api/credential/:id/activate", post(credential_activate))
         // Agents, commands, skills, plugins, mcp, references
         .route("/api/agent", get(agent_list))
         .route("/api/agent/:id", get(agent_get))
@@ -71,31 +73,53 @@ pub fn v2_router() -> Router<AppState> {
         .route("/api/reference", get(empty_loc_list))
         .route("/api/mcp", get(mcp_list).post(crate::add_mcp))
         .route("/api/mcp/resource", get(mcp_resources))
-        .route("/api/experimental/mcp/:server", put(no_content).delete(no_content))
-        .route("/api/experimental/mcp/:server/connect", post(no_content))
-        .route("/api/experimental/mcp/:server/disconnect", post(no_content))
+        .route("/api/experimental/mcp/:server", put(mcp_upsert).delete(mcp_remove))
+        .route("/api/experimental/mcp/:server/connect", post(mcp_connect))
+        .route("/api/experimental/mcp/:server/disconnect", post(mcp_disconnect))
+        .route("/api/experimental/client-mcp/token", post(mcp_client_token))
         // Sessions, messages, prompt, permissions, forms
         .route("/api/session", get(session_list).post(session_create))
         .route("/api/session/active", get(session_active))
         .route("/api/experimental/session/stats", get(session_stats))
         .route("/api/experimental/session/import", post(session_import))
         .route("/api/experimental/session/:id/export", get(session_export))
+        .route("/api/experimental/session/:id/log", get(session_log_sse))
+        .route("/api/experimental/session/:id/wait", post(session_wait))
+        .route(
+            "/api/experimental/session/:id/review",
+            get(session_review_list).put(session_review_decide),
+        )
+        .route(
+            "/api/experimental/session/:id/terminal",
+            get(persistent_pty_list).post(persistent_pty_create),
+        )
+        .route("/api/experimental/session/:id/terminal/read", get(persistent_pty_read))
         .route("/api/session/:id", get(session_get).patch(session_patch).delete(session_delete))
         .route("/api/session/:id/fork", post(session_fork))
         .route("/api/session/:id/move", post(session_move))
         .route("/api/session/:id/shell", post(session_shell))
         .route("/api/session/:id/synthetic", post(session_synthetic))
+        .route("/api/session/:id/background", post(no_content))
+        .route("/api/session/:id/environment", put(session_environment_put))
+        .route("/api/session/:id/generate", post(session_generate))
         .route("/api/session/:id/agent", post(session_switch_agent))
         .route("/api/session/:id/model", post(session_switch_model))
         .route("/api/session/:id/prompt", post(session_prompt))
         .route("/api/session/:id/command", post(session_command))
         .route("/api/experimental/session/:id/skill", post(no_content))
         .route("/api/session/:id/interrupt", post(session_interrupt))
-        .route("/api/session/:id/view", post(no_content))
-        .route("/api/session/:id/compact", post(no_content))
+        .route("/api/session/:id/view", post(session_view))
+        .route("/api/session/:id/compact", post(session_compact))
+        .route("/api/session/:id/revert", axum::routing::delete(session_revert_clear))
+        .route("/api/session/:id/revert/stage", post(session_revert_stage))
+        .route("/api/session/:id/revert/commit", post(session_revert_commit))
         .route("/api/session/:id/diff", get(session_diff))
-        .route("/api/session/:id/context", get(empty_data_obj))
-        .route("/api/session/:id/inbox", get(empty_data_list))
+        .route("/api/session/:id/context", get(session_context))
+        .route("/api/session/:id/inbox", get(session_inbox_list))
+        .route(
+            "/api/session/:id/inbox/:inbox_id",
+            patch(session_inbox_update).delete(session_inbox_cancel),
+        )
         .route("/api/session/:id/message", get(session_messages))
         .route("/api/session/:id/message/:msg_id", get(session_message_get))
         .route(
@@ -116,8 +140,12 @@ pub fn v2_router() -> Router<AppState> {
         // Permissions
         .route("/api/permission/request", get(permission_request_list))
         .route("/api/permission/saved", get(permission_saved_list))
-        .route("/api/permission/saved/:id", patch(no_content).delete(permission_saved_delete))
-        .route("/api/session/:id/permission", get(permission_session_list))
+        .route("/api/permission/saved/:id", patch(permission_saved_patch).delete(permission_saved_delete))
+        .route(
+            "/api/session/:id/permission",
+            get(permission_session_list).post(session_permission_create),
+        )
+        .route("/api/session/:id/permission/:req_id", get(session_permission_get))
         .route("/api/session/:id/permission/:req_id/reply", post(permission_reply))
         // Filesystem & VCS & Git
         .route("/api/fs/list", get(fs_list))
@@ -135,13 +163,13 @@ pub fn v2_router() -> Router<AppState> {
         .route("/api/experimental/git/summary", get(git_summary))
         .route("/api/experimental/git/diff", get(git_diff))
         .route("/api/experimental/git/log", get(git_log))
+        .route("/api/experimental/git/commit", get(git_commit_get).post(git_commit))
         .route("/api/experimental/git/branches", get(git_branches))
         .route("/api/experimental/git/stashes", get(git_stashes))
         .route("/api/experimental/git/remotes", get(git_remotes))
         .route("/api/experimental/git/stage", post(git_stage))
         .route("/api/experimental/git/unstage", post(git_unstage))
         .route("/api/experimental/git/discard", post(git_discard))
-        .route("/api/experimental/git/commit", post(git_commit))
         .route("/api/experimental/git/commit/undo", post(git_commit_undo))
         .route("/api/experimental/git/fetch", post(git_fetch))
         .route("/api/experimental/git/pull", post(git_pull))
@@ -157,15 +185,31 @@ pub fn v2_router() -> Router<AppState> {
         .route("/api/experimental/git/remote/add", post(git_remote_add))
         .route("/api/experimental/git/remote/remove", post(git_remote_remove))
         .route("/api/experimental/git/clone", post(git_clone))
-        // PTY, Terminals, Shell
+        // PTY, Persistent PTY, Terminals, Shell
         .route("/api/pty", get(pty_list).post(pty_create))
         .route("/api/pty/:id", get(pty_get).put(pty_update).delete(pty_delete))
         .route("/api/pty/:id/connect-token", post(pty_connect_token))
         .route("/api/pty/:id/connect", get(pty_connect_ws))
+        .route("/api/experimental/persistent-pty/handoff", post(persistent_pty_handoff))
+        .route("/api/experimental/persistent-pty/shutdown", post(no_content))
+        .route(
+            "/api/experimental/persistent-pty/:id",
+            get(persistent_pty_get)
+                .put(persistent_pty_update)
+                .delete(persistent_pty_remove),
+        )
+        .route("/api/experimental/persistent-pty/:id/snapshot", get(persistent_pty_snapshot))
+        .route(
+            "/api/experimental/persistent-pty/:id/connect-token",
+            post(persistent_pty_connect_token),
+        )
+        .route("/api/experimental/persistent-pty/:id/connect", get(pty_connect_ws))
         .route("/api/experimental/terminals", get(terminals_inventory))
         .route("/api/experimental/terminals/profiles", get(terminal_profiles))
-        .route("/api/shell", get(empty_loc_list))
-        // Schedules (Automations), Memory, Usage, WebSearch, Voice
+        .route("/api/shell", get(shell_list).post(shell_create))
+        .route("/api/shell/:id", get(shell_get).delete(shell_remove))
+        .route("/api/shell/:id/output", get(shell_output))
+        // Schedules (Automations), Memory, Usage, WebSearch, Voice, Generate, Media
         .route("/api/experimental/schedule", get(schedule_list).post(schedule_create))
         .route("/api/experimental/schedule/:id", get(schedule_get).delete(schedule_delete))
         .route("/api/experimental/schedule/:id/pause", post(schedule_pause))
@@ -174,7 +218,13 @@ pub fn v2_router() -> Router<AppState> {
         .route("/api/experimental/usage/limits", get(empty_loc_null))
         .route("/api/websearch/provider", get(websearch_providers))
         .route("/api/websearch", post(websearch_run))
-        .route("/api/experimental/voice/models", get(empty_data_list))
+        .route("/api/experimental/voice/models", get(voice_models))
+        .route("/api/experimental/voice/session", post(voice_session))
+        .route("/api/experimental/generate", post(generate_text))
+        .route("/api/experimental/generate/text", post(generate_text))
+        .route("/api/experimental/generate/image", post(generate_image))
+        .route("/api/experimental/generate/decisions", post(generate_decisions))
+        .route("/api/experimental/media/:hash", get(media_get))
 }
 
 fn parse_query_params(raw_query: Option<&str>) -> Vec<(String, String)> {
@@ -243,16 +293,6 @@ async fn empty_loc_list(headers: HeaderMap, RawQuery(q): RawQuery) -> impl IntoR
 async fn empty_loc_null(headers: HeaderMap, RawQuery(q): RawQuery) -> impl IntoResponse {
     let dir = extract_directory(&headers, q.as_deref());
     loc_env(&dir, Value::Null)
-}
-
-async fn empty_data_list() -> impl IntoResponse {
-    Json(DataEnvelope {
-        data: Vec::<Value>::new(),
-    })
-}
-
-async fn empty_data_obj() -> impl IntoResponse {
-    Json(DataEnvelope { data: json!({}) })
 }
 
 async fn api_info(headers: HeaderMap) -> Json<ServerInfoResponse> {
@@ -534,8 +574,30 @@ async fn credential_create(
     Ok(Json(DataEnvelope { data: entry }))
 }
 
-async fn credential_noop() -> StatusCode {
-    StatusCode::NO_CONTENT
+async fn credential_update(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<StatusCode, ApiError> {
+    let label = body.get("label").and_then(Value::as_str).unwrap_or("");
+    let ok = state.engine.store.update_credential_label(&id, label)?;
+    if !ok {
+        return Ok(StatusCode::NOT_FOUND);
+    }
+    state.engine.emit_v2("credential.updated", None, json!({}));
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn credential_activate(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let ok = state.engine.store.activate_credential(&id)?;
+    if !ok {
+        return Ok(StatusCode::NOT_FOUND);
+    }
+    state.engine.emit_v2("credential.updated", None, json!({}));
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn credential_delete(
@@ -1782,6 +1844,607 @@ async fn websearch_run(
         }
     };
     loc_env(&dir, json!({ "query": query, "results": [{ "snippet": text.chars().take(4000).collect::<String>() }] })).into_response()
+}
+
+async fn config_v2_patch(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<StatusCode, ApiError> {
+    state.engine.patch_config_v2(&body)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn debug_locations(headers: HeaderMap, RawQuery(q): RawQuery) -> impl IntoResponse {
+    let dir = extract_directory(&headers, q.as_deref());
+    Json(vec![LocationPublicRef { directory: dir }])
+}
+
+async fn server_pair() -> impl IntoResponse {
+    let code = format!("{:06}", (onethy_storage::v2_store::now_ms().unsigned_abs() % 1_000_000));
+    let expires_at = onethy_storage::v2_store::now_ms() + 300_000;
+    Json(json!({ "code": code, "expiresAt": expires_at }))
+}
+
+async fn mcp_upsert(
+    State(state): State<AppState>,
+    Path(server): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<StatusCode, ApiError> {
+    state.engine.upsert_mcp_v2(&server, &body).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn mcp_remove(
+    State(state): State<AppState>,
+    Path(server): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let _ = state.engine.remove_mcp_v2(&server)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn mcp_connect(
+    State(state): State<AppState>,
+    Path(server): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let _ = state.engine.set_mcp_connected_v2(&server, true).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn mcp_disconnect(
+    State(state): State<AppState>,
+    Path(server): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let _ = state.engine.set_mcp_connected_v2(&server, false).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn mcp_client_token(headers: HeaderMap, RawQuery(q): RawQuery) -> impl IntoResponse {
+    let dir = extract_directory(&headers, q.as_deref());
+    let ticket = format!("mcp_{}", uuid::Uuid::new_v4().simple());
+    loc_env(
+        &dir,
+        PtyConnectTokenResponse {
+            ticket,
+            expires_in: 60,
+        },
+    )
+}
+
+async fn session_view(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    state.engine.mark_session_viewed_v2(&id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn session_compact(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<Value>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let payload = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let req_id = payload.get("id").and_then(Value::as_str).map(ToString::to_string);
+    let delivery = payload.get("delivery").and_then(Value::as_str).map(ToString::to_string);
+    let item = state.engine.compact_session_v2(&id, req_id, delivery)?;
+    Ok(Json(DataEnvelope { data: item }))
+}
+
+async fn session_revert_stage(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let msg_id = body
+        .get("messageID")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let revert = state.engine.stage_revert_v2(&id, msg_id)?;
+    Ok(Json(DataEnvelope { data: revert }))
+}
+
+async fn session_revert_commit(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    state.engine.commit_revert_v2(&id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn session_revert_clear(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    state.engine.clear_revert_v2(&id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn session_context(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let msgs = state.engine.session_context_v2(&id)?;
+    Ok(Json(DataEnvelope { data: msgs }))
+}
+
+async fn session_inbox_list(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    Json(DataEnvelope {
+        data: state.engine.list_inbox_v2(&id),
+    })
+}
+
+async fn session_inbox_update(
+    State(state): State<AppState>,
+    Path((id, inbox_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> StatusCode {
+    let delivery = body.get("delivery").and_then(Value::as_str).unwrap_or("steer");
+    let _ = state.engine.update_inbox_v2(&id, &inbox_id, delivery);
+    StatusCode::NO_CONTENT
+}
+
+async fn session_inbox_cancel(
+    State(state): State<AppState>,
+    Path((id, inbox_id)): Path<(String, String)>,
+) -> StatusCode {
+    state.engine.cancel_inbox_v2(&id, &inbox_id);
+    StatusCode::NO_CONTENT
+}
+
+async fn session_environment_put(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> StatusCode {
+    let env_map = body
+        .get("env")
+        .unwrap_or(&body)
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+    state.engine.set_session_env_v2(&id, env_map);
+    StatusCode::NO_CONTENT
+}
+
+async fn session_generate(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let prompt = body.get("prompt").and_then(Value::as_str).unwrap_or("");
+    let text = state.engine.generate_text_v2(prompt, None, Some(&id)).await?;
+    Ok(Json(DataEnvelope {
+        data: json!({ "text": text }),
+    }))
+}
+
+async fn session_review_list(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    Json(DataEnvelope {
+        data: state.engine.list_session_reviews_v2(&id),
+    })
+}
+
+async fn session_review_decide(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    let file = body.get("file").and_then(Value::as_str).unwrap_or("");
+    let status = body.get("status").and_then(Value::as_str).unwrap_or("keep");
+    let item = state.engine.decide_session_review_v2(&id, file, status);
+    Json(DataEnvelope { data: item })
+}
+
+async fn session_log_sse() -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let synced = json!({ "type": "synced" }).to_string();
+    let initial = stream::once(async move { Ok::<Event, Infallible>(Event::default().data(synced)) });
+    Sse::new(initial).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("heartbeat"))
+}
+
+async fn session_wait(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> StatusCode {
+    state.engine.wait_session_idle_v2(&id).await;
+    StatusCode::NO_CONTENT
+}
+
+async fn permission_saved_patch(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<StatusCode, ApiError> {
+    let ok = state.engine.store.update_saved_permission(&id, &body)?;
+    Ok(if ok {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    })
+}
+
+async fn session_permission_create(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    let action = body.get("action").and_then(Value::as_str).unwrap_or("bash").to_string();
+    let resources: Vec<String> = body
+        .get("resources")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
+        .unwrap_or_default();
+    let req = onethy_protocol::v2::PermissionRequestV2 {
+        id: format!("perm_{}", uuid::Uuid::new_v4().simple()),
+        session_id: id,
+        action,
+        resources,
+        save: None,
+        metadata: body.get("metadata").cloned(),
+        source: body.get("source").cloned(),
+        message: body.get("message").and_then(Value::as_str).map(ToString::to_string),
+    };
+    state.engine.emit_v2(
+        "permission.asked",
+        None,
+        serde_json::to_value(&req).unwrap_or_default(),
+    );
+    Json(DataEnvelope { data: req })
+}
+
+async fn session_permission_get(
+    State(state): State<AppState>,
+    Path((id, req_id)): Path<(String, String)>,
+) -> Response {
+    let found = state
+        .engine
+        .list_pending_permissions_v2()
+        .into_iter()
+        .find(|p| p.session_id == id && p.id == req_id);
+    match found {
+        Some(p) => Json(DataEnvelope { data: p }).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "permission not found" }))).into_response(),
+    }
+}
+
+async fn git_commit_get(headers: HeaderMap, RawQuery(q): RawQuery) -> Response {
+    let dir = extract_directory(&headers, q.as_deref());
+    let params = parse_query_params(q.as_deref());
+    let hash = query_param(&params, "hash").unwrap_or("HEAD");
+    match git::git_commit_detail(FsPath::new(&dir), hash).await {
+        Ok(detail) => loc_env(&dir, detail).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn shell_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+) -> impl IntoResponse {
+    let dir = extract_directory(&headers, q.as_deref());
+    loc_env(&dir, state.engine.shells().list())
+}
+
+async fn shell_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+    Json(body): Json<Value>,
+) -> Response {
+    let dir = extract_directory(&headers, q.as_deref());
+    let command = body.get("command").and_then(Value::as_str).unwrap_or("").to_string();
+    let cwd = body.get("cwd").and_then(Value::as_str).map(ToString::to_string);
+    let timeout = body.get("timeout").and_then(Value::as_u64);
+    let metadata = body.get("metadata").cloned();
+    match state
+        .engine
+        .shells()
+        .create(FsPath::new(&dir), command, cwd, timeout, metadata)
+        .await
+    {
+        Ok(info) => loc_env(&dir, info).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn shell_get(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+) -> Response {
+    let dir = extract_directory(&headers, q.as_deref());
+    match state.engine.shells().get(&id) {
+        Some(info) => loc_env(&dir, info).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "shell not found" }))).into_response(),
+    }
+}
+
+async fn shell_output(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+) -> Response {
+    let dir = extract_directory(&headers, q.as_deref());
+    let params = parse_query_params(q.as_deref());
+    let cursor = query_param(&params, "cursor")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let limit = query_param(&params, "limit").and_then(|s| s.parse::<usize>().ok());
+    match state.engine.shells().output(&id, cursor, limit) {
+        Some(out) => loc_env(&dir, out).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "shell not found" }))).into_response(),
+    }
+}
+
+async fn shell_remove(State(state): State<AppState>, Path(id): Path<String>) -> StatusCode {
+    let _ = state.engine.shells().remove(&id).await;
+    StatusCode::NO_CONTENT
+}
+
+async fn persistent_pty_list(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    Json(DataEnvelope {
+        data: state.engine.list_persistent_ptys_v2(&id),
+    })
+}
+
+async fn persistent_pty_create(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let dir = extract_directory(&headers, q.as_deref());
+    let info = state
+        .engine
+        .create_persistent_pty_v2(&id, FsPath::new(&dir), &body)?;
+    Ok(Json(DataEnvelope { data: info }))
+}
+
+async fn persistent_pty_read(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    RawQuery(q): RawQuery,
+) -> impl IntoResponse {
+    let params = parse_query_params(q.as_deref());
+    let lines = query_param(&params, "lines")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(24);
+    Json(DataEnvelope {
+        data: state.engine.read_persistent_pty_v2(&id, lines),
+    })
+}
+
+async fn persistent_pty_handoff() -> impl IntoResponse {
+    Json(json!({ "handoff": Value::Null }))
+}
+
+async fn persistent_pty_get(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.engine.get_persistent_pty_v2(&id) {
+        Some(info) => Json(DataEnvelope { data: info }).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "persistent pty not found" }))).into_response(),
+    }
+}
+
+async fn persistent_pty_update(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let size = body
+        .get("size")
+        .and_then(|s| serde_json::from_value(s.clone()).ok());
+    let title = body.get("title").and_then(Value::as_str).map(ToString::to_string);
+    let _ = state.engine.pty().update(&id, UpdatePtyRequestV2 { title, size });
+    match state.engine.get_persistent_pty_v2(&id) {
+        Some(info) => Json(DataEnvelope { data: info }).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "persistent pty not found" }))).into_response(),
+    }
+}
+
+async fn persistent_pty_remove(State(state): State<AppState>, Path(id): Path<String>) -> StatusCode {
+    let _ = state.engine.remove_persistent_pty_v2(&id).await;
+    StatusCode::NO_CONTENT
+}
+
+async fn persistent_pty_snapshot(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.engine.snapshot_persistent_pty_v2(&id) {
+        Some(snap) => Json(DataEnvelope { data: snap }).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "persistent pty not found" }))).into_response(),
+    }
+}
+
+async fn persistent_pty_connect_token(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.engine.pty().mint_token(&id) {
+        Some(ticket) => Json(DataEnvelope {
+            data: PtyConnectTokenResponse {
+                ticket,
+                expires_in: 60,
+            },
+        })
+        .into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "persistent pty not found" }))).into_response(),
+    }
+}
+
+async fn voice_models(State(state): State<AppState>) -> impl IntoResponse {
+    Json(DataEnvelope {
+        data: state.engine.voice_models_v2(),
+    })
+}
+
+async fn voice_session(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("gpt-4o-realtime-preview");
+    let transport = body.get("transport").cloned().unwrap_or_else(|| json!({ "type": "websocket" }));
+    let session_cfg = body.get("session");
+    match state
+        .engine
+        .create_voice_session_v2(model, &transport, session_cfg)
+        .await
+    {
+        Ok(data) => Json(DataEnvelope { data }).into_response(),
+        Err((code, msg)) => {
+            let status = StatusCode::from_u16(code).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+            (status, Json(json!({ "error": msg }))).into_response()
+        }
+    }
+}
+
+async fn generate_text(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let prompt = body.get("prompt").and_then(Value::as_str).unwrap_or("");
+    let model_ref: Option<ModelRef> = body
+        .get("model")
+        .and_then(|m| serde_json::from_value(m.clone()).ok());
+    let text = state.engine.generate_text_v2(prompt, model_ref, None).await?;
+    Ok(Json(DataEnvelope {
+        data: json!({ "text": text }),
+    }))
+}
+
+async fn generate_image(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let keys = state.engine.saved_keys_map();
+    let api_key = keys
+        .get("openai")
+        .cloned()
+        .or_else(|| std::env::var("OPENAI_API_KEY").ok())
+        .filter(|k| !k.trim().is_empty());
+    let Some(api_key) = api_key else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "OpenAI API key not configured for image generation" })),
+        )
+            .into_response();
+    };
+    let prompt = body.get("prompt").and_then(Value::as_str).unwrap_or("");
+    let size = body.get("size").and_then(Value::as_str).unwrap_or("1024x1024");
+    let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(60)).build() else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "http client failed" }))).into_response();
+    };
+    let resp = match client
+        .post("https://api.openai.com/v1/images/generations")
+        .bearer_auth(&api_key)
+        .json(&json!({
+            "model": "gpt-image-1",
+            "prompt": prompt,
+            "size": size,
+            "response_format": "b64_json"
+        }))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_GATEWAY, Json(json!({ "error": e.to_string() }))).into_response(),
+    };
+    let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+    let images: Vec<Value> = val
+        .get("data")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    item.get("b64_json").and_then(Value::as_str).map(|b64| {
+                        json!({ "base64": b64, "mimeType": "image/png" })
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Json(DataEnvelope {
+        data: json!({ "images": images }),
+    })
+    .into_response()
+}
+
+async fn generate_decisions(Json(body): Json<Value>) -> impl IntoResponse {
+    let answers: Vec<Value> = body
+        .get("questions")
+        .and_then(Value::as_array)
+        .map(|qs| {
+            qs.iter()
+                .map(|q| {
+                    let kind = q.get("type").and_then(Value::as_str).unwrap_or("predicate");
+                    match kind {
+                        "choice" => {
+                            let first = q
+                                .get("choices")
+                                .and_then(Value::as_array)
+                                .and_then(|c| c.first())
+                                .cloned()
+                                .unwrap_or_else(|| json!(""));
+                            json!({ "type": "choice", "choice": first, "probability": 0.5 })
+                        }
+                        "score" => json!({ "type": "score", "score": 0.5 }),
+                        _ => json!({ "type": "predicate", "answer": false, "probability": 0.5 }),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Json(DataEnvelope {
+        data: json!({ "answers": answers }),
+    })
+}
+
+async fn media_get(Path(hash): Path<String>) -> Response {
+    if hash.is_empty()
+        || !hash
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+        || hash.contains("..")
+    {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid media hash" }))).into_response();
+    }
+    let data_dir = std::env::var("ONETHY_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            dirs::data_local_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("onethycode")
+        });
+    let file_path = data_dir.join("media").join(&hash);
+    match fs::read(&file_path) {
+        Ok(bytes) => {
+            let mime = guess_mime(&file_path);
+            ([(header::CONTENT_TYPE, mime)], Body::from(bytes)).into_response()
+        }
+        Err(_) => (StatusCode::NOT_FOUND, Json(json!({ "error": "media not found" }))).into_response(),
+    }
 }
 
 fn guess_mime(path: &FsPath) -> &'static str {

@@ -789,6 +789,237 @@ mod tests {
             .unwrap();
         assert!(session_stats["data"]["sessions"].is_number(), "expected session stats number: {session_stats}");
 
+        let syn_msg: Value = client
+            .post(format!("{base}/api/session/{sid}/synthetic"))
+            .json(&json!({ "text": "checkpoint msg" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let syn_id = syn_msg["data"]["id"].as_str().unwrap().to_string();
+
+        let staged: Value = client
+            .post(format!("{base}/api/session/{sid}/revert/stage"))
+            .json(&json!({ "messageID": syn_id }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(staged["data"]["messageID"], syn_id);
+
+        let cleared = client
+            .delete(format!("{base}/api/session/{sid}/revert"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cleared.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let restaged = client
+            .post(format!("{base}/api/session/{sid}/revert/stage"))
+            .json(&json!({ "messageID": syn_id }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(restaged.status(), reqwest::StatusCode::OK);
+
+        let committed = client
+            .post(format!("{base}/api/session/{sid}/revert/commit"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(committed.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let compacted: Value = client
+            .post(format!("{base}/api/session/{sid}/compact"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(compacted["data"]["type"], "compaction");
+
+        let context: Value = client
+            .get(format!("{base}/api/session/{sid}/context"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(context["data"].is_array(), "expected context array: {context}");
+        assert!(
+            context["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["type"] == "system"
+                    && m["text"]
+                        .as_str()
+                        .unwrap_or("")
+                        .starts_with("[Compaction]")),
+            "expected compaction system message in context: {context}"
+        );
+
+        let viewed = client
+            .post(format!("{base}/api/session/{sid}/view"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(viewed.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let inbox: Value = client
+            .get(format!("{base}/api/session/{sid}/inbox"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(inbox["data"].is_array(), "expected inbox array: {inbox}");
+
+        let sh_cmd = if cfg!(windows) {
+            "Write-Output 'ok-shell'"
+        } else {
+            "echo ok-shell"
+        };
+        let sh_created: Value = client
+            .post(format!("{base}/api/shell"))
+            .json(&json!({ "command": sh_cmd, "timeout": 10000 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sh_id = sh_created["data"]["id"].as_str().unwrap().to_string();
+        let sh_out: Value = client
+            .get(format!("{base}/api/shell/{sh_id}/output"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(sh_out["data"]["output"].is_string());
+        let sh_del = client
+            .delete(format!("{base}/api/shell/{sh_id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sh_del.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let voice_models: Value = client
+            .get(format!("{base}/api/experimental/voice/models"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(voice_models["data"]["models"].is_array(), "expected voice models array: {voice_models}");
+
+        let ppty_created: Value = client
+            .post(format!("{base}/api/experimental/session/{sid}/terminal"))
+            .json(&json!({ "title": "Persistent Test" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ppty_id = ppty_created["data"]["id"].as_str().unwrap().to_string();
+        let ppty_list: Value = client
+            .get(format!("{base}/api/experimental/session/{sid}/terminal"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            ppty_list["data"].as_array().map(|a| !a.is_empty()).unwrap_or(false),
+            "expected persistent pty list: {ppty_list}"
+        );
+        let ppty_snap: Value = client
+            .get(format!("{base}/api/experimental/persistent-pty/{ppty_id}/snapshot"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ppty_snap["data"]["info"]["id"], ppty_id);
+        let ppty_del = client
+            .delete(format!("{base}/api/experimental/persistent-pty/{ppty_id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ppty_del.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let cfg_patch = client
+            .patch(format!("{base}/api/experimental/config"))
+            .json(&json!({ "maxSteps": 20 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cfg_patch.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let cred_created: Value = client
+            .post(format!("{base}/api/credential"))
+            .json(&json!({ "integrationID": "openai", "label": "Initial", "value": { "key": "sk-test" } }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let cid = cred_created["data"]["id"].as_str().unwrap().to_string();
+        let cred_patch = client
+            .patch(format!("{base}/api/credential/{cid}"))
+            .json(&json!({ "label": "Updated" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cred_patch.status(), reqwest::StatusCode::NO_CONTENT);
+        let cred_act = client
+            .post(format!("{base}/api/credential/{cid}/activate"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cred_act.status(), reqwest::StatusCode::NO_CONTENT);
+        let cred_del = client
+            .delete(format!("{base}/api/credential/{cid}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cred_del.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let mcp_put = client
+            .put(format!("{base}/api/experimental/mcp/test-srv"))
+            .json(&json!({ "enabled": false, "config": { "type": "remote", "url": "http://127.0.0.1:9999/mcp" } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mcp_put.status(), reqwest::StatusCode::NO_CONTENT);
+        let mcp_disc = client
+            .post(format!("{base}/api/experimental/mcp/test-srv/disconnect"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mcp_disc.status(), reqwest::StatusCode::NO_CONTENT);
+        let mcp_del = client
+            .delete(format!("{base}/api/experimental/mcp/test-srv"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mcp_del.status(), reqwest::StatusCode::NO_CONTENT);
+
         handle.abort();
         let _ = fs::remove_dir_all(root);
     }
