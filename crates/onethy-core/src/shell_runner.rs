@@ -195,20 +195,29 @@ impl ShellManager {
                 Ok(Ok(status)) => {
                     guard.status = "exited".to_string();
                     guard.exit = status.code();
+                    tracing::info!("[shell] Exited exit={:?}", guard.exit);
                 }
-                Ok(Err(_)) => {
+                Ok(Err(e)) => {
                     guard.status = "exited".to_string();
                     guard.exit = Some(-1);
+                    tracing::warn!("[shell] Wait failed: {e}");
                 }
                 Err(()) => {
                     guard.status = "timeout".to_string();
                     guard.signal = Some("SIGTERM".to_string());
+                    tracing::warn!("[shell] Timed out and killed");
                 }
             }
         });
 
         *entry.abort.lock().await = Some(join.abort_handle());
         let snapshot = entry.to_info();
+        tracing::info!(
+            "[shell] Spawned id={} cwd={} cmd={}",
+            id,
+            entry.cwd,
+            entry.command
+        );
         self.shells
             .write()
             .expect("shells lock")

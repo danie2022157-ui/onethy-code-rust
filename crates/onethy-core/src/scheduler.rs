@@ -17,6 +17,7 @@ pub fn start_scheduler(engine: Arc<OnethyEngine>) {
     }
 
     tokio::spawn(async move {
+        tracing::info!("[scheduler] Background scheduler started (interval=5s)");
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         loop {
             interval.tick().await;
@@ -83,6 +84,13 @@ async fn run_due_schedules(engine: &Arc<OnethyEngine>) {
         sch.last_fired_at = Some(now);
         sch.last_outcome = Some(outcome.to_string());
         sch.time.updated = now;
+        tracing::info!(
+            "[scheduler] Fired schedule={} session={} outcome={} run_count={}",
+            sch.id,
+            target_session,
+            outcome,
+            sch.run_count
+        );
 
         let kind = sch.when.get("type").and_then(Value::as_str).unwrap_or("every");
         if matches!(kind, "in" | "at") {

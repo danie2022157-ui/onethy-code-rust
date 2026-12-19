@@ -113,6 +113,7 @@ function Show-Help {
     Write-Host "  onethydev              Compila em debug rapido (sem LTO), abre a janela e recarrega automaticamente ao salvar .rs/Cargo.toml"
     Write-Host "  onethydev tui          Compila incrementalmente e abre a TUI nativa em Rust"
     Write-Host "  onethydev ui           Sobe o backend Rust + Vite HMR (<100ms) para editar a UI sem recompilar Rust"
+    Write-Host "  onethydev logs         Acompanha os logs organizados em tempo real (onethycode-dev/logs/onethy.log)"
     Write-Host "  onethydev sync         Sincroniza packages/app/dist -> web-ui instalada (sem arquivos .map)"
     Write-Host "  onethydev doctor       Executa build incremental + diagnostico do ambiente Rust"
     Write-Host "  onethydev help         Mostra esta ajuda"
@@ -171,6 +172,14 @@ switch ($normalized) {
             exit 0
         }
         & $DebugExe doctor
+        exit $LASTEXITCODE
+    }
+    "logs" {
+        if (-not (Test-Path $DebugExe)) {
+            $build = Build-DebugCli
+            if (-not $build.Success) { exit 1 }
+        }
+        & $DebugExe logs --follow --lines 120
         exit $LASTEXITCODE
     }
     "tui" {

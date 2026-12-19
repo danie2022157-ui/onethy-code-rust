@@ -225,6 +225,9 @@ pub fn v2_router() -> Router<AppState> {
         .route("/api/experimental/generate/image", post(generate_image))
         .route("/api/experimental/generate/decisions", post(generate_decisions))
         .route("/api/experimental/media/:hash", get(media_get))
+        .route("/api/experimental/logs", get(logs_read).delete(logs_clear))
+        .route("/api/experimental/logs/export", post(logs_export))
+        .route("/api/experimental/logs/stream", get(logs_stream_sse))
 }
 
 fn parse_query_params(raw_query: Option<&str>) -> Vec<(String, String)> {
@@ -345,6 +348,7 @@ async fn api_event(
     });
 
     let rx = state.engine.subscribe_v2();
+    tracing::debug!("[sse] Event stream client connected (filter={:?})", filter_types);
     let updates = BroadcastStream::new(rx).filter_map(move |item| {
         let allowed = &filter_types;
         match item {
@@ -2500,4 +2504,80 @@ pub async fn noop_service_worker() -> impl IntoResponse {
         [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
         "self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));",
     )
+}
+
+async fn logs_read(RawQuery(q): RawQuery) -> impl IntoResponse {
+    let params = parse_query_params(q.as_deref());
+    let source = query_param(&params, "source");
+    let level = query_param(&params, "level");
+    let search = query_param(&params, "search");
+    let lines = query_param(&params, "lines")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(250);
+    let (file, items) = onethy_core::logging::hub().read(source, level, search, lines);
+    Json(json!({ "file": file, "lines": items }))
+}
+
+async fn logs_export() -> Response {
+    match onethy_core::logging::hub().export_bundle() {
+        Ok(path) => Json(json!({ "path": path })).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn logs_clear() -> StatusCode {
+    onethy_core::logging::hub().clear();
+    StatusCode::NO_CONTENT
+}
+
+async fn logs_stream_sse() -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let rx = onethy_core::logging::hub().subscribe();
+    let stream = BroadcastStream::new(rx).filter_map(|item| match item {
+        Ok(line) => Some(Ok::<Event, Infallible>(Event::default().data(line))),
+        Err(_) => None,
+    });
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("heartbeat"))
+}
+
+pub async fn serve_web_asset(Path(file): Path<String>) -> Response {
+    if file.is_empty()
+        || file.contains("..")
+        || file.contains('/')
+        || file.contains('\\')
+    {
+        return (StatusCode::BAD_REQUEST, "invalid asset path").into_response();
+    }
+    let Some(web_ui_dir) = resolve_web_ui_dir() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let asset_path = web_ui_dir.join("_assets").join(&file);
+    let Ok(bytes) = fs::read(&asset_path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mime = guess_mime(&asset_path);
+
+    if file.starts_with("index-") && file.ends_with(".js") {
+        if let Ok(text) = String::from_utf8(bytes.clone()) {
+            let patch = r#"platform:`web`,async readLogs(o={}){const p=new URLSearchParams();if(o.source)p.set("source",o.source);if(o.level)p.set("level",o.level);if(o.search)p.set("search",o.search);if(o.lines)p.set("lines",String(o.lines));const r=await fetch("/api/experimental/logs?"+p.toString());if(!r.ok)throw new Error("HTTP "+r.status);return r.json()},async exportDebugLogs(){const r=await fetch("/api/experimental/logs/export",{method:"POST"});if(!r.ok)throw new Error("HTTP "+r.status);const d=await r.json();return d.path},draftStore:"#;
+            let patched = text
+                .replace("platform:`web`,draftStore:", patch)
+                .replace("platform:\"web\",draftStore:", patch);
+            if patched.len() != text.len() {
+                return (
+                    [
+                        (header::CONTENT_TYPE, mime),
+                        (header::CACHE_CONTROL, "no-cache"),
+                    ],
+                    Body::from(patched),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    ([(header::CONTENT_TYPE, mime)], Body::from(bytes)).into_response()
 }

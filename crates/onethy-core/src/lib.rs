@@ -1,4 +1,5 @@
 pub mod git;
+pub mod logging;
 pub mod oauth;
 pub mod pty;
 pub mod scheduler;

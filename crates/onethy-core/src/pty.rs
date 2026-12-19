@@ -204,7 +204,8 @@ impl PtyManager {
             }
         });
 
-        self.sessions.write().expect("pty lock").insert(id, Arc::clone(&proc));
+        self.sessions.write().expect("pty lock").insert(id.clone(), Arc::clone(&proc));
+        tracing::info!("[pty] Spawned id={} pid={} cwd={}", id, proc.pid, proc.cwd);
         Ok(to_info(&proc))
     }
 
@@ -245,6 +246,7 @@ impl PtyManager {
         proc.running.store(false, Ordering::Relaxed);
         let mut child = proc.child.lock().await;
         let _ = child.kill().await;
+        tracing::info!("[pty] Closed id={} pid={}", id, proc.pid);
         true
     }
 

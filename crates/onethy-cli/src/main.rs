@@ -6,7 +6,6 @@ use onethy_protocol::{CreateSessionRequest, EffortLevel, PermissionMode, PromptR
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::Command;
-use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
 #[command(
@@ -75,6 +74,19 @@ enum Commands {
         #[arg(long)]
         path: Option<PathBuf>,
     },
+    /// View organized runtime logs (works even while a server holds the DB lock)
+    Logs {
+        #[arg(long, default_value_t = 120)]
+        lines: usize,
+        #[arg(long)]
+        level: Option<String>,
+        #[arg(long)]
+        source: Option<String>,
+        #[arg(long)]
+        search: Option<String>,
+        #[arg(short, long)]
+        follow: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -111,24 +123,107 @@ enum ConfigAction {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
-        .with_writer(std::io::stderr)
-        .init();
-
     let cli = Cli::parse();
+
+    if let Some(Commands::Logs {
+        lines,
+        level,
+        source,
+        search,
+        follow,
+    }) = cli.command
+    {
+        let log_path = onethy_core::logging::default_log_file_path();
+        if !log_path.is_file() {
+            println!("No log file yet at {}", log_path.display());
+            return Ok(());
+        }
+        let initial = onethy_core::logging::read_file_logs(
+            &log_path,
+            source.as_deref(),
+            level.as_deref(),
+            search.as_deref(),
+            lines,
+        );
+        for line in &initial {
+            println!("{line}");
+        }
+        if !follow {
+            return Ok(());
+        }
+        eprintln!("--- Following {} (Ctrl+C to stop) ---", log_path.display());
+        let mut last_len = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let curr_len = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+            if curr_len < last_len {
+                last_len = 0;
+            }
+            if curr_len > last_len {
+                use std::io::{BufRead, BufReader, Seek, SeekFrom};
+                if let Ok(mut file) = std::fs::File::open(&log_path) {
+                    let _ = file.seek(SeekFrom::Start(last_len));
+                    let reader = BufReader::new(file);
+                    for raw in reader.lines().map_while(Result::ok) {
+                        if let Some(ref s) = search {
+                            if !raw.to_ascii_lowercase().contains(&s.to_ascii_lowercase()) {
+                                continue;
+                            }
+                        }
+                        if let Some(ref l) = level {
+                            let lu = l.to_ascii_uppercase();
+                            if lu != "ALL" && !raw.contains(&format!("level={lu}")) {
+                                continue;
+                            }
+                        }
+                        println!("{raw}");
+                    }
+                }
+                last_len = curr_len;
+            }
+        }
+    }
+
+    let log_source = match &cli.command {
+        None => "tui",
+        Some(Commands::Serve { .. }) => "server",
+        Some(Commands::Desktop { .. }) => "desktop",
+        _ => "cli",
+    };
+    onethy_core::logging::init_logging(log_source);
+
     let engine = OnethyEngine::open_default()?;
 
     match cli.command {
         None => {
+            tracing::info!("[boot] Starting OnethyCode Rust TUI v{}", env!("CARGO_PKG_VERSION"));
             onethy_tui::run_tui(engine).await?;
         }
         Some(Commands::Serve { host, port }) => {
             let addr = SocketAddr::new(host, port);
-            eprintln!("OnethyCode Rust server listening on http://{addr}");
+            tracing::info!(
+                "[boot] OnethyCode Rust server v{} pid={} db={} config={} tools={} agents={} log_file={}",
+                env!("CARGO_PKG_VERSION"),
+                std::process::id(),
+                engine.store_path().display(),
+                engine.config_path().display(),
+                engine.tool_definitions().len(),
+                engine.agents_v2(None).len(),
+                onethy_core::logging::hub().file_path().display(),
+            );
+            eprintln!(
+                "OnethyCode Rust server listening on http://{addr} (logs: {})",
+                onethy_core::logging::hub().file_path().display()
+            );
             onethy_server::serve(engine, addr).await?;
         }
         Some(Commands::Desktop { port }) => {
+            tracing::info!(
+                "[boot] OnethyCode Rust Desktop v{} pid={} log_file={}",
+                env!("CARGO_PKG_VERSION"),
+                std::process::id(),
+                onethy_core::logging::hub().file_path().display(),
+            );
             let (bound, server_task) = onethy_server::spawn_background(
                 engine,
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
@@ -264,6 +359,7 @@ async fn main() -> Result<()> {
             let _ = engine.store.put_setting("legacy_sqlite_imported_v1", "1");
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
+        Some(Commands::Logs { .. }) => unreachable!(),
     }
 
     Ok(())

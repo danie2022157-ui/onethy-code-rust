@@ -115,6 +115,7 @@ pub fn build_router(engine: Arc<OnethyEngine>) -> Router {
         let index_file = web_ui_dir.join("index.html");
         api_router
             .route("/sw.js", get(v2_routes::noop_service_worker))
+            .route("/_assets/:file", get(v2_routes::serve_web_asset))
             .fallback_service(
                 ServeDir::new(web_ui_dir).not_found_service(ServeFile::new(index_file)),
             )
@@ -125,12 +126,48 @@ pub fn build_router(engine: Arc<OnethyEngine>) -> Router {
             .route("/app.js", get(ui_script))
     };
 
-    combined.layer(cors).with_state(state)
+    combined
+        .layer(axum::middleware::from_fn(log_http_requests))
+        .layer(cors)
+        .with_state(state)
+}
+
+async fn log_http_requests(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let started = std::time::Instant::now();
+    let resp = next.run(req).await;
+    let status = resp.status().as_u16();
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+
+    let noisy = path.starts_with("/_assets/")
+        || path.starts_with("/api/experimental/logs")
+        || path.starts_with("/icons/")
+        || path == "/sw.js"
+        || path == "/favicon.ico";
+
+    if status >= 500 {
+        tracing::error!("[http] {} {} -> {} ({:.1}ms)", method, path, status, ms);
+    } else if status >= 400 {
+        tracing::warn!("[http] {} {} -> {} ({:.1}ms)", method, path, status, ms);
+    } else if noisy {
+        tracing::debug!("[http] {} {} -> {} ({:.1}ms)", method, path, status, ms);
+    } else {
+        tracing::info!("[http] {} {} -> {} ({:.1}ms)", method, path, status, ms);
+    }
+    resp
 }
 
 pub async fn serve(engine: Arc<OnethyEngine>, addr: SocketAddr) -> std::io::Result<SocketAddr> {
     let listener = TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
+    let web_ui = v2_routes::resolve_web_ui_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "embedded".to_string());
+    tracing::info!("[boot] HTTP server listening on http://{bound} web_ui={web_ui}");
     onethy_core::scheduler::start_scheduler(Arc::clone(&engine));
     let router = build_router(engine);
     axum::serve(listener, router).await?;
@@ -143,6 +180,10 @@ pub async fn spawn_background(
 ) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     let listener = TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
+    let web_ui = v2_routes::resolve_web_ui_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "embedded".to_string());
+    tracing::info!("[boot] HTTP server listening on http://{bound} web_ui={web_ui}");
     onethy_core::scheduler::start_scheduler(Arc::clone(&engine));
     let router = build_router(engine);
     let handle = tokio::spawn(async move {
@@ -1019,6 +1060,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(mcp_del.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let logs_resp: Value = client
+            .get(format!("{base}/api/experimental/logs?source=all&level=all&lines=50"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(logs_resp["file"].as_str().map(|s| !s.is_empty()).unwrap_or(false));
+        assert!(logs_resp["lines"].is_array(), "expected logs lines array: {logs_resp}");
+
+        let exp_resp: Value = client
+            .post(format!("{base}/api/experimental/logs/export"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let exp_path = exp_resp["path"].as_str().unwrap().to_string();
+        assert!(std::path::Path::new(&exp_path).is_file(), "exported bundle missing: {exp_path}");
+        let _ = fs::remove_file(&exp_path);
 
         handle.abort();
         let _ = fs::remove_dir_all(root);

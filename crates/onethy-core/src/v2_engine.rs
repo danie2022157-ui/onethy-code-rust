@@ -359,6 +359,13 @@ impl OnethyEngine {
             revert: None,
         };
         self.store.put_session_v2(&info)?;
+        tracing::info!(
+            "[session] Created id={} dir={} agent={:?} model={:?}",
+            info.id,
+            directory,
+            info.agent,
+            info.model.as_ref().map(|m| format!("{}/{}", m.provider_id, m.id))
+        );
         self.emit_v2(
             "session.created",
             Some(&directory),
@@ -523,6 +530,13 @@ impl OnethyEngine {
             let _ = self.store.put_saved_permission(&saved);
         }
         let _ = tx.send((decision.clone(), message));
+        tracing::info!(
+            "[permission] Replied session={} request={} action={} decision={}",
+            session_id,
+            request_id,
+            req.action,
+            decision
+        );
         self.emit_v2(
             "permission.replied",
             None,
@@ -650,6 +664,13 @@ impl OnethyEngine {
                 "item": inbox_item
             }),
         );
+        tracing::info!(
+            "[session] Prompt admitted session={} msg={} chars={} resume={}",
+            session_id,
+            msg_id,
+            req.text.len(),
+            req.resume != Some(false)
+        );
         self.emit_v2(
             "session.inbox.delivered",
             Some(&session.location.directory),
@@ -699,10 +720,19 @@ impl OnethyEngine {
             Some(&dir),
             json!({ "sessionID": session_id }),
         );
+        tracing::info!(
+            "[session] Run started session={} agent={} model={}/{}",
+            session_id,
+            agent_id,
+            model_ref.provider_id,
+            model_ref.id
+        );
 
+        let run_started = std::time::Instant::now();
         let result = self
             .run_v2_steps(session_id, &ws_path, &agent_id, &model_ref, &keys)
             .await;
+        let elapsed_ms = run_started.elapsed().as_millis();
 
         self.v2.active_runs.write().expect("runs").remove(session_id);
         let finished_ms = now_ms();
@@ -720,6 +750,11 @@ impl OnethyEngine {
 
         match result {
             Ok(()) => {
+                tracing::info!(
+                    "[session] Run succeeded session={} duration_ms={}",
+                    session_id,
+                    elapsed_ms
+                );
                 let idle_msg = PublicSessionMessage::Idle {
                     id: format!("msg_{}", uuid::Uuid::new_v4().simple()),
                     outcome: "succeeded".to_string(),
@@ -739,6 +774,11 @@ impl OnethyEngine {
                 );
             }
             Err(err_msg) => {
+                tracing::error!(
+                    "[session] Run failed session={} error={}",
+                    session_id,
+                    err_msg
+                );
                 let structured = StructuredError {
                     error_type: "ProviderError".to_string(),
                     message: err_msg,
@@ -841,6 +881,16 @@ impl OnethyEngine {
                 }),
             );
 
+            let step_started = std::time::Instant::now();
+            tracing::info!(
+                "[llm] step={} provider={} model={} messages={} tools={}",
+                step,
+                model_ref.provider_id,
+                model_ref.id,
+                history.len(),
+                available_tools.len()
+            );
+
             let mut parts: Vec<AssistantContentPart> = Vec::new();
             let mut stream = provider
                 .stream_completion(CompletionRequest {
@@ -850,7 +900,15 @@ impl OnethyEngine {
                     tools: available_tools.clone(),
                 })
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| {
+                    tracing::error!(
+                        "[llm] Provider error provider={} model={}: {}",
+                        model_ref.provider_id,
+                        model_ref.id,
+                        e
+                    );
+                    e.to_string()
+                })?;
 
             let mut text_open = false;
             let mut text_buf = String::new();
@@ -1074,6 +1132,8 @@ impl OnethyEngine {
                     session_id: Some(session_id.to_string()),
                     bridge: Some(Arc::new(EngineBridge(Arc::clone(self)))),
                 };
+                let tool_started = std::time::Instant::now();
+                tracing::info!("[tool] start name={} call_id={} session={}", name, call_id, session_id);
                 let (output, is_error) = if self.mcp.has_tool(name) {
                     match self
                         .mcp
@@ -1089,6 +1149,23 @@ impl OnethyEngine {
                         Err(e) => (e.to_string(), true),
                     }
                 };
+                if is_error {
+                    tracing::warn!(
+                        "[tool] failed name={} call_id={} duration_ms={} bytes={}",
+                        name,
+                        call_id,
+                        tool_started.elapsed().as_millis(),
+                        output.len()
+                    );
+                } else {
+                    tracing::info!(
+                        "[tool] done name={} call_id={} duration_ms={} bytes={}",
+                        name,
+                        call_id,
+                        tool_started.elapsed().as_millis(),
+                        output.len()
+                    );
+                }
                 let content = vec![ToolContentV2::Text { text: output.clone() }];
                 if is_error {
                     let err = StructuredError {
@@ -1161,6 +1238,15 @@ impl OnethyEngine {
             } else {
                 "tool-calls"
             };
+            tracing::info!(
+                "[llm] step={} complete finish={} text_chars={} reasoning_chars={} tool_calls={} duration_ms={}",
+                step,
+                finish,
+                text_buf.len(),
+                reasoning_buf.len(),
+                pending_calls.len(),
+                step_started.elapsed().as_millis()
+            );
             let tokens = TokenUsageInfo {
                 input: 0,
                 output: (text_buf.len() / 4) as u64,
@@ -1342,6 +1428,7 @@ impl OnethyEngine {
         session.revert = Some(revert.clone());
         session.time.updated = now_ms();
         self.store.put_session_v2(&session)?;
+        tracing::info!("[session] Revert staged session={} message={}", session_id, message_id);
         self.emit_v2(
             "session.updated",
             Some(&session.location.directory),
@@ -1358,6 +1445,7 @@ impl OnethyEngine {
         session.revert = None;
         session.time.updated = now_ms();
         self.store.put_session_v2(&session)?;
+        tracing::info!("[session] Revert cleared session={}", session_id);
         self.emit_v2(
             "session.updated",
             Some(&session.location.directory),
@@ -1377,11 +1465,18 @@ impl OnethyEngine {
             .and_then(|v| v.get("messageID"))
             .and_then(Value::as_str)
         {
-            let _ = self.store.truncate_messages_from_v2(session_id, msg_id)?;
+            let removed = self.store.truncate_messages_from_v2(session_id, msg_id)?;
+            tracing::info!(
+                "[session] Revert committed session={} from_message={} removed={}",
+                session_id,
+                msg_id,
+                removed
+            );
         }
         session.revert = None;
         session.time.updated = now_ms();
         self.store.put_session_v2(&session)?;
+        tracing::info!("[session] Revert cleared session={}", session_id);
         self.emit_v2(
             "session.updated",
             Some(&session.location.directory),
@@ -1476,6 +1571,7 @@ impl OnethyEngine {
             .ok_or_else(|| EngineError::SessionNotFound(session_id.to_string()))?;
         session.time.viewed = Some(now_ms());
         self.store.put_session_v2(&session)?;
+        tracing::debug!("[session] Marked viewed session={}", session_id);
         self.emit_v2(
             "session.updated",
             Some(&session.location.directory),
@@ -1831,6 +1927,7 @@ impl OnethyEngine {
             let _ = self.mcp.connect(&srv).await;
         }
         self.emit_v2("mcp.updated", None, json!({ "server": name }));
+        tracing::info!("[mcp] Upserted server={} enabled={}", name, enabled);
         Ok(())
     }
 
@@ -1858,6 +1955,7 @@ impl OnethyEngine {
             let _ = self.mcp.connect(&srv).await;
         }
         self.emit_v2("mcp.updated", None, json!({ "server": name }));
+        tracing::info!("[mcp] Server={} connected={}", name, connect);
         Ok(true)
     }
 
@@ -1896,6 +1994,7 @@ impl OnethyEngine {
             cfg.max_steps = steps.max(1) as usize;
         }
         self.update_config(cfg)?;
+        tracing::info!("[config] Updated global configuration");
         Ok(())
     }
 

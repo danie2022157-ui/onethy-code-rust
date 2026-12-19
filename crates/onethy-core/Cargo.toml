@@ -8,16 +8,19 @@ license.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 chrono.workspace = true
+dirs.workspace = true
 futures-util.workspace = true
 onethy-browser = { path = "../onethy-browser" }
 onethy-protocol = { path = "../onethy-protocol" }
 onethy-providers = { path = "../onethy-providers" }
 onethy-storage = { path = "../onethy-storage" }
 onethy-tools = { path = "../onethy-tools" }
+regex.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+tracing-subscriber.workspace = true
 uuid.workspace = true
