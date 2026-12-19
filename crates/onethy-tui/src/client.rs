@@ -144,16 +144,43 @@ impl TuiBackend {
         match self {
             Self::Local(engine) => Ok(engine.create_session_v2(dir, req)?),
             Self::Remote(remote) => {
-                let val: Value = remote
-                    .http
-                    .post(remote.url("/api/session"))
-                    .header("x-opencode-directory", dir)
-                    .json(&req)
-                    .send()
-                    .await?
-                    .json()
-                    .await?;
-                Ok(serde_json::from_value(val["data"].clone())?)
+                let mut last_err = None;
+                for attempt in 0..4 {
+                    match remote
+                        .http
+                        .post(remote.url("/api/session"))
+                        .header("x-opencode-directory", dir)
+                        .json(&req)
+                        .send()
+                        .await
+                    {
+                        Ok(resp) => {
+                            if !resp.status().is_success() {
+                                return Err(anyhow!("create session returned {}", resp.status()));
+                            }
+                            let val: Value = resp.json().await?;
+                            return Ok(serde_json::from_value(val["data"].clone())?);
+                        }
+                        Err(err) if err.is_connect() && attempt < 3 => {
+                            last_err = Some(err);
+                            tokio::time::sleep(Duration::from_millis(350)).await;
+                        }
+                        Err(err) => {
+                            if err.is_connect() {
+                                return Err(anyhow!(
+                                    "Servidor {} indisponivel ({err}). Reinicie o onethydev ou reabra a TUI em modo local.",
+                                    remote.base_url()
+                                ));
+                            }
+                            return Err(err.into());
+                        }
+                    }
+                }
+                let err = last_err.expect("connect retry error");
+                Err(anyhow!(
+                    "Servidor {} indisponivel ({err}). Reinicie o onethydev ou reabra a TUI em modo local.",
+                    remote.base_url()
+                ))
             }
         }
     }
@@ -205,16 +232,41 @@ impl TuiBackend {
                 Ok(())
             }
             Self::Remote(remote) => {
-                let resp = remote
-                    .http
-                    .post(remote.url(&format!("/api/session/{session_id}/prompt")))
-                    .json(&req)
-                    .send()
-                    .await?;
-                if !resp.status().is_success() {
-                    return Err(anyhow!("prompt returned {}", resp.status()));
+                let mut last_err = None;
+                for attempt in 0..4 {
+                    match remote
+                        .http
+                        .post(remote.url(&format!("/api/session/{session_id}/prompt")))
+                        .json(&req)
+                        .send()
+                        .await
+                    {
+                        Ok(resp) => {
+                            if !resp.status().is_success() {
+                                return Err(anyhow!("prompt returned {}", resp.status()));
+                            }
+                            return Ok(());
+                        }
+                        Err(err) if err.is_connect() && attempt < 3 => {
+                            last_err = Some(err);
+                            tokio::time::sleep(Duration::from_millis(350)).await;
+                        }
+                        Err(err) => {
+                            if err.is_connect() {
+                                return Err(anyhow!(
+                                    "Servidor {} indisponivel ({err}). Reinicie o onethydev ou reabra a TUI em modo local.",
+                                    remote.base_url()
+                                ));
+                            }
+                            return Err(err.into());
+                        }
+                    }
                 }
-                Ok(())
+                let err = last_err.expect("connect retry error");
+                Err(anyhow!(
+                    "Servidor {} indisponivel ({err}). Reinicie o onethydev ou reabra a TUI em modo local.",
+                    remote.base_url()
+                ))
             }
         }
     }

@@ -654,7 +654,12 @@ async fn handle_key(
             state.autocomplete_open = false;
 
             if state.prompt_mode == PromptMode::Shell {
-                ensure_active_session(state, backend, Some(&text)).await?;
+                if let Err(e) = ensure_active_session(state, backend, Some(&text)).await {
+                    state.input = text;
+                    state.cursor = state.input.chars().count();
+                    state.notify(ToastKind::Error, format!("{e}"));
+                    return Ok(false);
+                }
                 let out = backend
                     .run_shell_command(&state.cwd, &text)
                     .await
@@ -672,7 +677,15 @@ async fn handle_key(
                 return execute_slash_command(state, backend, &text).await;
             }
 
-            let sid = ensure_active_session(state, backend, Some(&text)).await?;
+            let sid = match ensure_active_session(state, backend, Some(&text)).await {
+                Ok(id) => id,
+                Err(e) => {
+                    state.input = text;
+                    state.cursor = state.input.chars().count();
+                    state.notify(ToastKind::Error, format!("{e}"));
+                    return Ok(false);
+                }
+            };
             state.busy = true;
             state.streaming_text.clear();
             state.streaming_reasoning.clear();
@@ -1166,7 +1179,13 @@ async fn execute_slash_command(
         "/help" => state.open_dialog(Dialog::Help),
         _ => {
             // Forward unrecognized slash commands (like /ulw, /arena, /ralph) as prompts
-            let sid = ensure_active_session(state, backend, Some(raw)).await?;
+            let sid = match ensure_active_session(state, backend, Some(raw)).await {
+                Ok(id) => id,
+                Err(e) => {
+                    state.notify(ToastKind::Error, format!("{e}"));
+                    return Ok(false);
+                }
+            };
             state.busy = true;
             if let Err(e) = backend.prompt(&sid, raw.to_string()).await {
                 state.busy = false;

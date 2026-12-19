@@ -142,7 +142,7 @@ fn draw_home(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) -> Option<
                 ClickAction::OpenDialog(Dialog::Customizations { tab: 3 }),
             ),
             (
-                "⚡",
+                "◆",
                 counts.commands.to_string(),
                 "Commands",
                 hex(0xF43F5E),
@@ -156,7 +156,7 @@ fn draw_home(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) -> Option<
                 ClickAction::OpenDialog(Dialog::Mcp),
             ),
             (
-                "⚡",
+                "◆",
                 tier_label.to_string(),
                 "Omni Fusion",
                 hex(0x8B5CF6),
@@ -509,7 +509,7 @@ fn draw_transcript(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
                     .map(|c| format!(" · {:.1}s", (c - time.created).max(0) as f64 / 1000.0))
                     .unwrap_or_default();
                 let fusion = if state.fusion_enabled {
-                    format!("⚡ Omni Fusion ({}) → ", state.fusion_tier.label())
+                    format!("◆ Omni Fusion ({}) → ", state.fusion_tier.label())
                 } else {
                     String::new()
                 };

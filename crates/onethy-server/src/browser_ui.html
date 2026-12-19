@@ -43,7 +43,8 @@
   .tab:hover { background: var(--elev); color: var(--text); }
   .tab.active { background: var(--elev); color: var(--text); border-color: var(--border); }
   .tab span { overflow: hidden; text-overflow: ellipsis; }
-  .tab .x { opacity: 0.6; font-size: 11px; padding: 0 2px; border-radius: 3px; }
+  .tab .x { display: inline-flex; align-items: center; justify-content: center; opacity: 0.6; padding: 2px; border-radius: 3px; }
+  .tab .x svg { width: 11px; height: 11px; display: block; pointer-events: none; }
   .tab .x:hover { opacity: 1; background: rgba(244,63,94,.25); color: var(--red); }
   .mcp-pill {
     margin-left: auto; display: inline-flex; align-items: center; gap: 6px;
@@ -64,6 +65,9 @@
   }
   button.icon:hover { background: var(--elev); color: var(--text); border-color: var(--border); }
   button.icon.active { background: rgba(0,245,255,.12); color: var(--cyan); border-color: rgba(0,245,255,.45); }
+  button.icon svg { width: 14px; height: 14px; display: block; pointer-events: none; flex-shrink: 0; }
+  button.icon.bookmarked { color: var(--amber); }
+  button.icon.bookmarked svg { fill: currentColor; }
   .omnibox {
     flex: 1; height: 28px; min-width: 80px; border-radius: 7px;
     border: 1px solid var(--border); background: var(--elev); color: var(--text);
@@ -112,6 +116,12 @@
   }
   .empty h2 { margin: 0; font-size: 15px; color: var(--text); }
   .empty p { margin: 0; color: var(--muted); font-size: 11.5px; }
+  .empty-icon {
+    width: 42px; height: 42px; border-radius: 12px;
+    display: flex; align-items: center; justify-content: center;
+    background: rgba(0,245,255,.08); border: 1px solid rgba(0,245,255,.3); color: var(--cyan);
+  }
+  .empty-icon svg { width: 22px; height: 22px; display: block; }
   .cta {
     padding: 8px 14px; border-radius: 8px; border: 1px solid rgba(0,245,255,.5);
     background: linear-gradient(135deg, rgba(0,245,255,.18), rgba(139,92,246,.22));
@@ -160,27 +170,27 @@
 <div class="app">
   <div class="tabbar" id="tabbar">
     <div id="tabs" style="display:flex;gap:4px;"></div>
-    <button class="icon" id="btnNewTab" title="Nova aba">+</button>
+    <button class="icon" id="btnNewTab" title="Nova aba"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
     <div class="mcp-pill" title="onethy-playwright MCP nativo sempre ativo"><span class="mcp-dot"></span>MCP Ativo · 22 tools</div>
   </div>
 
   <div class="toolbar">
-    <button class="icon" id="btnBack" title="Voltar">←</button>
-    <button class="icon" id="btnFwd" title="Avançar">→</button>
-    <button class="icon" id="btnReload" title="Recarregar">↻</button>
+    <button class="icon" id="btnBack" title="Voltar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5M12 19l-7-7 7-7"/></svg></button>
+    <button class="icon" id="btnFwd" title="Avançar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M12 5l7 7-7 7"/></svg></button>
+    <button class="icon" id="btnReload" title="Recarregar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg></button>
     <input class="omnibox" id="urlInput" placeholder="Digite URL ou pesquise (ex: localhost:3000, github.com)..." />
-    <button class="icon" id="btnBm" title="Favoritar">☆</button>
-    <button class="icon" id="btnPick" title="Inspecionar elemento (enviar ao chat)">⌖</button>
+    <button class="icon" id="btnBm" title="Favoritar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg></button>
+    <button class="icon" id="btnPick" title="Inspecionar elemento (enviar ao chat)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="22" y1="12" x2="18" y2="12"/><line x1="6" y1="12" x2="2" y2="12"/><line x1="12" y1="6" x2="12" y2="2"/><line x1="12" y1="22" x2="12" y2="18"/></svg></button>
     <select class="vp" id="vpSelect" title="Viewport">
       <option value="1280x800">1280×800</option>
       <option value="1024x768">1024×768</option>
       <option value="768x1024">Tablet 768</option>
       <option value="390x844">Mobile 390</option>
     </select>
-    <button class="icon" id="btnShot" title="Screenshot PNG">📷</button>
-    <button class="icon" id="btnPdf" title="Salvar PDF">📄</button>
-    <button class="icon" id="btnDev" title="DevTools (Console / Network / Storage / Eval)">🛠 <span class="badge" id="errBadge" style="display:none">0</span></button>
-    <button class="icon" id="btnExt" title="Abrir no navegador externo">↗</button>
+    <button class="icon" id="btnShot" title="Screenshot PNG"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></svg></button>
+    <button class="icon" id="btnPdf" title="Salvar PDF"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><line x1="10" y1="9" x2="8" y2="9"/></svg></button>
+    <button class="icon" id="btnDev" title="DevTools (Console / Network / Storage / Eval)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg><span class="badge" id="errBadge" style="display:none">0</span></button>
+    <button class="icon" id="btnExt" title="Abrir no navegador externo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg></button>
   </div>
 
   <div class="bookmarks" id="bookmarksBar"></div>
@@ -192,7 +202,7 @@
 
   <div class="stage" id="stage">
     <div class="empty" id="emptyState">
-      <div style="font-size:28px;color:var(--cyan);">◈</div>
+      <div class="empty-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg></div>
       <h2>OnethyCode Native Browser</h2>
       <p>Navegador Chromium real em Rust (CDP) com streaming ao vivo, abas compartilhadas com a IA e MCP <code>onethy-playwright</code> sempre ativo (22 tools).</p>
       <button class="cta" id="btnLaunch">Abrir Navegador Nativo</button>
@@ -208,7 +218,7 @@
     <div class="inspector-card" id="inspectorCard">
       <div style="display:flex;justify-content:space-between;align-items:center;">
         <strong style="color:var(--cyan);" id="insTitle">Elemento</strong>
-        <button class="icon" id="insClose">×</button>
+        <button class="icon" id="insClose" title="Fechar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
       </div>
       <pre id="insBody"></pre>
       <div style="display:flex;gap:6px;">
@@ -225,7 +235,7 @@
       <button class="icon" data-dtab="storage">Storage</button>
       <button class="icon" data-dtab="snapshot">Snapshot &amp; Eval</button>
       <button class="bm" id="btnSendErrors" style="margin-left:auto;">Enviar erros para IA</button>
-      <button class="icon" id="btnDevClose">×</button>
+      <button class="icon" id="btnDevClose" title="Fechar DevTools"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
     </div>
     <div class="drawer-body" id="drawerBody"></div>
   </div>
@@ -293,7 +303,8 @@
       const label = document.createElement('span');
       label.textContent = t.title || t.url || 'Nova aba';
       const x = document.createElement('span');
-      x.className = 'x'; x.textContent = '×';
+      x.className = 'x';
+      x.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>';
       x.onclick = async (e) => {
         e.stopPropagation();
         await api('/api/browser/tabs/close', { method: 'POST', body: JSON.stringify({ tab_id: t.id }) });
@@ -312,8 +323,7 @@
       $('urlInput').value = cur && cur.url !== 'about:blank' ? cur.url : '';
     }
     const isBm = cur && state.bookmarks.some(b => b.url === cur.url);
-    $('btnBm').textContent = isBm ? '★' : '☆';
-    $('btnBm').style.color = isBm ? 'var(--amber)' : '';
+    $('btnBm').classList.toggle('bookmarked', Boolean(isBm));
 
     const bmBar = $('bookmarksBar');
     bmBar.innerHTML = '';

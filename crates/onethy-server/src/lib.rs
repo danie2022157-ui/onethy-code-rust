@@ -658,6 +658,8 @@ mod tests {
         assert_eq!(ui_resp.status(), reqwest::StatusCode::OK);
         let ui_html = ui_resp.text().await.expect("ui html");
         assert!(ui_html.contains("OnethyCode Native Browser"));
+        assert!(ui_html.contains("<svg"));
+        assert!(!ui_html.contains('📷') && !ui_html.contains('📄') && !ui_html.contains('🛠'));
 
         let bstate: Value = client.get(format!("{base}/api/browser/state")).send().await.expect("bstate").json().await.expect("bstate json");
         assert_eq!(bstate["mcp"]["name"], "onethy-playwright");
