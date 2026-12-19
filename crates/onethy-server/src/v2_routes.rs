@@ -2644,9 +2644,24 @@ pub async fn serve_web_asset(Path(file): Path<String>) -> Response {
     if file.starts_with("index-") && file.ends_with(".js") {
         if let Ok(text) = String::from_utf8(bytes.clone()) {
             let patch = r#"platform:`web`,async openDirectoryPickerDialog(){const r=await fetch("/api/experimental/desktop/pick-directory",{method:"POST"});if(!r.ok)return null;const d=await r.json();return d.path||null},async openPath(path,app){await fetch("/api/experimental/desktop/open-path",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path,app})})},async revealPath(path){const r=await fetch("/api/experimental/desktop/reveal-path",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path})});return r.ok},async readLogs(o={}){const p=new URLSearchParams();if(o.source)p.set("source",o.source);if(o.level)p.set("level",o.level);if(o.search)p.set("search",o.search);if(o.lines)p.set("lines",String(o.lines));const r=await fetch("/api/experimental/logs?"+p.toString());if(!r.ok)throw new Error("HTTP "+r.status);return r.json()},async exportDebugLogs(){const r=await fetch("/api/experimental/logs/export",{method:"POST"});if(!r.ok)throw new Error("HTTP "+r.status);const d=await r.json();return d.path},draftStore:"#;
-            let patched = text
+            let mut patched = text
                 .replace("platform:`web`,draftStore:", patch)
                 .replace("platform:\"web\",draftStore:", patch);
+
+            // Replace the fallback iframe browser tab with OnethyCode's full Native Browser UI.
+            let browser_start = "b(E,{get when(){return e.auxActiveTab()===`browser`}";
+            let browser_end = "b(E,{get when(){return e.auxActiveTab()===`terminal`}";
+            if let (Some(a), Some(rel_b)) = (
+                patched.find(browser_start),
+                patched
+                    .find(browser_start)
+                    .and_then(|s| patched[s..].find(browser_end)),
+            ) {
+                let b = a + rel_b;
+                let native_browser_match = r#"b(E,{get when(){return e.auxActiveTab()===`browser`},get children(){const f=document.createElement("iframe");f.src="/api/browser/ui";f.title="OnethyCode Native Browser";f.style.cssText="width:100%;height:100%;border:0;flex:1;min-height:0;background:#02050c;";return f}}),"#;
+                patched.replace_range(a..b, native_browser_match);
+            }
+
             if patched.len() != text.len() {
                 return (
                     [

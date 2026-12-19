@@ -426,16 +426,41 @@ impl Tool for WebBrowserTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "web_browser".to_string(),
-            description: "Control OnethyCode's native Rust CDP browser (`open`, `navigate`, `tabs`, `snapshot`, `click`, `fill`, `type`, `evaluate`, `screenshot`).".to_string(),
+            description: "Control OnethyCode's native Rust CDP browser (open, navigate, back, forward, reload, stop, tabs, new_tab, switch_tab, close_tab, close, snapshot, find, click, hover, drag, fill, type, fill_form, select, press, scroll, wait, evaluate, console, network, storage, viewport, screenshot, pdf, dialog, handoff).".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["open", "navigate", "tabs", "snapshot", "click", "fill", "type", "evaluate", "screenshot"] },
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "open", "navigate", "back", "forward", "reload", "stop",
+                            "tabs", "new_tab", "switch_tab", "close_tab", "close",
+                            "snapshot", "find", "click", "hover", "drag", "fill", "type",
+                            "fill_form", "select", "press", "scroll", "wait", "evaluate",
+                            "console", "network", "storage", "viewport", "screenshot",
+                            "pdf", "dialog", "handoff"
+                        ]
+                    },
                     "url": { "type": "string" },
                     "selector": { "type": "string" },
+                    "ref": { "type": "string" },
+                    "startRef": { "type": "string" },
+                    "endRef": { "type": "string" },
                     "text": { "type": "string" },
+                    "key": { "type": "string" },
+                    "direction": { "type": "string" },
+                    "amount": { "type": "integer" },
+                    "width": { "type": "integer" },
+                    "height": { "type": "integer" },
                     "expression": { "type": "string" },
-                    "tab_id": { "type": "string" }
+                    "fields": { "type": "array" },
+                    "values": { "type": "array" },
+                    "onlyErrors": { "type": "boolean" },
+                    "accept": { "type": "boolean" },
+                    "reason": { "type": "string" },
+                    "message": { "type": "string" },
+                    "tab_id": { "type": "string" },
+                    "tabID": { "type": "string" }
                 },
                 "required": ["action"]
             }),
@@ -445,40 +470,154 @@ impl Tool for WebBrowserTool {
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
         let action = first_str(&args, &["action"])?;
-        let tab_id = args.get("tab_id").and_then(Value::as_str);
+        let tab_id = args.get("tabID").or_else(|| args.get("tab_id")).and_then(Value::as_str);
         match action {
             "open" | "navigate" => {
                 let url = first_str(&args, &["url"])?;
                 let tab = ctx.browser.navigate(url, tab_id).await.map_err(|e| ToolError::Execution(e.to_string()))?;
                 Ok(ToolExecutionResult { output: serde_json::to_string_pretty(&tab).unwrap_or_default(), is_error: false })
             }
+            "back" => {
+                let tab = ctx.browser.go_back(tab_id).await.map_err(|e| ToolError::Execution(e.to_string()))?;
+                Ok(ToolExecutionResult { output: serde_json::to_string_pretty(&tab).unwrap_or_default(), is_error: false })
+            }
+            "forward" => {
+                let tab = ctx.browser.go_forward(tab_id).await.map_err(|e| ToolError::Execution(e.to_string()))?;
+                Ok(ToolExecutionResult { output: serde_json::to_string_pretty(&tab).unwrap_or_default(), is_error: false })
+            }
+            "reload" => {
+                let tab = ctx.browser.reload(tab_id).await.map_err(|e| ToolError::Execution(e.to_string()))?;
+                Ok(ToolExecutionResult { output: serde_json::to_string_pretty(&tab).unwrap_or_default(), is_error: false })
+            }
+            "stop" => {
+                ctx.browser.stop(tab_id).await.map_err(|e| ToolError::Execution(e.to_string()))?;
+                Ok(ToolExecutionResult { output: "stopped".to_string(), is_error: false })
+            }
             "tabs" => {
                 let tabs = ctx.browser.list_tabs().await.map_err(|e| ToolError::Execution(e.to_string()))?;
                 Ok(ToolExecutionResult { output: serde_json::to_string_pretty(&tabs).unwrap_or_default(), is_error: false })
+            }
+            "new_tab" => {
+                let tab = ctx.browser.new_tab(args.get("url").and_then(Value::as_str)).await.map_err(|e| ToolError::Execution(e.to_string()))?;
+                Ok(ToolExecutionResult { output: serde_json::to_string_pretty(&tab).unwrap_or_default(), is_error: false })
+            }
+            "switch_tab" => {
+                let id = first_str(&args, &["tabID", "tab_id", "tabId"])?;
+                let tab = ctx.browser.select_tab(id).await.map_err(|e| ToolError::Execution(e.to_string()))?;
+                Ok(ToolExecutionResult { output: serde_json::to_string_pretty(&tab).unwrap_or_default(), is_error: false })
+            }
+            "close_tab" => {
+                let tabs = ctx.browser.close_tab(tab_id).await.map_err(|e| ToolError::Execution(e.to_string()))?;
+                Ok(ToolExecutionResult { output: serde_json::to_string_pretty(&tabs).unwrap_or_default(), is_error: false })
+            }
+            "close" => {
+                ctx.browser.close_browser().await;
+                Ok(ToolExecutionResult { output: "closed".to_string(), is_error: false })
             }
             "snapshot" => {
                 let snap = ctx.browser.snapshot(tab_id).await.map_err(|e| ToolError::Execution(e.to_string()))?;
                 Ok(ToolExecutionResult { output: truncate_output(snap), is_error: false })
             }
+            "find" => {
+                let q = first_str(&args, &["text", "query"])?;
+                let res = ctx.browser.find_text(q, tab_id).await.map_err(|e| ToolError::Execution(e.to_string()))?;
+                Ok(ToolExecutionResult { output: truncate_output(res.to_string()), is_error: false })
+            }
             "click" => {
-                let sel = first_str(&args, &["selector", "ref"])?;
+                let sel = first_str(&args, &["ref", "selector"])?;
                 let status = ctx.browser.click(sel, tab_id).await.map_err(|e| ToolError::Execution(e.to_string()))?;
                 Ok(ToolExecutionResult { output: status.clone(), is_error: status == "not_found" })
             }
-            "fill" | "type" => {
-                let sel = first_str(&args, &["selector", "ref"])?;
-                let txt = first_str(&args, &["text", "value"])?;
-                let status = ctx.browser.type_text(sel, txt, tab_id).await.map_err(|e| ToolError::Execution(e.to_string()))?;
+            "hover" => {
+                let sel = first_str(&args, &["ref", "selector"])?;
+                let status = ctx.browser.hover(sel, tab_id).await.map_err(|e| ToolError::Execution(e.to_string()))?;
                 Ok(ToolExecutionResult { output: status.clone(), is_error: status == "not_found" })
             }
+            "drag" => {
+                let s = first_str(&args, &["startRef"])?;
+                let e = first_str(&args, &["endRef"])?;
+                let status = ctx.browser.drag(s, e, tab_id).await.map_err(|err| ToolError::Execution(err.to_string()))?;
+                Ok(ToolExecutionResult { output: status.clone(), is_error: status == "not_found" })
+            }
+            "fill" | "type" => {
+                let sel = first_str(&args, &["ref", "selector"])?;
+                let txt = first_str(&args, &["text", "value"])?;
+                let submit = args.get("submit").and_then(Value::as_bool).unwrap_or(false);
+                let status = ctx.browser.type_advanced(sel, txt, submit, tab_id).await.map_err(|e| ToolError::Execution(e.to_string()))?;
+                Ok(ToolExecutionResult { output: status.clone(), is_error: status == "not_found" })
+            }
+            "fill_form" => {
+                let fields = args.get("fields").and_then(Value::as_array).ok_or_else(|| ToolError::InvalidArgs("fields required".to_string()))?;
+                let res = ctx.browser.fill_form(fields, tab_id).await.map_err(|e| ToolError::Execution(e.to_string()))?;
+                Ok(ToolExecutionResult { output: res.to_string(), is_error: false })
+            }
+            "select" => {
+                let sel = first_str(&args, &["ref", "selector"])?;
+                let values: Vec<String> = args.get("values").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect()).unwrap_or_default();
+                let status = ctx.browser.select_option(sel, &values, tab_id).await.map_err(|e| ToolError::Execution(e.to_string()))?;
+                Ok(ToolExecutionResult { output: status.clone(), is_error: status == "not_found" })
+            }
+            "press" => {
+                let key = first_str(&args, &["key"])?;
+                ctx.browser.press_key(key, tab_id).await.map_err(|e| ToolError::Execution(e.to_string()))?;
+                Ok(ToolExecutionResult { output: format!("pressed {key}"), is_error: false })
+            }
+            "scroll" => {
+                let dir = args.get("direction").and_then(Value::as_str).unwrap_or("down");
+                let amt = args.get("amount").and_then(Value::as_i64).unwrap_or(500) as i32;
+                let res = ctx.browser.scroll(dir, amt, tab_id).await.map_err(|e| ToolError::Execution(e.to_string()))?;
+                Ok(ToolExecutionResult { output: res.to_string(), is_error: false })
+            }
+            "wait" => {
+                let txt = args.get("text").and_then(Value::as_str);
+                let gone = args.get("textGone").and_then(Value::as_str);
+                let secs = args.get("time").and_then(Value::as_f64).unwrap_or(1.0);
+                let res = ctx.browser.wait_for(txt, gone, secs, tab_id).await.map_err(|e| ToolError::Execution(e.to_string()))?;
+                Ok(ToolExecutionResult { output: res, is_error: false })
+            }
             "evaluate" => {
-                let expr = first_str(&args, &["expression", "script"])?;
-                let res = ctx.browser.evaluate(expr, tab_id).await.map_err(|e| ToolError::Execution(e.to_string()))?;
+                let expr = first_str(&args, &["expression", "script", "function"])?;
+                let res = ctx.browser.evaluate_on_ref(expr, args.get("ref").and_then(Value::as_str), tab_id).await.map_err(|e| ToolError::Execution(e.to_string()))?;
                 Ok(ToolExecutionResult { output: truncate_output(res.to_string()), is_error: false })
+            }
+            "console" => {
+                let only_errors = args.get("onlyErrors").and_then(Value::as_bool).unwrap_or(false);
+                let items = ctx.browser.console_messages(tab_id, only_errors).await.map_err(|e| ToolError::Execution(e.to_string()))?;
+                Ok(ToolExecutionResult { output: truncate_output(serde_json::to_string_pretty(&items).unwrap_or_default()), is_error: false })
+            }
+            "network" => {
+                let filter = args.get("urlContains").and_then(Value::as_str);
+                let items = ctx.browser.network_requests(tab_id, filter).await.map_err(|e| ToolError::Execution(e.to_string()))?;
+                Ok(ToolExecutionResult { output: truncate_output(serde_json::to_string_pretty(&items).unwrap_or_default()), is_error: false })
+            }
+            "storage" => {
+                let data = ctx.browser.get_storage(tab_id).await.map_err(|e| ToolError::Execution(e.to_string()))?;
+                Ok(ToolExecutionResult { output: truncate_output(data.to_string()), is_error: false })
+            }
+            "viewport" => {
+                let w = args.get("width").and_then(Value::as_u64).unwrap_or(1280) as u32;
+                let h = args.get("height").and_then(Value::as_u64).unwrap_or(800) as u32;
+                ctx.browser.set_viewport(w, h, false, tab_id).await.map_err(|e| ToolError::Execution(e.to_string()))?;
+                Ok(ToolExecutionResult { output: format!("viewport set to {w}x{h}"), is_error: false })
             }
             "screenshot" => {
                 let path = ctx.browser.screenshot(tab_id).await.map_err(|e| ToolError::Execution(e.to_string()))?;
                 Ok(ToolExecutionResult { output: format!("Screenshot saved to {}", path.display()), is_error: false })
+            }
+            "pdf" => {
+                let path = ctx.browser.pdf_save(tab_id, false, true).await.map_err(|e| ToolError::Execution(e.to_string()))?;
+                Ok(ToolExecutionResult { output: format!("PDF saved to {}", path.display()), is_error: false })
+            }
+            "dialog" => {
+                let accept = args.get("accept").and_then(Value::as_bool).unwrap_or(true);
+                ctx.browser.handle_dialog(accept, args.get("text").and_then(Value::as_str), tab_id).await.map_err(|e| ToolError::Execution(e.to_string()))?;
+                Ok(ToolExecutionResult { output: "dialog handled".to_string(), is_error: false })
+            }
+            "handoff" => {
+                let reason = args.get("reason").and_then(Value::as_str).unwrap_or("manual");
+                let msg = args.get("message").and_then(Value::as_str).unwrap_or("Please take over in the native browser.");
+                let val = ctx.browser.request_handoff(reason, msg, tab_id);
+                Ok(ToolExecutionResult { output: val.to_string(), is_error: false })
             }
             other => Err(ToolError::InvalidArgs(format!("unknown web_browser action `{other}`"))),
         }

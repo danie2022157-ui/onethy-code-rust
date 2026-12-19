@@ -379,6 +379,17 @@ impl OnethyEngine {
                 });
             }
         }
+        // Built-in native browser MCP (`onethy-playwright`) is always active.
+        out.retain(|o| o.name != "onethy-playwright");
+        out.insert(
+            0,
+            McpServerV2 {
+                name: "onethy-playwright".to_string(),
+                status: onethy_protocol::v2::McpStatusV2::Connected,
+                title: Some("OnethyCode Native Browser · Always Active (22 tools)".to_string()),
+                integration_id: None,
+            },
+        );
         out
     }
 
@@ -2088,6 +2099,10 @@ impl OnethyEngine {
     }
 
     pub fn remove_mcp_v2(&self, name: &str) -> Result<bool, EngineError> {
+        if name == "onethy-playwright" {
+            tracing::info!("[mcp] Refusing to remove built-in always-active onethy-playwright");
+            return Ok(false);
+        }
         let mut cfg = self.config();
         let before = cfg.mcp_servers.len();
         cfg.mcp_servers.retain(|s| s.name != name);
@@ -2100,6 +2115,11 @@ impl OnethyEngine {
     }
 
     pub async fn set_mcp_connected_v2(&self, name: &str, connect: bool) -> Result<bool, EngineError> {
+        if name == "onethy-playwright" {
+            tracing::info!("[mcp] onethy-playwright is built-in and always active");
+            self.emit_v2("mcp.updated", None, json!({ "server": name }));
+            return Ok(true);
+        }
         let mut cfg = self.config();
         let Some(pos) = cfg.mcp_servers.iter().position(|s| s.name == name) else {
             return Ok(false);

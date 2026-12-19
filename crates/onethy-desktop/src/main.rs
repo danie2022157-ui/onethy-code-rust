@@ -180,6 +180,12 @@ async fn check_updates() -> Value {
     onethy_core::v2_engine::check_github_updates_v2().await
 }
 
+#[tauri::command]
+async fn browser_status(state: tauri::State<'_, DesktopState>) -> Result<Value, String> {
+    let status = state.engine.browser().status().await;
+    serde_json::to_value(status).map_err(|e| e.to_string())
+}
+
 fn main() {
     onethy_core::logging::init_logging("desktop");
 
@@ -222,6 +228,7 @@ fn main() {
             ssh_connect,
             ssh_disconnect,
             check_updates,
+            browser_status,
         ])
         .run(tauri::generate_context!())
         .expect("error while running OnethyCode Tauri application");

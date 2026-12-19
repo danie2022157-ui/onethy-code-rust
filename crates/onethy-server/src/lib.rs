@@ -1,3 +1,4 @@
+pub mod browser_routes;
 pub mod v2_routes;
 
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
@@ -10,9 +11,9 @@ use axum::{Json, Router};
 use futures_util::stream::Stream;
 use onethy_core::{EngineError, OnethyEngine};
 use onethy_protocol::{
-    BrowserNavigateRequest, CreateAgentRequest, CreateSessionRequest, CreateTerminalRequest,
-    HealthResponse, HookTestRequest, McpServerConfig, OnethyConfig, PromptRequest,
-    PutMemoryRequest, ResolvePermissionRequest, TerminalWriteRequest,
+    CreateAgentRequest, CreateSessionRequest, CreateTerminalRequest, HealthResponse,
+    HookTestRequest, McpServerConfig, OnethyConfig, PromptRequest, PutMemoryRequest,
+    ResolvePermissionRequest, TerminalWriteRequest,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -67,11 +68,6 @@ struct DirQuery {
     directory: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct BrowserTabQuery {
-    tab_id: Option<String>,
-}
-
 pub fn build_router(engine: Arc<OnethyEngine>) -> Router {
     let state = AppState { engine };
     let cors = CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any);
@@ -104,11 +100,7 @@ pub fn build_router(engine: Arc<OnethyEngine>) -> Router {
         .route("/api/terminals/:id", delete(close_terminal))
         .route("/api/terminals/:id/write", post(write_terminal))
         .route("/api/terminals/:id/ws", get(terminal_ws))
-        .route("/api/browser/status", get(browser_status))
-        .route("/api/browser/tabs", get(browser_tabs))
-        .route("/api/browser/navigate", post(browser_navigate))
-        .route("/api/browser/snapshot", post(browser_snapshot))
-        .route("/api/browser/screenshot", post(browser_screenshot))
+        .merge(browser_routes::browser_router())
         .merge(v2_routes::v2_router());
 
     let combined = if let Some(web_ui_dir) = v2_routes::resolve_web_ui_dir() {
@@ -518,59 +510,6 @@ async fn handle_terminal_socket(
     }
 }
 
-async fn browser_status(State(state): State<AppState>) -> Json<impl serde::Serialize> {
-    Json(state.engine.browser().status().await)
-}
-
-async fn browser_tabs(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
-    let tabs = state
-        .engine
-        .browser()
-        .list_tabs()
-        .await
-        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
-    Ok(Json(tabs))
-}
-
-async fn browser_navigate(
-    State(state): State<AppState>,
-    Json(req): Json<BrowserNavigateRequest>,
-) -> Result<impl IntoResponse, ApiError> {
-    let tab = state
-        .engine
-        .browser()
-        .navigate(&req.url, req.tab_id.as_deref())
-        .await
-        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
-    Ok(Json(tab))
-}
-
-async fn browser_snapshot(
-    State(state): State<AppState>,
-    Query(query): Query<BrowserTabQuery>,
-) -> Result<impl IntoResponse, ApiError> {
-    let snap = state
-        .engine
-        .browser()
-        .snapshot(query.tab_id.as_deref())
-        .await
-        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
-    Ok(Json(json!({ "snapshot": snap })))
-}
-
-async fn browser_screenshot(
-    State(state): State<AppState>,
-    Query(query): Query<BrowserTabQuery>,
-) -> Result<impl IntoResponse, ApiError> {
-    let path = state
-        .engine
-        .browser()
-        .screenshot(query.tab_id.as_deref())
-        .await
-        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
-    Ok(Json(json!({ "path": path.display().to_string() })))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -656,6 +595,33 @@ mod tests {
             .await
             .expect("browser json");
         assert!(!browser.running);
+
+        let ui_resp = client.get(format!("{base}/api/browser/ui")).send().await.expect("browser ui");
+        assert_eq!(ui_resp.status(), reqwest::StatusCode::OK);
+        let ui_html = ui_resp.text().await.expect("ui html");
+        assert!(ui_html.contains("OnethyCode Native Browser"));
+
+        let bstate: Value = client.get(format!("{base}/api/browser/state")).send().await.expect("bstate").json().await.expect("bstate json");
+        assert_eq!(bstate["mcp"]["name"], "onethy-playwright");
+        assert_eq!(bstate["mcp"]["status"], "connected");
+
+        let bm: Value = client
+            .post(format!("{base}/api/browser/bookmarks/toggle"))
+            .json(&json!({ "url": "http://localhost:3000", "title": "Dev" }))
+            .send()
+            .await
+            .expect("bm")
+            .json()
+            .await
+            .expect("bm json");
+        assert_eq!(bm["items"].as_array().unwrap().len(), 1);
+
+        let mcp_list: Value = client.get(format!("{base}/api/mcp")).send().await.expect("mcp").json().await.expect("mcp json");
+        assert!(mcp_list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["name"] == "onethy-playwright" && m["status"]["status"] == "connected"));
 
         let pending: Vec<PendingPermission> = client
             .get(format!("{base}/api/permissions/pending"))

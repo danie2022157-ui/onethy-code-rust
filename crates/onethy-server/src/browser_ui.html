@@ -1,0 +1,604 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>OnethyCode Native Browser</title>
+<style>
+  :root {
+    --bg: #02050c;
+    --panel: #060a18;
+    --elev: #0b1226;
+    --border: #141e38;
+    --border-active: #00f5ff;
+    --text: #f8fafc;
+    --muted: #94a3b8;
+    --dim: #64748b;
+    --cyan: #00f5ff;
+    --sky: #38bdf8;
+    --violet: #8b5cf6;
+    --green: #10b981;
+    --amber: #f59e0b;
+    --red: #f43f5e;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%; width: 100%;
+    background: var(--bg); color: var(--text);
+    font: 12px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    overflow: hidden;
+  }
+  .app { display: flex; flex-direction: column; height: 100%; }
+  .tabbar {
+    display: flex; align-items: center; gap: 4px;
+    background: var(--panel); border-bottom: 1px solid var(--border);
+    padding: 4px 8px; min-height: 32px; overflow-x: auto;
+  }
+  .tab {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border-radius: 6px; font-size: 11.5px;
+    color: var(--muted); background: transparent; border: 1px solid transparent;
+    cursor: pointer; max-width: 170px; white-space: nowrap;
+  }
+  .tab:hover { background: var(--elev); color: var(--text); }
+  .tab.active { background: var(--elev); color: var(--text); border-color: var(--border); }
+  .tab span { overflow: hidden; text-overflow: ellipsis; }
+  .tab .x { opacity: 0.6; font-size: 11px; padding: 0 2px; border-radius: 3px; }
+  .tab .x:hover { opacity: 1; background: rgba(244,63,94,.25); color: var(--red); }
+  .mcp-pill {
+    margin-left: auto; display: inline-flex; align-items: center; gap: 6px;
+    padding: 2px 8px; border-radius: 999px; font-size: 10.5px; font-weight: 600;
+    color: var(--green); background: rgba(16,185,129,.12); border: 1px solid rgba(16,185,129,.35);
+    white-space: nowrap;
+  }
+  .mcp-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--green); }
+  .toolbar {
+    display: flex; align-items: center; gap: 5px;
+    background: var(--panel); border-bottom: 1px solid var(--border);
+    padding: 6px 8px;
+  }
+  button.icon {
+    height: 26px; min-width: 26px; padding: 0 7px; border-radius: 6px;
+    border: 1px solid transparent; background: transparent; color: var(--muted);
+    cursor: pointer; font-size: 12px; display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  }
+  button.icon:hover { background: var(--elev); color: var(--text); border-color: var(--border); }
+  button.icon.active { background: rgba(0,245,255,.12); color: var(--cyan); border-color: rgba(0,245,255,.45); }
+  .omnibox {
+    flex: 1; height: 28px; min-width: 80px; border-radius: 7px;
+    border: 1px solid var(--border); background: var(--elev); color: var(--text);
+    padding: 0 10px; font-size: 12px; outline: none;
+  }
+  .omnibox:focus { border-color: var(--border-active); }
+  select.vp {
+    height: 26px; border-radius: 6px; border: 1px solid var(--border);
+    background: var(--elev); color: var(--text); font-size: 11px; padding: 0 4px;
+  }
+  .badge {
+    background: var(--red); color: #fff; font-size: 10px; font-weight: 700;
+    padding: 0 5px; border-radius: 999px;
+  }
+  .bookmarks {
+    display: flex; align-items: center; gap: 6px; padding: 4px 8px;
+    background: var(--bg); border-bottom: 1px solid var(--border);
+    overflow-x: auto; min-height: 26px;
+  }
+  .bm {
+    padding: 2px 8px; border-radius: 5px; font-size: 11px;
+    color: var(--muted); background: var(--panel); border: 1px solid var(--border);
+    cursor: pointer; white-space: nowrap;
+  }
+  .bm:hover { color: var(--cyan); border-color: rgba(0,245,255,.4); }
+  .handoff {
+    display: none; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 7px 10px; background: rgba(245,158,11,.15); border-bottom: 1px solid rgba(245,158,11,.45);
+    color: var(--amber); font-size: 11.5px;
+  }
+  .handoff.show { display: flex; }
+  .stage {
+    position: relative; flex: 1; min-height: 0; background: #050811;
+    display: flex; align-items: center; justify-content: center; overflow: hidden;
+  }
+  #screen {
+    max-width: 100%; max-height: 100%; width: 100%; height: 100%;
+    object-fit: contain; display: none; outline: none; cursor: default;
+    user-select: none; background: #fff;
+  }
+  #screen.visible { display: block; }
+  #screen.picking { cursor: crosshair; }
+  .empty {
+    text-align: center; max-width: 380px; padding: 20px;
+    display: flex; flex-direction: column; align-items: center; gap: 12px;
+  }
+  .empty h2 { margin: 0; font-size: 15px; color: var(--text); }
+  .empty p { margin: 0; color: var(--muted); font-size: 11.5px; }
+  .cta {
+    padding: 8px 14px; border-radius: 8px; border: 1px solid rgba(0,245,255,.5);
+    background: linear-gradient(135deg, rgba(0,245,255,.18), rgba(139,92,246,.22));
+    color: var(--text); font-weight: 600; cursor: pointer; font-size: 12px;
+  }
+  .cta:hover { filter: brightness(1.15); }
+  .quick-grid { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; }
+  .inspector-card {
+    position: absolute; bottom: 10px; right: 10px; width: 290px; max-width: calc(100% - 20px);
+    background: rgba(6,10,24,.96); border: 1px solid var(--cyan); border-radius: 8px;
+    padding: 10px; font-size: 11px; display: none; z-index: 20;
+    box-shadow: 0 8px 24px rgba(0,0,0,.6);
+  }
+  .inspector-card.show { display: block; }
+  .inspector-card pre {
+    margin: 6px 0; padding: 6px; background: var(--elev); border-radius: 5px;
+    overflow: auto; max-height: 90px; color: var(--sky); font-size: 10.5px;
+  }
+  .drawer {
+    display: none; flex-direction: column; height: 220px; min-height: 140px;
+    border-top: 1px solid var(--border); background: var(--panel);
+  }
+  .drawer.open { display: flex; }
+  .drawer-tabs {
+    display: flex; align-items: center; gap: 4px; padding: 4px 8px;
+    border-bottom: 1px solid var(--border);
+  }
+  .drawer-body { flex: 1; overflow: auto; padding: 8px; font-family: ui-monospace, Consolas, monospace; font-size: 11px; }
+  .log-row { padding: 3px 6px; border-bottom: 1px solid rgba(255,255,255,.04); white-space: pre-wrap; word-break: break-all; }
+  .log-error { color: var(--red); background: rgba(244,63,94,.08); }
+  .log-warn { color: var(--amber); }
+  .eval-row { display: flex; gap: 6px; margin-bottom: 8px; }
+  .eval-row input {
+    flex: 1; height: 26px; background: var(--elev); color: var(--text);
+    border: 1px solid var(--border); border-radius: 5px; padding: 0 8px; font-family: inherit;
+  }
+  .toast {
+    position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%);
+    background: var(--elev); border: 1px solid var(--cyan); color: var(--text);
+    padding: 6px 12px; border-radius: 8px; font-size: 11.5px; display: none; z-index: 50;
+  }
+  .toast.show { display: block; }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="tabbar" id="tabbar">
+    <div id="tabs" style="display:flex;gap:4px;"></div>
+    <button class="icon" id="btnNewTab" title="Nova aba">+</button>
+    <div class="mcp-pill" title="onethy-playwright MCP nativo sempre ativo"><span class="mcp-dot"></span>MCP Ativo · 22 tools</div>
+  </div>
+
+  <div class="toolbar">
+    <button class="icon" id="btnBack" title="Voltar">←</button>
+    <button class="icon" id="btnFwd" title="Avançar">→</button>
+    <button class="icon" id="btnReload" title="Recarregar">↻</button>
+    <input class="omnibox" id="urlInput" placeholder="Digite URL ou pesquise (ex: localhost:3000, github.com)..." />
+    <button class="icon" id="btnBm" title="Favoritar">☆</button>
+    <button class="icon" id="btnPick" title="Inspecionar elemento (enviar ao chat)">⌖</button>
+    <select class="vp" id="vpSelect" title="Viewport">
+      <option value="1280x800">1280×800</option>
+      <option value="1024x768">1024×768</option>
+      <option value="768x1024">Tablet 768</option>
+      <option value="390x844">Mobile 390</option>
+    </select>
+    <button class="icon" id="btnShot" title="Screenshot PNG">📷</button>
+    <button class="icon" id="btnPdf" title="Salvar PDF">📄</button>
+    <button class="icon" id="btnDev" title="DevTools (Console / Network / Storage / Eval)">🛠 <span class="badge" id="errBadge" style="display:none">0</span></button>
+    <button class="icon" id="btnExt" title="Abrir no navegador externo">↗</button>
+  </div>
+
+  <div class="bookmarks" id="bookmarksBar"></div>
+
+  <div class="handoff" id="handoffBanner">
+    <span id="handoffText">A IA pediu intervenção manual.</span>
+    <button class="cta" id="btnHandoffDone" style="padding:4px 10px;">Concluído — Retomar IA</button>
+  </div>
+
+  <div class="stage" id="stage">
+    <div class="empty" id="emptyState">
+      <div style="font-size:28px;color:var(--cyan);">◈</div>
+      <h2>OnethyCode Native Browser</h2>
+      <p>Navegador Chromium real em Rust (CDP) com streaming ao vivo, abas compartilhadas com a IA e MCP <code>onethy-playwright</code> sempre ativo (22 tools).</p>
+      <button class="cta" id="btnLaunch">Abrir Navegador Nativo</button>
+      <div class="quick-grid">
+        <button class="bm" data-url="http://localhost:3000">localhost:3000</button>
+        <button class="bm" data-url="http://localhost:5173">localhost:5173</button>
+        <button class="bm" data-url="http://localhost:4097">localhost:4097</button>
+        <button class="bm" data-url="https://github.com">github.com</button>
+        <button class="bm" data-url="https://www.google.com">google.com</button>
+      </div>
+    </div>
+    <img id="screen" tabindex="0" alt="Native Browser Viewport" draggable="false" />
+    <div class="inspector-card" id="inspectorCard">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <strong style="color:var(--cyan);" id="insTitle">Elemento</strong>
+        <button class="icon" id="insClose">×</button>
+      </div>
+      <pre id="insBody"></pre>
+      <div style="display:flex;gap:6px;">
+        <button class="bm" id="insCopy">Copiar</button>
+        <button class="cta" id="insSend" style="padding:3px 9px;font-size:11px;">Enviar para o Chat</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="drawer" id="drawer">
+    <div class="drawer-tabs">
+      <button class="icon active" data-dtab="console">Console</button>
+      <button class="icon" data-dtab="network">Network</button>
+      <button class="icon" data-dtab="storage">Storage</button>
+      <button class="icon" data-dtab="snapshot">Snapshot &amp; Eval</button>
+      <button class="bm" id="btnSendErrors" style="margin-left:auto;">Enviar erros para IA</button>
+      <button class="icon" id="btnDevClose">×</button>
+    </div>
+    <div class="drawer-body" id="drawerBody"></div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  let state = { tabs: [], activeTabId: null, viewport: { width: 1280, height: 800 }, bookmarks: [], handoff: null };
+  let ws = null;
+  let lastBlobUrl = null;
+  let picking = false;
+  let inspected = null;
+  let drawerTab = 'console';
+  let consoleCache = [];
+
+  const $ = id => document.getElementById(id);
+  const toast = (msg) => {
+    const t = $('toast');
+    t.textContent = msg;
+    t.classList.add('show');
+    clearTimeout(t._timer);
+    t._timer = setTimeout(() => t.classList.remove('show'), 2800);
+  };
+
+  async function api(path, opts = {}) {
+    const res = await fetch(path, {
+      headers: { 'Content-Type': 'application/json' },
+      ...opts,
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    if (res.status === 204) return null;
+    return res.json();
+  }
+
+  function connectWs() {
+    if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    ws = new WebSocket(`${proto}//${location.host}/api/browser/ws`);
+    ws.binaryType = 'blob';
+    ws.onmessage = (ev) => {
+      if (ev.data instanceof Blob) {
+        const url = URL.createObjectURL(ev.data);
+        const img = $('screen');
+        img.src = url;
+        img.classList.add('visible');
+        $('emptyState').style.display = 'none';
+        if (lastBlobUrl) URL.revokeObjectURL(lastBlobUrl);
+        lastBlobUrl = url;
+      }
+    };
+    ws.onclose = () => setTimeout(connectWs, 1200);
+  }
+
+  function activeTab() {
+    return state.tabs.find(t => t.id === state.activeTabId) || state.tabs[0] || null;
+  }
+
+  function renderChrome() {
+    const tabsEl = $('tabs');
+    tabsEl.innerHTML = '';
+    state.tabs.forEach(t => {
+      const el = document.createElement('div');
+      el.className = 'tab' + (t.id === state.activeTabId ? ' active' : '');
+      const label = document.createElement('span');
+      label.textContent = t.title || t.url || 'Nova aba';
+      const x = document.createElement('span');
+      x.className = 'x'; x.textContent = '×';
+      x.onclick = async (e) => {
+        e.stopPropagation();
+        await api('/api/browser/tabs/close', { method: 'POST', body: JSON.stringify({ tab_id: t.id }) });
+        refreshState();
+      };
+      el.onclick = async () => {
+        await api('/api/browser/tabs/select', { method: 'POST', body: JSON.stringify({ tab_id: t.id }) });
+        refreshState();
+      };
+      el.append(label, x);
+      tabsEl.appendChild(el);
+    });
+
+    const cur = activeTab();
+    if (document.activeElement !== $('urlInput')) {
+      $('urlInput').value = cur && cur.url !== 'about:blank' ? cur.url : '';
+    }
+    const isBm = cur && state.bookmarks.some(b => b.url === cur.url);
+    $('btnBm').textContent = isBm ? '★' : '☆';
+    $('btnBm').style.color = isBm ? 'var(--amber)' : '';
+
+    const bmBar = $('bookmarksBar');
+    bmBar.innerHTML = '';
+    const defaults = [
+      { title: 'localhost:3000', url: 'http://localhost:3000' },
+      { title: 'localhost:5173', url: 'http://localhost:5173' },
+      { title: 'localhost:4097', url: 'http://localhost:4097' },
+      { title: 'GitHub', url: 'https://github.com' },
+    ];
+    [...state.bookmarks, ...defaults.filter(d => !state.bookmarks.some(b => b.url === d.url))].forEach(b => {
+      const btn = document.createElement('button');
+      btn.className = 'bm';
+      btn.textContent = b.title;
+      btn.onclick = () => navigate(b.url);
+      bmBar.appendChild(btn);
+    });
+
+    if (state.handoff) {
+      $('handoffBanner').classList.add('show');
+      $('handoffText').textContent = `[${state.handoff.reason}] ${state.handoff.message}`;
+    } else {
+      $('handoffBanner').classList.remove('show');
+    }
+
+    if (state.tabs.length > 0 && state.status?.running) {
+      $('emptyState').style.display = 'none';
+      $('screen').classList.add('visible');
+    } else {
+      $('emptyState').style.display = 'flex';
+      $('screen').classList.remove('visible');
+    }
+  }
+
+  async function refreshState() {
+    try {
+      state = await api('/api/browser/state');
+      renderChrome();
+      if ($('drawer').classList.contains('open')) refreshDrawer();
+    } catch (_) {}
+  }
+
+  async function navigate(url) {
+    if (!url || !url.trim()) return;
+    try {
+      toast('Navegando...');
+      const tab = await api('/api/browser/navigate', {
+        method: 'POST',
+        body: JSON.stringify({ url: url.trim(), tab_id: state.activeTabId }),
+      });
+      state.activeTabId = tab.id;
+      connectWs();
+      await refreshState();
+      $('screen').focus();
+    } catch (e) {
+      toast('Erro ao navegar: ' + e.message);
+    }
+  }
+
+  function mapCoords(ev) {
+    const img = $('screen');
+    const rect = img.getBoundingClientRect();
+    const natW = img.naturalWidth || state.viewport.width || 1280;
+    const natH = img.naturalHeight || state.viewport.height || 800;
+    const scale = Math.min(rect.width / natW, rect.height / natH);
+    const drawW = natW * scale;
+    const drawH = natH * scale;
+    const offX = (rect.width - drawW) / 2;
+    const offY = (rect.height - drawH) / 2;
+    const x = Math.round(((ev.clientX - rect.left - offX) / drawW) * natW);
+    const y = Math.round(((ev.clientY - rect.top - offY) / drawH) * natH);
+    return { x: Math.max(0, Math.min(natW, x)), y: Math.max(0, Math.min(natH, y)) };
+  }
+
+  function sendWs(payload) {
+    if (ws && ws.readyState === 1) {
+      ws.send(JSON.stringify({ ...payload, tab_id: state.activeTabId }));
+    } else {
+      api('/api/browser/input', { method: 'POST', body: JSON.stringify({ ...payload, tab_id: state.activeTabId }) }).catch(() => {});
+    }
+  }
+
+  const screen = $('screen');
+  screen.addEventListener('mousedown', async (ev) => {
+    screen.focus();
+    const { x, y } = mapCoords(ev);
+    if (picking) {
+      ev.preventDefault();
+      try {
+        const info = await api('/api/browser/inspect', {
+          method: 'POST',
+          body: JSON.stringify({ x, y, tab_id: state.activeTabId }),
+        });
+        inspected = info;
+        $('insTitle').textContent = info ? `${info.tag} (${info.ref})` : 'Elemento não encontrado';
+        $('insBody').textContent = JSON.stringify(info, null, 2);
+        $('inspectorCard').classList.add('show');
+        picking = false;
+        $('btnPick').classList.remove('active');
+        screen.classList.remove('picking');
+      } catch (e) {
+        toast('Inspect erro: ' + e.message);
+      }
+      return;
+    }
+    const button = ev.button === 2 ? 'right' : ev.button === 1 ? 'middle' : 'left';
+    sendWs({ type: 'mouse', kind: 'mousePressed', x, y, button, clickCount: ev.detail || 1 });
+  });
+  screen.addEventListener('mouseup', (ev) => {
+    if (picking) return;
+    const { x, y } = mapCoords(ev);
+    const button = ev.button === 2 ? 'right' : ev.button === 1 ? 'middle' : 'left';
+    sendWs({ type: 'mouse', kind: 'mouseReleased', x, y, button, clickCount: ev.detail || 1 });
+  });
+  screen.addEventListener('wheel', (ev) => {
+    const { x, y } = mapCoords(ev);
+    sendWs({ type: 'mouse', kind: 'mouseWheel', x, y, deltaX: ev.deltaX, deltaY: ev.deltaY });
+  }, { passive: true });
+  screen.addEventListener('keydown', (ev) => {
+    if (ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey) {
+      sendWs({ type: 'text', text: ev.key });
+      ev.preventDefault();
+    } else if (['Enter','Backspace','Tab','Escape','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Delete','Home','End','PageUp','PageDown'].includes(ev.key)) {
+      sendWs({ type: 'key', key: ev.key });
+      ev.preventDefault();
+    }
+  });
+  screen.addEventListener('paste', (ev) => {
+    const text = ev.clipboardData?.getData('text');
+    if (text) sendWs({ type: 'text', text });
+  });
+
+  function sendToChat(text) {
+    try {
+      const ta = window.parent?.document?.querySelector('textarea');
+      if (ta) {
+        const setter = Object.getOwnPropertyDescriptor(window.parent.HTMLTextAreaElement.prototype, 'value')?.set;
+        if (setter) setter.call(ta, (ta.value ? ta.value + '\n' : '') + text);
+        else ta.value = (ta.value ? ta.value + '\n' : '') + text;
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+        ta.focus();
+        toast('Enviado para o composer!');
+        return;
+      }
+    } catch (_) {}
+    navigator.clipboard?.writeText(text).catch(() => {});
+    toast('Copiado para a área de transferência!');
+  }
+
+  async function refreshDrawer() {
+    const body = $('drawerBody');
+    try {
+      if (drawerTab === 'console') {
+        const data = await api('/api/browser/console');
+        consoleCache = data.entries || [];
+        const errs = consoleCache.filter(e => e.level === 'error').length;
+        const badge = $('errBadge');
+        badge.textContent = errs;
+        badge.style.display = errs > 0 ? 'inline-block' : 'none';
+        body.innerHTML = consoleCache.length ? consoleCache.map(e =>
+          `<div class="log-row log-${e.level}">[${e.level}] ${escapeHtml(e.text)}</div>`
+        ).join('') : '<div style="color:var(--dim)">Sem logs de console.</div>';
+      } else if (drawerTab === 'network') {
+        const data = await api('/api/browser/network');
+        const reqs = data.requests || [];
+        body.innerHTML = reqs.length ? reqs.map(r =>
+          `<div class="log-row">${r.status} ${r.method} ${r.durationMs}ms ${escapeHtml(r.url)}</div>`
+        ).join('') : '<div style="color:var(--dim)">Sem requisições capturadas.</div>';
+      } else if (drawerTab === 'storage') {
+        const data = await api('/api/browser/storage');
+        body.innerHTML = `
+          <div style="display:flex;justify-content:space-between;margin-bottom:8px;">
+            <span>Cookies: ${(data.cookies || []).length} · LocalStorage: ${(data.localStorage || []).length}</span>
+            <button class="bm" id="btnClearSite">Limpar dados do site</button>
+          </div>
+          <pre style="white-space:pre-wrap;color:var(--sky);">${escapeHtml(JSON.stringify(data, null, 2).slice(0, 4000))}</pre>
+        `;
+        const clr = $('btnClearSite');
+        if (clr) clr.onclick = async () => {
+          await api('/api/browser/storage/clear', { method: 'POST' });
+          toast('Dados do site limpos');
+          refreshDrawer();
+        };
+      } else {
+        body.innerHTML = `
+          <div class="eval-row">
+            <input id="evalInput" placeholder="document.title ou expressão JS..." />
+            <button class="bm" id="btnRunEval">Eval</button>
+            <button class="bm" id="btnSnap">Snapshot @e</button>
+          </div>
+          <pre id="evalOut" style="white-space:pre-wrap;color:var(--green);"></pre>
+        `;
+        $('btnRunEval').onclick = async () => {
+          const val = await api('/api/browser/evaluate', { method: 'POST', body: JSON.stringify({ expression: $('evalInput').value, tab_id: state.activeTabId }) });
+          $('evalOut').textContent = JSON.stringify(val, null, 2);
+        };
+        $('btnSnap').onclick = async () => {
+          const val = await api('/api/browser/snapshot', { method: 'POST' });
+          $('evalOut').textContent = val.snapshot;
+        };
+      }
+    } catch (e) {
+      body.textContent = 'Erro: ' + e.message;
+    }
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"]/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;' }[c]));
+  }
+
+  $('btnNewTab').onclick = async () => {
+    const tab = await api('/api/browser/tabs/new', { method: 'POST', body: JSON.stringify({ url: 'about:blank' }) });
+    state.activeTabId = tab.id;
+    connectWs();
+    refreshState();
+  };
+  $('btnLaunch').onclick = () => navigate('http://localhost:4097');
+  document.querySelectorAll('.quick-grid .bm').forEach(b => b.onclick = () => navigate(b.dataset.url));
+  $('urlInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') navigate(e.target.value); });
+  $('btnBack').onclick = () => api('/api/browser/back', { method: 'POST' }).then(refreshState).catch(() => {});
+  $('btnFwd').onclick = () => api('/api/browser/forward', { method: 'POST' }).then(refreshState).catch(() => {});
+  $('btnReload').onclick = () => api('/api/browser/reload', { method: 'POST' }).then(refreshState).catch(() => {});
+  $('btnBm').onclick = async () => {
+    const cur = activeTab();
+    if (!cur || !cur.url || cur.url === 'about:blank') return;
+    await api('/api/browser/bookmarks/toggle', { method: 'POST', body: JSON.stringify({ url: cur.url, title: cur.title || cur.url }) });
+    refreshState();
+  };
+  $('btnPick').onclick = () => {
+    picking = !picking;
+    $('btnPick').classList.toggle('active', picking);
+    $('screen').classList.toggle('picking', picking);
+    toast(picking ? 'Clique em um elemento da página' : 'Inspector desativado');
+  };
+  $('insClose').onclick = () => $('inspectorCard').classList.remove('show');
+  $('insCopy').onclick = () => { navigator.clipboard?.writeText(JSON.stringify(inspected, null, 2)); toast('Copiado!'); };
+  $('insSend').onclick = () => {
+    if (!inspected) return;
+    sendToChat(`Elemento do navegador (${inspected.ref} · ${inspected.selector}):\n${JSON.stringify(inspected, null, 2)}`);
+  };
+  $('vpSelect').onchange = async (e) => {
+    const [w, h] = e.target.value.split('x').map(Number);
+    await api('/api/browser/viewport', { method: 'POST', body: JSON.stringify({ width: w, height: h, mobile: w < 500, tab_id: state.activeTabId }) });
+    toast(`Viewport: ${w}×${h}`);
+    refreshState();
+  };
+  $('btnShot').onclick = async () => {
+    const r = await api('/api/browser/screenshot', { method: 'POST' });
+    toast('Screenshot salvo: ' + r.path);
+  };
+  $('btnPdf').onclick = async () => {
+    const r = await api('/api/browser/pdf', { method: 'POST' });
+    toast('PDF salvo: ' + r.path);
+  };
+  $('btnDev').onclick = () => {
+    $('drawer').classList.toggle('open');
+    $('btnDev').classList.toggle('active', $('drawer').classList.contains('open'));
+    if ($('drawer').classList.contains('open')) refreshDrawer();
+  };
+  $('btnDevClose').onclick = () => { $('drawer').classList.remove('open'); $('btnDev').classList.remove('active'); };
+  document.querySelectorAll('[data-dtab]').forEach(btn => {
+    btn.onclick = () => {
+      document.querySelectorAll('[data-dtab]').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      drawerTab = btn.dataset.dtab;
+      refreshDrawer();
+    };
+  });
+  $('btnSendErrors').onclick = () => {
+    const errs = consoleCache.filter(e => e.level === 'error');
+    if (!errs.length) return toast('Nenhum erro no console.');
+    sendToChat('Erros capturados no navegador nativo:\n' + errs.map(e => `- ${e.text}`).join('\n'));
+  };
+  $('btnExt').onclick = () => {
+    const cur = activeTab();
+    if (cur?.url) api('/api/browser/open-external', { method: 'POST', body: JSON.stringify({ url: cur.url }) });
+  };
+  $('btnHandoffDone').onclick = async () => {
+    await api('/api/browser/handoff/resolve', { method: 'POST', body: JSON.stringify({ note: 'completed' }) });
+    refreshState();
+  };
+
+  connectWs();
+  refreshState();
+  setInterval(refreshState, 2500);
+})();
+</script>
+</body>
+</html>
