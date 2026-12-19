@@ -1,122 +1,30 @@
 pub mod client;
+pub mod logo;
+pub mod markdown;
+pub mod render;
+pub mod state;
+pub mod theme;
 
 use anyhow::Result;
 use client::TuiBackend;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen, SetTitle,
 };
 use onethy_core::OnethyEngine;
-use onethy_protocol::v2::{
-    AgentInfoV2, AssistantContentPart, AssistantToolState, McpServerV2, ModelInfoV2, ModelRef,
-    PermissionRequestV2, PublicSessionInfo, PublicSessionMessage, SkillInfoV2,
-};
+use onethy_protocol::v2::{McpStatusV2, ModelRef, PublicSessionMessage};
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use ratatui::Terminal;
-use serde_json::{json, Value};
+use serde_json::json;
+use state::{ClickAction, Dialog, PromptMode, Route, SidebarMode, ToastKind, TuiState};
 use std::io;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast::error::TryRecvError;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Overlay {
-    None,
-    Palette,
-    Agents,
-    Models,
-    Diffs,
-    Skills,
-    Mcp,
-    Logs,
-    Permission,
-    Form,
-}
-
-#[derive(Clone, Copy)]
-struct Theme {
-    bg: Color,
-    fg: Color,
-    muted: Color,
-    accent: Color,
-    success: Color,
-    danger: Color,
-    warn: Color,
-}
-
-impl Theme {
-    fn dark() -> Self {
-        Self {
-            bg: Color::Reset,
-            fg: Color::White,
-            muted: Color::DarkGray,
-            accent: Color::Cyan,
-            success: Color::Green,
-            danger: Color::Red,
-            warn: Color::Yellow,
-        }
-    }
-
-    fn light() -> Self {
-        Self {
-            bg: Color::White,
-            fg: Color::Black,
-            muted: Color::Gray,
-            accent: Color::Blue,
-            success: Color::Green,
-            danger: Color::Red,
-            warn: Color::Magenta,
-        }
-    }
-}
-
-const PALETTE_COMMANDS: &[(&str, &str)] = &[
-    ("new", "Nova Sessao"),
-    ("delete", "Excluir Sessao Atual"),
-    ("agent", "Trocar Agente (Ctrl+A)"),
-    ("model", "Trocar Modelo (Ctrl+M)"),
-    ("diff", "Ver Diffs Git (Ctrl+D)"),
-    ("skills", "Explorar Skills"),
-    ("mcp", "Ver MCP Servers"),
-    ("logs", "Ver Logs ao Vivo (Ctrl+L)"),
-    ("compact", "Compactar Sessao"),
-    ("sidebar", "Alternar Sidebar (Ctrl+B)"),
-    ("theme", "Alternar Tema Dark/Light (Ctrl+T)"),
-    ("quit", "Sair (Ctrl+Q)"),
-];
-
-struct TuiState {
-    connection_label: String,
-    sessions: Vec<PublicSessionInfo>,
-    selected_idx: usize,
-    transcript: Vec<String>,
-    streaming_line: String,
-    streaming_reasoning: String,
-    input: String,
-    agent_id: String,
-    model: ModelRef,
-    show_sidebar: bool,
-    dark_theme: bool,
-    busy: bool,
-    status_note: String,
-    overlay: Overlay,
-    overlay_search: String,
-    overlay_idx: usize,
-    overlay_scroll: usize,
-    agents: Vec<AgentInfoV2>,
-    models: Vec<ModelInfoV2>,
-    skills: Vec<SkillInfoV2>,
-    mcp_servers: Vec<McpServerV2>,
-    diff_lines: Vec<String>,
-    log_lines: Vec<String>,
-    pending_perm: Option<PermissionRequestV2>,
-    pending_form: Option<Value>,
-}
 
 pub async fn run_tui(engine: Arc<OnethyEngine>) -> Result<()> {
     run_tui_with_backend(TuiBackend::Local(engine)).await
@@ -125,15 +33,24 @@ pub async fn run_tui(engine: Arc<OnethyEngine>) -> Result<()> {
 pub async fn run_tui_with_backend(backend: TuiBackend) -> Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        SetTitle("OnethyCode")
+    )?;
     let crossterm_backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(crossterm_backend)?;
 
     let res = run_loop(&mut terminal, backend).await;
 
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
+    let _ = disable_raw_mode();
+    let _ = execute!(
+        terminal.backend_mut(),
+        DisableMouseCapture,
+        LeaveAlternateScreen
+    );
+    let _ = terminal.show_cursor();
 
     res
 }
@@ -144,718 +61,804 @@ fn cwd_string() -> String {
         .unwrap_or_else(|_| ".".to_string())
 }
 
-fn format_messages(messages: Vec<PublicSessionMessage>) -> Vec<String> {
-    let mut lines = Vec::new();
-    for msg in messages {
-        match msg {
-            PublicSessionMessage::User { text, .. } => {
-                lines.push(format!("[Voce] {text}"));
-            }
-            PublicSessionMessage::Assistant { content, .. } => {
-                for part in content {
-                    match part {
-                        AssistantContentPart::Reasoning { text, .. } => {
-                            let snippet: String = text.chars().take(160).collect();
-                            lines.push(format!("[Pensando] {snippet}"));
-                        }
-                        AssistantContentPart::Text { text } => {
-                            lines.push(format!("[Onethy] {text}"));
-                        }
-                        AssistantContentPart::Tool { name, state, .. } => match state {
-                            AssistantToolState::Completed { .. } => {
-                                lines.push(format!("[Tool: {name}] concluida"));
-                            }
-                            AssistantToolState::Error { error, .. } => {
-                                lines.push(format!("[Tool: {name} ERRO] {}", error.message));
-                            }
-                            _ => lines.push(format!("[Tool: {name}] executando...")),
-                        },
-                    }
-                }
-            }
-            PublicSessionMessage::System { text, .. } => {
-                lines.push(format!("[Sistema] {text}"));
-            }
-            PublicSessionMessage::Idle {
-                outcome,
-                error: Some(err),
-                ..
-            } => {
-                lines.push(format!("[{outcome}] {}", err.message));
-            }
-            _ => {}
-        }
-    }
-    lines
-}
-
 async fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     backend: TuiBackend,
 ) -> Result<()> {
     let dir = cwd_string();
-    let mut sessions = backend.list_sessions().await.unwrap_or_default();
-    if sessions.is_empty() {
-        let first = backend
-            .create_session(&dir, Some("Nova Sessao".to_string()))
-            .await?;
-        sessions.push(first);
-    }
+    let sessions = backend.list_sessions().await.unwrap_or_default();
     let default_model = backend.default_model().await;
-    let first_id = sessions[0].id.clone();
-    let initial_transcript = format_messages(backend.list_messages(&first_id).await.unwrap_or_default());
+    let version = backend.server_version().await;
+    let git_branch = backend.vcs_branch(&dir).await;
 
-    let mut state = TuiState {
-        connection_label: backend.connection_label(),
+    let mut state = TuiState::new(
+        backend.connection_label(),
+        version,
+        dir.clone(),
+        git_branch,
         sessions,
-        selected_idx: 0,
-        transcript: initial_transcript,
-        streaming_line: String::new(),
-        streaming_reasoning: String::new(),
-        input: String::new(),
-        agent_id: "omni".to_string(),
-        model: default_model,
-        show_sidebar: true,
-        dark_theme: true,
-        busy: false,
-        status_note: "Ctrl+K paleta | Ctrl+M modelo | Ctrl+A agente | Ctrl+D diff | Ctrl+L logs | Ctrl+Q sair".to_string(),
-        overlay: Overlay::None,
-        overlay_search: String::new(),
-        overlay_idx: 0,
-        overlay_scroll: 0,
-        agents: Vec::new(),
-        models: Vec::new(),
-        skills: Vec::new(),
-        mcp_servers: Vec::new(),
-        diff_lines: Vec::new(),
-        log_lines: Vec::new(),
-        pending_perm: None,
-        pending_form: None,
-    };
+        default_model,
+    );
+
+    // Preload catalogs for Home badges, sidebar, and pickers
+    state.agents = backend.list_agents().await;
+    state.models = backend.list_models().await;
+    state.providers = backend.list_providers().await;
+    state.skills = backend.list_skills().await;
+    state.commands = backend.list_commands().await;
+    state.mcp_servers = backend.list_mcp().await;
 
     let mut rx = backend.subscribe_events();
+    let mut last_title = String::from("OnethyCode");
 
     loop {
+        state.tick_timers();
+
+        // Drain live SSE / local events
         loop {
             match rx.try_recv() {
                 Ok(evt) => {
-                    let active_id = state.sessions.get(state.selected_idx).map(|s| s.id.clone());
-                    let evt_sid = evt.data.get("sessionID").and_then(|v| v.as_str());
-                    match evt.event_type.as_str() {
-                        "session.execution.started" => {
-                            if evt_sid == active_id.as_deref() {
-                                state.busy = true;
-                                state.streaming_line.clear();
-                                state.streaming_reasoning.clear();
-                            }
-                        }
-                        "session.text.delta" => {
-                            if evt_sid == active_id.as_deref() {
-                                if let Some(d) = evt.data.get("delta").and_then(|v| v.as_str()) {
-                                    state.streaming_line.push_str(d);
-                                }
-                            }
-                        }
-                        "session.reasoning.delta" => {
-                            if evt_sid == active_id.as_deref() {
-                                if let Some(d) = evt.data.get("delta").and_then(|v| v.as_str()) {
-                                    state.streaming_reasoning.push_str(d);
-                                }
-                            }
-                        }
-                        "session.execution.succeeded" | "session.execution.failed" => {
-                            if evt_sid == active_id.as_deref() {
-                                state.busy = false;
-                                state.streaming_line.clear();
-                                state.streaming_reasoning.clear();
-                                if let Some(sid) = active_id {
-                                    state.transcript = format_messages(
-                                        backend.list_messages(&sid).await.unwrap_or_default(),
-                                    );
-                                }
-                            }
-                        }
-                        "permission.asked" => {
-                            let perms = backend.list_pending_permissions().await;
-                            if let Some(p) = perms.into_iter().next() {
-                                state.pending_perm = Some(p);
-                                state.overlay = Overlay::Permission;
-                            }
-                        }
-                        "form.created" => {
-                            let forms = backend.list_forms().await;
-                            if let Some(f) = forms.into_iter().next() {
-                                state.pending_form = Some(f);
-                                state.overlay = Overlay::Form;
-                            }
-                        }
-                        "session.deleted" | "session.created" => {
-                            let fresh = backend.list_sessions().await.unwrap_or_default();
-                            if !fresh.is_empty() {
-                                state.sessions = fresh;
-                                if state.selected_idx >= state.sessions.len() {
-                                    state.selected_idx = state.sessions.len() - 1;
-                                }
-                            }
-                        }
-                        _ => {}
+                    handle_sse_event(&mut state, &backend, evt).await;
+                }
+                Err(TryRecvError::Empty) | Err(TryRecvError::Closed) => break,
+                Err(TryRecvError::Lagged(_)) => continue,
+            }
+        }
+
+        // Update terminal title to match legacy branding
+        let desired_title = match &state.route {
+            Route::Home => "OnethyCode".to_string(),
+            Route::Session(_) => {
+                let t = state
+                    .active_session()
+                    .and_then(|s| s.title.as_deref())
+                    .unwrap_or("Session");
+                format!("OTC | {t}")
+            }
+        };
+        if desired_title != last_title {
+            let _ = execute!(terminal.backend_mut(), SetTitle(&desired_title));
+            last_title = desired_title;
+        }
+
+        terminal.draw(|frame| render::draw_ui(frame, &mut state))?;
+
+        if event::poll(Duration::from_millis(40))? {
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    if handle_key(&mut state, &backend, key).await? {
+                        break;
                     }
                 }
-                Err(TryRecvError::Empty) | Err(TryRecvError::Lagged(_)) => break,
-                Err(TryRecvError::Closed) => break,
-            }
-        }
-
-        terminal.draw(|frame| draw_ui(frame, &state))?;
-
-        if !event::poll(Duration::from_millis(50))? {
-            continue;
-        }
-        let Event::Key(key) = event::read()? else {
-            continue;
-        };
-        if key.kind != KeyEventKind::Press {
-            continue;
-        }
-
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && key.code == KeyCode::Char('q') {
-            break;
-        }
-        if ctrl && key.code == KeyCode::Char('c') && state.busy {
-            if let Some(s) = state.sessions.get(state.selected_idx) {
-                backend.interrupt(&s.id).await;
-                state.busy = false;
-                state.status_note = "Execucao interrompida".to_string();
-            }
-            continue;
-        }
-
-        if state.overlay != Overlay::None {
-            handle_overlay_key(&mut state, &backend, key.code, &dir).await?;
-            continue;
-        }
-
-        if ctrl {
-            match key.code {
-                KeyCode::Char('k') => {
-                    state.overlay = Overlay::Palette;
-                    state.overlay_search.clear();
-                    state.overlay_idx = 0;
+                Event::Mouse(mouse) => {
+                    handle_mouse(&mut state, &backend, mouse).await?;
                 }
-                KeyCode::Char('b') => state.show_sidebar = !state.show_sidebar,
-                KeyCode::Char('t') => state.dark_theme = !state.dark_theme,
-                KeyCode::Char('a') => open_agents(&mut state, &backend).await,
-                KeyCode::Char('m') => open_models(&mut state, &backend).await,
-                KeyCode::Char('d') => open_diffs(&mut state, &backend).await,
-                KeyCode::Char('l') => open_logs(&mut state, &backend).await,
-                KeyCode::Char('n') => create_new_session(&mut state, &backend, &dir).await,
                 _ => {}
             }
-            continue;
-        }
-
-        match key.code {
-            KeyCode::Enter => {
-                let prompt = state.input.trim().to_string();
-                state.input.clear();
-                if prompt.is_empty() {
-                    continue;
-                }
-                if prompt == "/help" || prompt == "/commands" {
-                    state.overlay = Overlay::Palette;
-                    state.overlay_search.clear();
-                    state.overlay_idx = 0;
-                    continue;
-                }
-                if prompt == "/logs" {
-                    open_logs(&mut state, &backend).await;
-                    continue;
-                }
-                if prompt == "/diff" {
-                    open_diffs(&mut state, &backend).await;
-                    continue;
-                }
-                if let Some(active) = state.sessions.get(state.selected_idx) {
-                    let sid = active.id.clone();
-                    state.transcript.push(format!("[Voce] {prompt}"));
-                    state.busy = true;
-                    if let Err(err) = backend.prompt(&sid, prompt).await {
-                        state.busy = false;
-                        state.status_note = format!("Erro: {err}");
-                    }
-                }
-            }
-            KeyCode::Backspace => {
-                state.input.pop();
-            }
-            KeyCode::Up => {
-                if state.selected_idx > 0 {
-                    state.selected_idx -= 1;
-                    if let Some(s) = state.sessions.get(state.selected_idx) {
-                        state.transcript =
-                            format_messages(backend.list_messages(&s.id).await.unwrap_or_default());
-                    }
-                }
-            }
-            KeyCode::Down => {
-                if state.selected_idx + 1 < state.sessions.len() {
-                    state.selected_idx += 1;
-                    if let Some(s) = state.sessions.get(state.selected_idx) {
-                        state.transcript =
-                            format_messages(backend.list_messages(&s.id).await.unwrap_or_default());
-                    }
-                }
-            }
-            KeyCode::Char(c) => state.input.push(c),
-            _ => {}
         }
     }
 
     Ok(())
 }
 
-async fn create_new_session(state: &mut TuiState, backend: &TuiBackend, dir: &str) {
-    if let Ok(created) = backend
-        .create_session(dir, Some("Nova Sessao".to_string()))
-        .await
-    {
-        state.sessions.insert(0, created);
-        state.selected_idx = 0;
-        state.transcript.clear();
-        state.status_note = "Nova sessao criada".to_string();
-    }
-}
-
-async fn open_agents(state: &mut TuiState, backend: &TuiBackend) {
-    state.agents = backend.list_agents().await;
-    state.overlay = Overlay::Agents;
-    state.overlay_search.clear();
-    state.overlay_idx = 0;
-}
-
-async fn open_models(state: &mut TuiState, backend: &TuiBackend) {
-    state.models = backend.list_models().await;
-    state.overlay = Overlay::Models;
-    state.overlay_search.clear();
-    state.overlay_idx = 0;
-}
-
-async fn open_diffs(state: &mut TuiState, backend: &TuiBackend) {
-    if let Some(s) = state.sessions.get(state.selected_idx) {
-        state.diff_lines = backend.list_diffs(&s.id).await;
-    }
-    state.overlay = Overlay::Diffs;
-    state.overlay_scroll = 0;
-}
-
-async fn open_logs(state: &mut TuiState, backend: &TuiBackend) {
-    state.log_lines = backend.read_logs(160).await;
-    state.overlay = Overlay::Logs;
-    state.overlay_scroll = state.log_lines.len().saturating_sub(20);
-}
-
-async fn handle_overlay_key(
+async fn handle_sse_event(
     state: &mut TuiState,
     backend: &TuiBackend,
-    code: KeyCode,
-    dir: &str,
+    evt: onethy_protocol::v2::EventEnvelopeV2,
+) {
+    let active_id = state.active_session_id.clone();
+    let evt_sid = evt.data.get("sessionID").and_then(|v| v.as_str());
+
+    match evt.event_type.as_str() {
+        "session.execution.started" => {
+            if evt_sid == active_id.as_deref() {
+                state.busy = true;
+                state.streaming_text.clear();
+                state.streaming_reasoning.clear();
+                state.active_tool_note = None;
+            }
+        }
+        "session.execution.completed"
+        | "session.execution.failed"
+        | "session.execution.interrupted" => {
+            if evt_sid == active_id.as_deref() {
+                state.busy = false;
+                state.streaming_text.clear();
+                state.streaming_reasoning.clear();
+                state.active_tool_note = None;
+                state.esc_interrupt_until = None;
+                if let Some(ref sid) = active_id {
+                    state.messages = backend.list_messages(sid).await.unwrap_or_default();
+                    state.diff_files = backend.diff_files(sid).await;
+                    state.diff_lines = backend.list_diffs(sid).await;
+                    state.review_dismissed = false;
+                }
+                state.sessions = backend.list_sessions().await.unwrap_or_default();
+            }
+        }
+        "session.delta" => {
+            if evt_sid == active_id.as_deref() {
+                let kind = evt.data.get("kind").and_then(|v| v.as_str()).unwrap_or("text");
+                let text = evt.data.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                if kind == "reasoning" {
+                    state.streaming_reasoning.push_str(text);
+                } else {
+                    state.streaming_text.push_str(text);
+                }
+            }
+        }
+        "session.tool.started" => {
+            if evt_sid == active_id.as_deref() {
+                let tool = evt.data.get("tool").and_then(|v| v.as_str()).unwrap_or("tool");
+                state.active_tool_note = Some(format!("Running {tool}..."));
+            }
+        }
+        "session.tool.completed" | "session.tool.error" => {
+            if evt_sid == active_id.as_deref() {
+                state.active_tool_note = None;
+            }
+        }
+        "permission.requested" => {
+            if let Ok(req) =
+                serde_json::from_value::<onethy_protocol::v2::PermissionRequestV2>(evt.data.clone())
+            {
+                state.pending_perm = Some(req);
+                state.perm_selected_btn = 0;
+            }
+        }
+        "form.requested" => {
+            state.pending_form = Some(evt.data);
+            state.form_selected_idx = 0;
+        }
+        "session.created" | "session.updated" | "session.deleted" | "session.renamed" => {
+            state.sessions = backend.list_sessions().await.unwrap_or_default();
+        }
+        _ => {}
+    }
+}
+
+async fn handle_mouse(
+    state: &mut TuiState,
+    backend: &TuiBackend,
+    mouse: MouseEvent,
 ) -> Result<()> {
-    match state.overlay {
-        Overlay::Permission => {
-            if let Some(perm) = state.pending_perm.clone() {
-                match code {
-                    KeyCode::Char('a') | KeyCode::Char('A') => {
-                        backend
-                            .reply_permission(&perm.session_id, &perm.id, "once")
-                            .await;
-                        state.pending_perm = None;
-                        state.overlay = Overlay::None;
-                        state.status_note = "Permissao aprovada (1x)".to_string();
-                    }
-                    KeyCode::Char('w') | KeyCode::Char('W') => {
-                        backend
-                            .reply_permission(&perm.session_id, &perm.id, "always")
-                            .await;
-                        state.pending_perm = None;
-                        state.overlay = Overlay::None;
-                        state.status_note = "Permissao aprovada (sempre)".to_string();
-                    }
-                    KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Esc => {
-                        backend
-                            .reply_permission(&perm.session_id, &perm.id, "reject")
-                            .await;
-                        state.pending_perm = None;
-                        state.overlay = Overlay::None;
-                        state.status_note = "Permissao negada".to_string();
-                    }
-                    _ => {}
-                }
+    match mouse.kind {
+        MouseEventKind::ScrollUp => {
+            if !matches!(state.dialog, Dialog::None) {
+                state.dialog_scroll = state.dialog_scroll.saturating_sub(3);
             } else {
-                state.overlay = Overlay::None;
+                state.transcript_scroll_from_bottom =
+                    state.transcript_scroll_from_bottom.saturating_add(3);
             }
-            return Ok(());
         }
-        Overlay::Form => {
-            if let Some(form) = state.pending_form.clone() {
-                let sid = form["sessionID"].as_str().unwrap_or("").to_string();
-                let fid = form["id"].as_str().unwrap_or("").to_string();
-                let opts = form["options"].as_array().cloned().unwrap_or_default();
-                match code {
-                    KeyCode::Esc => state.overlay = Overlay::None,
-                    KeyCode::Char(c) if c.is_ascii_digit() => {
-                        let idx = (c as u8 - b'1') as usize;
-                        if let Some(val) = opts.get(idx) {
+        MouseEventKind::ScrollDown => {
+            if !matches!(state.dialog, Dialog::None) {
+                state.dialog_scroll = state.dialog_scroll.saturating_add(3);
+            } else {
+                state.transcript_scroll_from_bottom =
+                    state.transcript_scroll_from_bottom.saturating_sub(3);
+            }
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            let col = mouse.column;
+            let row = mouse.row;
+            let hit = state
+                .hit_regions
+                .iter()
+                .rev()
+                .find(|h| {
+                    col >= h.rect.x
+                        && col < h.rect.x + h.rect.width
+                        && row >= h.rect.y
+                        && row < h.rect.y + h.rect.height
+                })
+                .map(|h| h.action.clone());
+            if let Some(action) = hit {
+                match action {
+                    ClickAction::OpenDialog(d) => {
+                        open_and_refresh_dialog(state, backend, d).await;
+                    }
+                    ClickAction::CycleAgent => {
+                        cycle_agent(state, backend).await;
+                    }
+                    ClickAction::ToggleSidebar => {
+                        toggle_sidebar(state);
+                    }
+                    ClickAction::QuickCommand(cmd) => {
+                        state.input = cmd;
+                        state.cursor = state.input.chars().count();
+                        state.autocomplete_open = false;
+                    }
+                    ClickAction::JumpLatest => {
+                        state.transcript_scroll_from_bottom = 0;
+                    }
+                    ClickAction::ReviewKeep => {
+                        state.review_dismissed = true;
+                        state.notify(ToastKind::Success, "File changes kept");
+                    }
+                    ClickAction::ReviewUndo => {
+                        undo_last_turn(state, backend).await;
+                    }
+                    ClickAction::ReviewToggleFiles => {
+                        state.review_expanded = !state.review_expanded;
+                    }
+                    ClickAction::PermDecision(decision) => {
+                        if let Some(perm) = state.pending_perm.take() {
                             backend
-                                .reply_form(&sid, &fid, json!({ "answer": val }))
+                                .reply_permission(&perm.session_id, &perm.id, decision)
                                 .await;
-                            state.pending_form = None;
-                            state.overlay = Overlay::None;
+                            state.notify(ToastKind::Info, format!("Permission: {decision}"));
                         }
                     }
-                    KeyCode::Enter => {
-                        let val = opts.first().cloned().unwrap_or_else(|| json!("ok"));
-                        backend
-                            .reply_form(&sid, &fid, json!({ "answer": val }))
-                            .await;
-                        state.pending_form = None;
-                        state.overlay = Overlay::None;
-                    }
-                    _ => {}
                 }
-            } else {
-                state.overlay = Overlay::None;
             }
-            return Ok(());
         }
-        Overlay::Diffs | Overlay::Logs | Overlay::Skills | Overlay::Mcp => {
-            match code {
-                KeyCode::Esc | KeyCode::Char('q') => state.overlay = Overlay::None,
-                KeyCode::Up => state.overlay_scroll = state.overlay_scroll.saturating_sub(1),
-                KeyCode::Down => state.overlay_scroll = state.overlay_scroll.saturating_add(1),
-                KeyCode::PageUp => state.overlay_scroll = state.overlay_scroll.saturating_sub(10),
-                KeyCode::PageDown => state.overlay_scroll = state.overlay_scroll.saturating_add(10),
-                KeyCode::Char('r') if state.overlay == Overlay::Logs => {
-                    state.log_lines = backend.read_logs(160).await;
-                }
-                _ => {}
-            }
-            return Ok(());
-        }
-        Overlay::Palette => match code {
-            KeyCode::Esc => state.overlay = Overlay::None,
-            KeyCode::Up => state.overlay_idx = state.overlay_idx.saturating_sub(1),
-            KeyCode::Down => state.overlay_idx = state.overlay_idx.saturating_add(1),
-            KeyCode::Backspace => {
-                state.overlay_search.pop();
-                state.overlay_idx = 0;
-            }
-            KeyCode::Enter => {
-                let needle = state.overlay_search.to_ascii_lowercase();
-                let filtered: Vec<_> = PALETTE_COMMANDS
-                    .iter()
-                    .filter(|(_, label)| needle.is_empty() || label.to_ascii_lowercase().contains(&needle))
-                    .collect();
-                if let Some((cmd, _)) = filtered.get(state.overlay_idx) {
-                    let chosen = *cmd;
-                    state.overlay = Overlay::None;
-                    match chosen {
-                        "new" => create_new_session(state, backend, dir).await,
-                        "delete" => {
-                            if let Some(s) = state.sessions.get(state.selected_idx).cloned() {
-                                let _ = backend.delete_session(&s.id).await;
-                                state.sessions = backend.list_sessions().await.unwrap_or_default();
-                                state.selected_idx = 0;
-                                state.transcript.clear();
-                                state.status_note = "Sessao excluida".to_string();
-                            }
-                        }
-                        "agent" => open_agents(state, backend).await,
-                        "model" => open_models(state, backend).await,
-                        "diff" => open_diffs(state, backend).await,
-                        "skills" => {
-                            state.skills = backend.list_skills().await;
-                            state.overlay = Overlay::Skills;
-                            state.overlay_scroll = 0;
-                        }
-                        "mcp" => {
-                            state.mcp_servers = backend.list_mcp().await;
-                            state.overlay = Overlay::Mcp;
-                            state.overlay_scroll = 0;
-                        }
-                        "logs" => open_logs(state, backend).await,
-                        "compact" => {
-                            if let Some(s) = state.sessions.get(state.selected_idx) {
-                                let _ = backend.compact_session(&s.id).await;
-                                state.transcript = format_messages(
-                                    backend.list_messages(&s.id).await.unwrap_or_default(),
-                                );
-                                state.status_note = "Sessao compactada".to_string();
-                            }
-                        }
-                        "sidebar" => state.show_sidebar = !state.show_sidebar,
-                        "theme" => state.dark_theme = !state.dark_theme,
-                        "quit" => std::process::exit(0),
-                        _ => {}
-                    }
-                }
-            }
-            KeyCode::Char(c) => {
-                state.overlay_search.push(c);
-                state.overlay_idx = 0;
-            }
-            _ => {}
-        },
-        Overlay::Agents => match code {
-            KeyCode::Esc => state.overlay = Overlay::None,
-            KeyCode::Up => state.overlay_idx = state.overlay_idx.saturating_sub(1),
-            KeyCode::Down => state.overlay_idx = state.overlay_idx.saturating_add(1),
-            KeyCode::Backspace => {
-                state.overlay_search.pop();
-                state.overlay_idx = 0;
-            }
-            KeyCode::Enter => {
-                let needle = state.overlay_search.to_ascii_lowercase();
-                let filtered: Vec<_> = state
-                    .agents
-                    .iter()
-                    .filter(|a| {
-                        needle.is_empty()
-                            || a.id.to_ascii_lowercase().contains(&needle)
-                            || a.name.to_ascii_lowercase().contains(&needle)
-                    })
-                    .collect();
-                if let Some(agent) = filtered.get(state.overlay_idx) {
-                    let chosen = agent.id.clone();
-                    if let Some(s) = state.sessions.get(state.selected_idx) {
-                        let _ = backend.switch_agent(&s.id, chosen.clone()).await;
-                    }
-                    state.agent_id = chosen;
-                    state.status_note = format!("Agente: {}", state.agent_id);
-                    state.overlay = Overlay::None;
-                }
-            }
-            KeyCode::Char(c) => {
-                state.overlay_search.push(c);
-                state.overlay_idx = 0;
-            }
-            _ => {}
-        },
-        Overlay::Models => match code {
-            KeyCode::Esc => state.overlay = Overlay::None,
-            KeyCode::Up => state.overlay_idx = state.overlay_idx.saturating_sub(1),
-            KeyCode::Down => state.overlay_idx = state.overlay_idx.saturating_add(1),
-            KeyCode::Backspace => {
-                state.overlay_search.pop();
-                state.overlay_idx = 0;
-            }
-            KeyCode::Enter => {
-                let needle = state.overlay_search.to_ascii_lowercase();
-                let filtered: Vec<_> = state
-                    .models
-                    .iter()
-                    .filter(|m| {
-                        needle.is_empty()
-                            || m.id.to_ascii_lowercase().contains(&needle)
-                            || m.provider_id.to_ascii_lowercase().contains(&needle)
-                    })
-                    .collect();
-                if let Some(m) = filtered.get(state.overlay_idx) {
-                    let mref = ModelRef {
-                        id: m.id.clone(),
-                        provider_id: m.provider_id.clone(),
-                        variant: None,
-                    };
-                    if let Some(s) = state.sessions.get(state.selected_idx) {
-                        let _ = backend.switch_model(&s.id, mref.clone()).await;
-                    }
-                    state.status_note = format!("Modelo: {}/{}", mref.provider_id, mref.id);
-                    state.model = mref;
-                    state.overlay = Overlay::None;
-                }
-            }
-            KeyCode::Char(c) => {
-                state.overlay_search.push(c);
-                state.overlay_idx = 0;
-            }
-            _ => {}
-        },
-        Overlay::None => {}
+        _ => {}
     }
     Ok(())
 }
 
-fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &TuiState) {
-    let theme = if state.dark_theme {
-        Theme::dark()
-    } else {
-        Theme::light()
-    };
-    let root = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(2),
-            Constraint::Min(5),
-            Constraint::Length(3),
-            Constraint::Length(1),
-        ])
-        .split(frame.area());
+async fn handle_key(
+    state: &mut TuiState,
+    backend: &TuiBackend,
+    key: KeyEvent,
+) -> Result<bool> {
+    // 1. Active dialog owns input
+    if !matches!(state.dialog, Dialog::None) {
+        handle_dialog_key(state, backend, key).await?;
+        return Ok(false);
+    }
 
-    let header = Paragraph::new(Line::from(vec![
-        Span::styled(
-            " OnethyCode Rust TUI ",
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("| {} | ", state.connection_label),
-            Style::default().fg(theme.success),
-        ),
-        Span::styled(
-            format!("{} | {}/{}", state.agent_id, state.model.provider_id, state.model.id),
-            Style::default().fg(theme.fg),
-        ),
-    ]))
-    .style(Style::default().bg(theme.bg))
-    .block(Block::default().borders(Borders::BOTTOM));
-    frame.render_widget(header, root[0]);
-
-    let body_constraints = if state.show_sidebar {
-        vec![Constraint::Length(28), Constraint::Min(20)]
-    } else {
-        vec![Constraint::Length(0), Constraint::Min(20)]
-    };
-    let body = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints(body_constraints)
-        .split(root[1]);
-
-    if state.show_sidebar {
-        let items: Vec<ListItem> = state
-            .sessions
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let title = s.title.as_deref().unwrap_or("Sessao");
-                let style = if i == state.selected_idx {
-                    Style::default()
-                        .fg(theme.accent)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(theme.fg)
+    // 2. Inline permission prompt owns keys while active
+    if let Some(perm) = state.pending_perm.clone() {
+        match key.code {
+            KeyCode::Left | KeyCode::Char('h') => {
+                state.perm_selected_btn = state.perm_selected_btn.saturating_sub(1);
+                return Ok(false);
+            }
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
+                state.perm_selected_btn = (state.perm_selected_btn + 1) % 3;
+                return Ok(false);
+            }
+            KeyCode::Enter => {
+                let dec = match state.perm_selected_btn {
+                    0 => "once",
+                    1 => "always",
+                    _ => "reject",
                 };
-                ListItem::new(Line::from(Span::styled(format!(" {title}"), style)))
-            })
-            .collect();
-        let list = List::new(items)
-            .block(Block::default().title(" Sessoes ").borders(Borders::ALL))
-            .style(Style::default().bg(theme.bg));
-        frame.render_widget(list, body[0]);
+                backend.reply_permission(&perm.session_id, &perm.id, dec).await;
+                state.pending_perm = None;
+                state.notify(ToastKind::Info, format!("Permission: {dec}"));
+                return Ok(false);
+            }
+            KeyCode::Char('a') | KeyCode::Char('A') => {
+                backend.reply_permission(&perm.session_id, &perm.id, "once").await;
+                state.pending_perm = None;
+                state.notify(ToastKind::Success, "Allowed once");
+                return Ok(false);
+            }
+            KeyCode::Char('w') | KeyCode::Char('W') => {
+                backend.reply_permission(&perm.session_id, &perm.id, "always").await;
+                state.pending_perm = None;
+                state.notify(ToastKind::Success, "Allowed always");
+                return Ok(false);
+            }
+            KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Esc => {
+                backend.reply_permission(&perm.session_id, &perm.id, "reject").await;
+                state.pending_perm = None;
+                state.notify(ToastKind::Warning, "Permission rejected");
+                return Ok(false);
+            }
+            _ => return Ok(false),
+        }
     }
 
-    let mut chat_lines: Vec<Line> = state
-        .transcript
-        .iter()
-        .map(|l| {
-            let color = if l.starts_with("[Voce]") {
-                theme.accent
-            } else if l.contains("ERRO") || l.starts_with("[failed]") {
-                theme.danger
-            } else if l.starts_with("[Tool:") {
-                theme.warn
-            } else {
-                theme.fg
-            };
-            Line::from(Span::styled(l.clone(), Style::default().fg(color)))
-        })
-        .collect();
-    if !state.streaming_reasoning.is_empty() {
-        chat_lines.push(Line::from(Span::styled(
-            format!("[Pensando] {}", state.streaming_reasoning),
-            Style::default().fg(theme.muted),
-        )));
+    // 3. Inline form prompt owns keys while active
+    if let Some(form) = state.pending_form.clone() {
+        let opt_count = form["options"].as_array().map(|a| a.len()).unwrap_or(0);
+        match key.code {
+            KeyCode::Up if opt_count > 0 => {
+                state.form_selected_idx = state.form_selected_idx.saturating_sub(1);
+                return Ok(false);
+            }
+            KeyCode::Down if opt_count > 0 => {
+                state.form_selected_idx = (state.form_selected_idx + 1).min(opt_count - 1);
+                return Ok(false);
+            }
+            KeyCode::Char(c) if c.is_ascii_digit() => {
+                let idx = (c as u8 - b'1') as usize;
+                let answer = form["options"]
+                    .as_array()
+                    .and_then(|arr| arr.get(idx))
+                    .cloned()
+                    .unwrap_or_else(|| json!(c.to_string()));
+                let sid = form["sessionID"]
+                    .as_str()
+                    .or(state.active_session_id.as_deref())
+                    .unwrap_or_default()
+                    .to_string();
+                let fid = form["id"].as_str().unwrap_or_default().to_string();
+                backend.reply_form(&sid, &fid, answer).await;
+                state.pending_form = None;
+                return Ok(false);
+            }
+            KeyCode::Enter => {
+                let answer = form["options"]
+                    .as_array()
+                    .and_then(|arr| arr.get(state.form_selected_idx))
+                    .cloned()
+                    .unwrap_or_else(|| json!("ok"));
+                let sid = form["sessionID"]
+                    .as_str()
+                    .or(state.active_session_id.as_deref())
+                    .unwrap_or_default()
+                    .to_string();
+                let fid = form["id"].as_str().unwrap_or_default().to_string();
+                backend.reply_form(&sid, &fid, answer).await;
+                state.pending_form = None;
+                return Ok(false);
+            }
+            KeyCode::Esc => {
+                state.pending_form = None;
+                return Ok(false);
+            }
+            _ => return Ok(false),
+        }
     }
-    if !state.streaming_line.is_empty() {
-        chat_lines.push(Line::from(Span::styled(
-            format!("[Onethy] {}", state.streaming_line),
-            Style::default().fg(theme.fg),
-        )));
-    }
-    let chat = Paragraph::new(chat_lines)
-        .wrap(Wrap { trim: false })
-        .block(
-            Block::default()
-                .title(if state.busy { " Chat (gerando...) " } else { " Chat " })
-                .borders(Borders::ALL),
-        )
-        .style(Style::default().bg(theme.bg));
-    frame.render_widget(chat, body[1]);
 
-    let input = Paragraph::new(state.input.as_str())
-        .wrap(Wrap { trim: false })
-        .block(
-            Block::default()
-                .title(" Mensagem (/help ou Ctrl+K para comandos) ")
-                .borders(Borders::ALL),
-        )
-        .style(Style::default().fg(theme.fg).bg(theme.bg));
-    frame.render_widget(input, root[2]);
-
-    let status = Paragraph::new(format!(" {}", state.status_note))
-        .style(Style::default().fg(theme.muted).bg(theme.bg));
-    frame.render_widget(status, root[3]);
-
-    if state.overlay != Overlay::None {
-        draw_overlay(frame, state, theme);
-    }
-}
-
-fn draw_overlay(frame: &mut ratatui::Frame<'_>, state: &TuiState, theme: Theme) {
-    let area = centered_rect(76, 70, frame.area());
-    frame.render_widget(Clear, area);
-
-    let title = match state.overlay {
-        Overlay::Palette => " Paleta de Comandos (Enter executar | Esc fechar) ",
-        Overlay::Agents => " Agentes (digite para filtrar | Enter selecionar) ",
-        Overlay::Models => " Modelos (digite para filtrar | Enter selecionar) ",
-        Overlay::Diffs => " Diffs Git (Setas/PgUp/PgDn rolar | Esc fechar) ",
-        Overlay::Skills => " Skills (Setas rolar | Esc fechar) ",
-        Overlay::Mcp => " MCP Servers (Esc fechar) ",
-        Overlay::Logs => " Logs ao Vivo (R atualizar | Esc fechar) ",
-        Overlay::Permission => " Aprovacao de Permissao ([A] 1x | [W] Sempre | [D] Negar) ",
-        Overlay::Form => " Pergunta Interativa ([1-9] escolher | Enter padrao | Esc fechar) ",
-        Overlay::None => "",
-    };
-
-    let mut lines: Vec<Line> = Vec::new();
-    let needle = state.overlay_search.to_ascii_lowercase();
-
-    match state.overlay {
-        Overlay::Palette => {
-            lines.push(Line::from(Span::styled(
-                format!("Busca: {}", state.overlay_search),
-                Style::default().fg(theme.accent),
-            )));
-            for (i, (_, label)) in PALETTE_COMMANDS
-                .iter()
-                .filter(|(_, l)| needle.is_empty() || l.to_ascii_lowercase().contains(&needle))
-                .enumerate()
-            {
-                let style = if i == state.overlay_idx {
-                    Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(theme.fg)
-                };
-                lines.push(Line::from(Span::styled(format!(" {label}"), style)));
+    // 4. Leader sequence (Ctrl+X <key>)
+    if state.leader_until.is_some() {
+        state.leader_until = None;
+        if let KeyCode::Char(c) = key.code {
+            match c.to_ascii_lowercase() {
+                'n' => {
+                    state.route = Route::Home;
+                    state.active_session_id = None;
+                    state.messages.clear();
+                    state.shell_outputs.clear();
+                }
+                'l' => open_and_refresh_dialog(state, backend, Dialog::Sessions).await,
+                'm' => open_and_refresh_dialog(state, backend, Dialog::Models).await,
+                'a' => open_and_refresh_dialog(state, backend, Dialog::Agents).await,
+                't' => open_and_refresh_dialog(state, backend, Dialog::Themes).await,
+                'b' => toggle_sidebar(state),
+                'c' => compact_current_session(state, backend).await,
+                'u' => undo_last_turn(state, backend).await,
+                'r' => redo_reverted_turn(state, backend).await,
+                's' => open_and_refresh_dialog(state, backend, Dialog::Status).await,
+                'd' => open_and_refresh_dialog(state, backend, Dialog::Diffs).await,
+                _ => {}
             }
         }
-        Overlay::Agents => {
-            lines.push(Line::from(Span::styled(
-                format!("Busca: {}", state.overlay_search),
-                Style::default().fg(theme.accent),
-            )));
-            for (i, a) in state
+        return Ok(false);
+    }
+
+    // 5. Global Ctrl shortcuts
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+    if ctrl {
+        match key.code {
+            KeyCode::Char('q') => return Ok(true),
+            KeyCode::Char('c') => {
+                if state.input.is_empty() {
+                    return Ok(true);
+                }
+                state.input.clear();
+                state.cursor = 0;
+                state.autocomplete_open = false;
+                return Ok(false);
+            }
+            KeyCode::Char('x') => {
+                state.leader_until = Some(Instant::now() + Duration::from_secs(2));
+                return Ok(false);
+            }
+            KeyCode::Char('p') | KeyCode::Char('k') => {
+                state.open_dialog(Dialog::CommandPalette);
+                return Ok(false);
+            }
+            KeyCode::Char('o') => {
+                open_and_refresh_dialog(state, backend, Dialog::Sessions).await;
+                return Ok(false);
+            }
+            KeyCode::Char('m') => {
+                open_and_refresh_dialog(state, backend, Dialog::Models).await;
+                return Ok(false);
+            }
+            KeyCode::Char('a') if state.input.is_empty() => {
+                open_and_refresh_dialog(state, backend, Dialog::Agents).await;
+                return Ok(false);
+            }
+            KeyCode::Char('t') => {
+                open_and_refresh_dialog(state, backend, Dialog::Themes).await;
+                return Ok(false);
+            }
+            KeyCode::Char('b') => {
+                toggle_sidebar(state);
+                return Ok(false);
+            }
+            KeyCode::Char('l') => {
+                open_and_refresh_dialog(state, backend, Dialog::Logs).await;
+                return Ok(false);
+            }
+            KeyCode::Char('d') if state.input.is_empty() => {
+                open_and_refresh_dialog(state, backend, Dialog::Diffs).await;
+                return Ok(false);
+            }
+            KeyCode::Char('r') if matches!(state.route, Route::Session(_)) => {
+                if let Some(sid) = state.active_session_id.clone() {
+                    let current = state
+                        .active_session()
+                        .and_then(|s| s.title.clone())
+                        .unwrap_or_default();
+                    state.open_dialog(Dialog::RenameSession {
+                        session_id: sid,
+                        input: current,
+                    });
+                }
+                return Ok(false);
+            }
+            KeyCode::Char('h') => {
+                state.open_dialog(Dialog::Help);
+                return Ok(false);
+            }
+            KeyCode::Char('u') => {
+                state.input.clear();
+                state.cursor = 0;
+                state.autocomplete_open = false;
+                return Ok(false);
+            }
+            _ => {}
+        }
+    }
+
+    if alt {
+        match key.code {
+            KeyCode::Char('k') | KeyCode::Char('K') => {
+                if !state.diff_files.is_empty() {
+                    state.review_dismissed = true;
+                    state.notify(ToastKind::Success, "File changes kept");
+                }
+                return Ok(false);
+            }
+            KeyCode::Char('u') | KeyCode::Char('U') => {
+                undo_last_turn(state, backend).await;
+                return Ok(false);
+            }
+            KeyCode::Char('d') | KeyCode::Char('D') => {
+                if !state.diff_files.is_empty() {
+                    state.review_expanded = !state.review_expanded;
+                }
+                return Ok(false);
+            }
+            _ => {}
+        }
+    }
+
+    // 6. Autocomplete popup navigation
+    if state.autocomplete_open {
+        let items = state.autocomplete_items();
+        if !items.is_empty() {
+            match key.code {
+                KeyCode::Up => {
+                    state.autocomplete_idx = state.autocomplete_idx.saturating_sub(1);
+                    return Ok(false);
+                }
+                KeyCode::Down => {
+                    state.autocomplete_idx = (state.autocomplete_idx + 1).min(items.len() - 1);
+                    return Ok(false);
+                }
+                KeyCode::Tab => {
+                    if let Some(item) = items.get(state.autocomplete_idx) {
+                        apply_autocomplete(state, &item.insert);
+                    }
+                    return Ok(false);
+                }
+                KeyCode::Esc => {
+                    state.autocomplete_open = false;
+                    return Ok(false);
+                }
+                KeyCode::Enter if state.input.starts_with('/') && items.len() == 1 => {
+                    let chosen = items[0].label.clone();
+                    state.input.clear();
+                    state.cursor = 0;
+                    state.autocomplete_open = false;
+                    return execute_slash_command(state, backend, &chosen).await;
+                }
+                _ => {}
+            }
+        } else {
+            state.autocomplete_open = false;
+        }
+    }
+
+    // 7. Regular navigation & prompt editing
+    match key.code {
+        KeyCode::BackTab => {
+            cycle_agent(state, backend).await;
+        }
+        KeyCode::PageUp => {
+            state.transcript_scroll_from_bottom =
+                state.transcript_scroll_from_bottom.saturating_add(10);
+        }
+        KeyCode::PageDown => {
+            state.transcript_scroll_from_bottom =
+                state.transcript_scroll_from_bottom.saturating_sub(10);
+        }
+        KeyCode::Esc => {
+            if state.prompt_mode == PromptMode::Shell {
+                state.prompt_mode = PromptMode::Normal;
+                return Ok(false);
+            }
+            if state.busy {
+                if state.esc_interrupt_until.is_some() {
+                    if let Some(ref sid) = state.active_session_id {
+                        backend.interrupt(sid).await;
+                        state.notify(ToastKind::Warning, "Generation interrupted");
+                    }
+                    state.esc_interrupt_until = None;
+                } else {
+                    state.esc_interrupt_until = Some(Instant::now() + Duration::from_secs(5));
+                }
+            }
+        }
+        KeyCode::Char('!') if state.input.is_empty() && state.prompt_mode == PromptMode::Normal => {
+            state.prompt_mode = PromptMode::Shell;
+            state.placeholder_idx = state.placeholder_idx.wrapping_add(1);
+        }
+        KeyCode::Char('?') if state.input.is_empty() && state.prompt_mode == PromptMode::Normal => {
+            state.open_dialog(Dialog::Help);
+        }
+        KeyCode::Backspace => {
+            if state.input.is_empty() && state.prompt_mode == PromptMode::Shell {
+                state.prompt_mode = PromptMode::Normal;
+            } else {
+                state.input.pop();
+                state.cursor = state.input.chars().count();
+                state.autocomplete_open = !state.autocomplete_items().is_empty();
+                state.autocomplete_idx = 0;
+            }
+        }
+        KeyCode::Up if state.input.is_empty() || state.history_idx.is_some() => {
+            if !state.prompt_history.is_empty() {
+                let next = match state.history_idx {
+                    None => state.prompt_history.len() - 1,
+                    Some(i) => i.saturating_sub(1),
+                };
+                state.history_idx = Some(next);
+                state.input = state.prompt_history[next].clone();
+                state.cursor = state.input.chars().count();
+            }
+        }
+        KeyCode::Down if state.history_idx.is_some() => {
+            if let Some(i) = state.history_idx {
+                if i + 1 < state.prompt_history.len() {
+                    state.history_idx = Some(i + 1);
+                    state.input = state.prompt_history[i + 1].clone();
+                } else {
+                    state.history_idx = None;
+                    state.input.clear();
+                }
+                state.cursor = state.input.chars().count();
+            }
+        }
+        KeyCode::Enter => {
+            let text = state.input.trim().to_string();
+            if text.is_empty() {
+                return Ok(false);
+            }
+            state.prompt_history.push(text.clone());
+            state.history_idx = None;
+            state.input.clear();
+            state.cursor = 0;
+            state.autocomplete_open = false;
+
+            if state.prompt_mode == PromptMode::Shell {
+                ensure_active_session(state, backend, Some(&text)).await?;
+                let out = backend
+                    .run_shell_command(&state.cwd, &text)
+                    .await
+                    .unwrap_or_else(|e| format!("Error: {e}"));
+                state.shell_outputs.push((text, out));
+                state.transcript_scroll_from_bottom = 0;
+                return Ok(false);
+            }
+
+            if text == "exit" || text == "quit" || text == ":q" {
+                return Ok(true);
+            }
+
+            if text.starts_with('/') {
+                return execute_slash_command(state, backend, &text).await;
+            }
+
+            let sid = ensure_active_session(state, backend, Some(&text)).await?;
+            state.busy = true;
+            state.streaming_text.clear();
+            state.streaming_reasoning.clear();
+            state.transcript_scroll_from_bottom = 0;
+            if let Err(e) = backend.prompt(&sid, text).await {
+                state.busy = false;
+                state.notify(ToastKind::Error, format!("Prompt error: {e}"));
+            } else {
+                state.messages = backend.list_messages(&sid).await.unwrap_or_default();
+            }
+        }
+        KeyCode::Char(c) => {
+            state.input.push(c);
+            state.cursor = state.input.chars().count();
+            state.history_idx = None;
+            let has_ac = !state.autocomplete_items().is_empty();
+            state.autocomplete_open = has_ac;
+            state.autocomplete_idx = 0;
+        }
+        _ => {}
+    }
+
+    Ok(false)
+}
+
+async fn handle_dialog_key(
+    state: &mut TuiState,
+    backend: &TuiBackend,
+    key: KeyEvent,
+) -> Result<()> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
+    if matches!(state.dialog, Dialog::RenameSession { .. }) {
+        match key.code {
+            KeyCode::Esc => state.close_dialog(false),
+            KeyCode::Backspace => {
+                if let Dialog::RenameSession { ref mut input, .. } = state.dialog {
+                    input.pop();
+                }
+            }
+            KeyCode::Enter => {
+                let (sid, new_title) = if let Dialog::RenameSession {
+                    ref session_id,
+                    ref input,
+                } = state.dialog
+                {
+                    (session_id.clone(), input.trim().to_string())
+                } else {
+                    return Ok(());
+                };
+                if !new_title.is_empty() {
+                    let _ = backend.rename_session(&sid, new_title.clone()).await;
+                    state.sessions = backend.list_sessions().await.unwrap_or_default();
+                    state.notify(ToastKind::Success, format!("Renamed to \"{new_title}\""));
+                }
+                state.close_dialog(false);
+            }
+            KeyCode::Char(c) => {
+                if let Dialog::RenameSession { ref mut input, .. } = state.dialog {
+                    input.push(c);
+                }
+            }
+            _ => {}
+        }
+        return Ok(());
+    }
+
+    match key.code {
+        KeyCode::Esc => {
+            state.close_dialog(true);
+            return Ok(());
+        }
+        KeyCode::PageUp => {
+            state.dialog_scroll = state.dialog_scroll.saturating_sub(10);
+            return Ok(());
+        }
+        KeyCode::PageDown => {
+            state.dialog_scroll = state.dialog_scroll.saturating_add(10);
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    match state.dialog.clone() {
+        Dialog::CommandPalette => {
+            let items = state.filtered_palette();
+            match key.code {
+                KeyCode::Up => state.dialog_idx = state.dialog_idx.saturating_sub(1),
+                KeyCode::Down if !items.is_empty() => {
+                    state.dialog_idx = (state.dialog_idx + 1).min(items.len() - 1);
+                }
+                KeyCode::Backspace => {
+                    state.dialog_search.pop();
+                    state.dialog_idx = 0;
+                }
+                KeyCode::Enter => {
+                    if let Some(item) = items.get(state.dialog_idx) {
+                        let id = item.id;
+                        state.close_dialog(false);
+                        run_palette_command(state, backend, id).await?;
+                    }
+                }
+                KeyCode::Char(c) if !ctrl => {
+                    state.dialog_search.push(c);
+                    state.dialog_idx = 0;
+                }
+                _ => {}
+            }
+        }
+        Dialog::Sessions => {
+            let needle = state.dialog_search.to_ascii_lowercase();
+            let filtered: Vec<_> = state
+                .sessions
+                .iter()
+                .filter(|s| {
+                    let t = s.title.as_deref().unwrap_or("Session").to_ascii_lowercase();
+                    needle.is_empty() || t.contains(&needle)
+                })
+                .cloned()
+                .collect();
+            match key.code {
+                KeyCode::Up => {
+                    state.dialog_idx = state.dialog_idx.saturating_sub(1);
+                    state.delete_confirm_id = None;
+                }
+                KeyCode::Down if !filtered.is_empty() => {
+                    state.dialog_idx = (state.dialog_idx + 1).min(filtered.len() - 1);
+                    state.delete_confirm_id = None;
+                }
+                KeyCode::Char('n') if ctrl => {
+                    state.close_dialog(false);
+                    state.route = Route::Home;
+                    state.active_session_id = None;
+                    state.messages.clear();
+                    state.shell_outputs.clear();
+                }
+                KeyCode::Char('r') if ctrl => {
+                    if let Some(s) = filtered.get(state.dialog_idx) {
+                        state.open_dialog(Dialog::RenameSession {
+                            session_id: s.id.clone(),
+                            input: s.title.clone().unwrap_or_default(),
+                        });
+                    }
+                }
+                KeyCode::Char('d') if ctrl => {
+                    if let Some(s) = filtered.get(state.dialog_idx) {
+                        if state.delete_confirm_id.as_deref() == Some(s.id.as_str()) {
+                            let _ = backend.delete_session(&s.id).await;
+                            state.sessions = backend.list_sessions().await.unwrap_or_default();
+                            if state.active_session_id.as_deref() == Some(s.id.as_str()) {
+                                state.active_session_id = None;
+                                state.route = Route::Home;
+                                state.messages.clear();
+                            }
+                            state.delete_confirm_id = None;
+                            state.dialog_idx = state
+                                .dialog_idx
+                                .min(state.sessions.len().saturating_sub(1));
+                            state.notify(ToastKind::Info, "Session deleted");
+                        } else {
+                            state.delete_confirm_id = Some(s.id.clone());
+                            state.notify(ToastKind::Warning, "Press Ctrl+D again to confirm delete");
+                        }
+                    }
+                }
+                KeyCode::Backspace => {
+                    state.dialog_search.pop();
+                    state.dialog_idx = 0;
+                }
+                KeyCode::Enter => {
+                    if let Some(s) = filtered.get(state.dialog_idx) {
+                        let sid = s.id.clone();
+                        state.close_dialog(false);
+                        open_session(state, backend, &sid).await;
+                    }
+                }
+                KeyCode::Char(c) if !ctrl => {
+                    state.dialog_search.push(c);
+                    state.dialog_idx = 0;
+                }
+                _ => {}
+            }
+        }
+        Dialog::Agents => {
+            let needle = state.dialog_search.to_ascii_lowercase();
+            let filtered: Vec<_> = state
                 .agents
                 .iter()
                 .filter(|a| {
@@ -863,138 +866,647 @@ fn draw_overlay(frame: &mut ratatui::Frame<'_>, state: &TuiState, theme: Theme) 
                         || a.id.to_ascii_lowercase().contains(&needle)
                         || a.name.to_ascii_lowercase().contains(&needle)
                 })
-                .take(40)
-                .enumerate()
-            {
-                let style = if i == state.overlay_idx {
-                    Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(theme.fg)
-                };
-                lines.push(Line::from(Span::styled(
-                    format!(" {} - {}", a.id, a.name),
-                    style,
-                )));
+                .cloned()
+                .collect();
+            match key.code {
+                KeyCode::Up => {
+                    state.dialog_idx = state.dialog_idx.saturating_sub(1);
+                    if state.dialog_idx < state.dialog_scroll {
+                        state.dialog_scroll = state.dialog_idx;
+                    }
+                }
+                KeyCode::Down if !filtered.is_empty() => {
+                    state.dialog_idx = (state.dialog_idx + 1).min(filtered.len() - 1);
+                    if state.dialog_idx >= state.dialog_scroll + 14 {
+                        state.dialog_scroll = state.dialog_idx.saturating_sub(13);
+                    }
+                }
+                KeyCode::Backspace => {
+                    state.dialog_search.pop();
+                    state.dialog_idx = 0;
+                    state.dialog_scroll = 0;
+                }
+                KeyCode::Enter => {
+                    if let Some(a) = filtered.get(state.dialog_idx) {
+                        state.agent_id = a.id.clone();
+                        if let Some(ref sid) = state.active_session_id {
+                            let _ = backend.switch_agent(sid, a.id.clone()).await;
+                        }
+                        state.notify(ToastKind::Success, format!("Agent: {}", a.name));
+                        state.close_dialog(false);
+                    }
+                }
+                KeyCode::Char(c) if !ctrl => {
+                    state.dialog_search.push(c);
+                    state.dialog_idx = 0;
+                    state.dialog_scroll = 0;
+                }
+                _ => {}
             }
         }
-        Overlay::Models => {
-            lines.push(Line::from(Span::styled(
-                format!("Busca: {}", state.overlay_search),
-                Style::default().fg(theme.accent),
-            )));
-            for (i, m) in state
+        Dialog::Models => {
+            let needle = state.dialog_search.to_ascii_lowercase();
+            let filtered: Vec<_> = state
                 .models
                 .iter()
                 .filter(|m| {
                     needle.is_empty()
                         || m.id.to_ascii_lowercase().contains(&needle)
                         || m.provider_id.to_ascii_lowercase().contains(&needle)
+                        || m.name.to_ascii_lowercase().contains(&needle)
                 })
-                .take(40)
-                .enumerate()
-            {
-                let style = if i == state.overlay_idx {
-                    Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(theme.fg)
-                };
-                lines.push(Line::from(Span::styled(
-                    format!(" {}/{} ({})", m.provider_id, m.id, m.name),
-                    style,
-                )));
-            }
-        }
-        Overlay::Diffs => {
-            for l in state.diff_lines.iter().skip(state.overlay_scroll) {
-                let color = if l.starts_with('+') {
-                    theme.success
-                } else if l.starts_with('-') {
-                    theme.danger
-                } else if l.starts_with("@@") || l.starts_with("===") {
-                    theme.accent
-                } else {
-                    theme.fg
-                };
-                lines.push(Line::from(Span::styled(l.clone(), Style::default().fg(color))));
-            }
-            if lines.is_empty() {
-                lines.push(Line::from("Sem alteracoes pendentes."));
-            }
-        }
-        Overlay::Skills => {
-            for s in state.skills.iter().skip(state.overlay_scroll).take(60) {
-                lines.push(Line::from(Span::styled(
-                    format!(" {} ({})", s.name, s.description.as_deref().unwrap_or("")),
-                    Style::default().fg(theme.fg),
-                )));
-            }
-        }
-        Overlay::Mcp => {
-            for m in &state.mcp_servers {
-                lines.push(Line::from(Span::styled(
-                    format!(" {} -> {:?}", m.name, m.status),
-                    Style::default().fg(theme.fg),
-                )));
-            }
-        }
-        Overlay::Logs => {
-            for l in state.log_lines.iter().skip(state.overlay_scroll) {
-                let color = if l.contains("level=ERROR") {
-                    theme.danger
-                } else if l.contains("level=WARN") {
-                    theme.warn
-                } else if l.contains("level=DEBUG") {
-                    theme.muted
-                } else {
-                    theme.fg
-                };
-                lines.push(Line::from(Span::styled(l.clone(), Style::default().fg(color))));
-            }
-        }
-        Overlay::Permission => {
-            if let Some(ref perm) = state.pending_perm {
-                lines.push(Line::from(format!("Acao: {}", perm.action)));
-                lines.push(Line::from(format!("Recursos: {:?}", perm.resources)));
-                lines.push(Line::from("[A] Permitir 1x   [W] Sempre   [D] Negar"));
-            }
-        }
-        Overlay::Form => {
-            if let Some(ref f) = state.pending_form {
-                lines.push(Line::from(
-                    f["question"].as_str().unwrap_or("Escolha uma opcao:").to_string(),
-                ));
-                if let Some(opts) = f["options"].as_array() {
-                    for (i, o) in opts.iter().enumerate() {
-                        lines.push(Line::from(format!(" [{}] {}", i + 1, o)));
+                .cloned()
+                .collect();
+            match key.code {
+                KeyCode::Up => {
+                    state.dialog_idx = state.dialog_idx.saturating_sub(1);
+                    if state.dialog_idx < state.dialog_scroll {
+                        state.dialog_scroll = state.dialog_idx;
                     }
+                }
+                KeyCode::Down if !filtered.is_empty() => {
+                    state.dialog_idx = (state.dialog_idx + 1).min(filtered.len() - 1);
+                    if state.dialog_idx >= state.dialog_scroll + 14 {
+                        state.dialog_scroll = state.dialog_idx.saturating_sub(13);
+                    }
+                }
+                KeyCode::Backspace => {
+                    state.dialog_search.pop();
+                    state.dialog_idx = 0;
+                    state.dialog_scroll = 0;
+                }
+                KeyCode::Enter => {
+                    if let Some(m) = filtered.get(state.dialog_idx) {
+                        let mref = ModelRef {
+                            id: m.id.clone(),
+                            provider_id: m.provider_id.clone(),
+                            variant: None,
+                        };
+                        if let Some(ref sid) = state.active_session_id {
+                            let _ = backend.switch_model(sid, mref.clone()).await;
+                        }
+                        state.model = mref;
+                        state.notify(
+                            ToastKind::Success,
+                            format!("Model: {}/{}", m.provider_id, m.id),
+                        );
+                        state.close_dialog(false);
+                    }
+                }
+                KeyCode::Char(c) if !ctrl => {
+                    state.dialog_search.push(c);
+                    state.dialog_idx = 0;
+                    state.dialog_scroll = 0;
+                }
+                _ => {}
+            }
+        }
+        Dialog::Themes => {
+            let themes = theme::all_themes();
+            match key.code {
+                KeyCode::Up => {
+                    state.dialog_idx = state.dialog_idx.saturating_sub(1);
+                    state.theme = themes[state.dialog_idx];
+                }
+                KeyCode::Down => {
+                    state.dialog_idx = (state.dialog_idx + 1).min(themes.len() - 1);
+                    state.theme = themes[state.dialog_idx];
+                }
+                KeyCode::Enter => {
+                    let chosen = themes[state.dialog_idx];
+                    state.theme = chosen;
+                    state.close_dialog(false);
+                    state.notify(ToastKind::Success, format!("Theme: {}", chosen.name));
+                }
+                _ => {}
+            }
+        }
+        Dialog::Mcp => match key.code {
+            KeyCode::Up => state.dialog_idx = state.dialog_idx.saturating_sub(1),
+            KeyCode::Down if !state.mcp_servers.is_empty() => {
+                state.dialog_idx = (state.dialog_idx + 1).min(state.mcp_servers.len() - 1);
+            }
+            KeyCode::Char(' ') => {
+                if let Some(m) = state.mcp_servers.get(state.dialog_idx).cloned() {
+                    let is_conn = matches!(m.status, McpStatusV2::Connected);
+                    let _ = backend.toggle_mcp(&m.name, !is_conn).await;
+                    state.mcp_servers = backend.list_mcp().await;
+                    state.notify(
+                        ToastKind::Info,
+                        format!(
+                            "MCP {}: {}",
+                            m.name,
+                            if is_conn { "disconnected" } else { "connected" }
+                        ),
+                    );
+                }
+            }
+            _ => {}
+        },
+        Dialog::Customizations { tab } => match key.code {
+            KeyCode::Tab | KeyCode::Right => {
+                state.dialog = Dialog::Customizations { tab: (tab + 1) % 5 };
+                state.dialog_scroll = 0;
+            }
+            KeyCode::BackTab | KeyCode::Left => {
+                state.dialog = Dialog::Customizations { tab: (tab + 4) % 5 };
+                state.dialog_scroll = 0;
+            }
+            KeyCode::Up => state.dialog_scroll = state.dialog_scroll.saturating_sub(1),
+            KeyCode::Down => state.dialog_scroll = state.dialog_scroll.saturating_add(1),
+            _ => {}
+        },
+        Dialog::Diffs => match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                state.dialog_scroll = state.dialog_scroll.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                state.dialog_scroll = state.dialog_scroll.saturating_add(1);
+            }
+            _ => {}
+        },
+        Dialog::Logs => match key.code {
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                state.log_lines = backend.read_logs(200).await;
+                state.dialog_scroll = state.log_lines.len().saturating_sub(18);
+            }
+            KeyCode::Up => state.dialog_scroll = state.dialog_scroll.saturating_sub(2),
+            KeyCode::Down => state.dialog_scroll = state.dialog_scroll.saturating_add(2),
+            _ => {}
+        },
+        Dialog::Memory => match key.code {
+            KeyCode::Up => state.dialog_idx = state.dialog_idx.saturating_sub(1),
+            KeyCode::Down if !state.memory_items.is_empty() => {
+                state.dialog_idx = (state.dialog_idx + 1).min(state.memory_items.len() - 1);
+            }
+            _ => {}
+        },
+        Dialog::Status | Dialog::Help | Dialog::RenameSession { .. } | Dialog::None => {}
+    }
+
+    Ok(())
+}
+
+async fn execute_slash_command(
+    state: &mut TuiState,
+    backend: &TuiBackend,
+    raw: &str,
+) -> Result<bool> {
+    let mut parts = raw.splitn(2, ' ');
+    let cmd = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+    let arg = parts.next().unwrap_or("").trim();
+
+    match cmd.as_str() {
+        "/exit" | "/quit" | "/q" => return Ok(true),
+        "/new" | "/home" | "/clear" => {
+            state.route = Route::Home;
+            state.active_session_id = None;
+            state.messages.clear();
+            state.shell_outputs.clear();
+            state.notify(ToastKind::Info, "New session ready");
+        }
+        "/sessions" | "/resume" | "/continue" => {
+            open_and_refresh_dialog(state, backend, Dialog::Sessions).await;
+        }
+        "/models" => open_and_refresh_dialog(state, backend, Dialog::Models).await,
+        "/agents" | "/agent" => open_and_refresh_dialog(state, backend, Dialog::Agents).await,
+        "/themes" | "/theme" => {
+            if !arg.is_empty() {
+                state.theme = theme::theme_by_name(arg);
+                state.notify(ToastKind::Success, format!("Theme: {}", state.theme.name));
+            } else {
+                open_and_refresh_dialog(state, backend, Dialog::Themes).await;
+            }
+        }
+        "/mcps" | "/mcp" => open_and_refresh_dialog(state, backend, Dialog::Mcp).await,
+        "/skills" => open_and_refresh_dialog(state, backend, Dialog::Customizations { tab: 1 }).await,
+        "/mods" => open_and_refresh_dialog(state, backend, Dialog::Customizations { tab: 2 }).await,
+        "/hooks" => open_and_refresh_dialog(state, backend, Dialog::Customizations { tab: 3 }).await,
+        "/commands" => open_and_refresh_dialog(state, backend, Dialog::Customizations { tab: 4 }).await,
+        "/customizations" => open_and_refresh_dialog(state, backend, Dialog::Customizations { tab: 0 }).await,
+        "/diff" => open_and_refresh_dialog(state, backend, Dialog::Diffs).await,
+        "/logs" | "/log" => open_and_refresh_dialog(state, backend, Dialog::Logs).await,
+        "/status" => open_and_refresh_dialog(state, backend, Dialog::Status).await,
+        "/memory" => open_and_refresh_dialog(state, backend, Dialog::Memory).await,
+        "/compact" => compact_current_session(state, backend).await,
+        "/undo" => undo_last_turn(state, backend).await,
+        "/redo" => redo_reverted_turn(state, backend).await,
+        "/keep" => {
+            state.review_dismissed = true;
+            state.notify(ToastKind::Success, "File changes kept");
+        }
+        "/fork" => {
+            if let Some(sid) = state.active_session_id.clone() {
+                match backend.fork_session(&sid).await {
+                    Ok(forked) => {
+                        state.sessions = backend.list_sessions().await.unwrap_or_default();
+                        open_session(state, backend, &forked.id).await;
+                        state.notify(ToastKind::Success, "Session forked");
+                    }
+                    Err(e) => state.notify(ToastKind::Error, format!("Fork failed: {e}")),
                 }
             }
         }
-        Overlay::None => {}
+        "/rename" => {
+            if let Some(sid) = state.active_session_id.clone() {
+                if arg.is_empty() {
+                    state.open_dialog(Dialog::RenameSession {
+                        session_id: sid,
+                        input: state
+                            .active_session()
+                            .and_then(|s| s.title.clone())
+                            .unwrap_or_default(),
+                    });
+                } else {
+                    let _ = backend.rename_session(&sid, arg.to_string()).await;
+                    state.sessions = backend.list_sessions().await.unwrap_or_default();
+                    state.notify(ToastKind::Success, format!("Renamed to \"{arg}\""));
+                }
+            }
+        }
+        "/thinking" => {
+            state.show_thinking = !state.show_thinking;
+            state.notify(
+                ToastKind::Info,
+                format!("Thinking blocks: {}", if state.show_thinking { "shown" } else { "hidden" }),
+            );
+        }
+        "/auto" | "/fusion" => {
+            state.fusion_tier = state.fusion_tier.next();
+            state.notify(
+                ToastKind::Info,
+                format!("Omni Fusion tier: {}", state.fusion_tier.label()),
+            );
+        }
+        "/autopilot" => {
+            state.autopilot = !state.autopilot;
+            state.notify(
+                ToastKind::Info,
+                format!("Autopilot: {}", if state.autopilot { "ON" } else { "OFF" }),
+            );
+        }
+        "/omni" | "/plan" | "/reviewer" | "/architect" | "/coder" | "/librarian" => {
+            let id = cmd.trim_start_matches('/').to_string();
+            state.agent_id = id.clone();
+            if let Some(ref sid) = state.active_session_id {
+                let _ = backend.switch_agent(sid, id.clone()).await;
+            }
+            state.notify(ToastKind::Success, format!("Agent: {}", TuiState::titlecase(&id)));
+        }
+        "/delete" => {
+            if let Some(sid) = state.active_session_id.clone() {
+                let _ = backend.delete_session(&sid).await;
+                state.sessions = backend.list_sessions().await.unwrap_or_default();
+                state.active_session_id = None;
+                state.route = Route::Home;
+                state.messages.clear();
+                state.notify(ToastKind::Info, "Session deleted");
+            }
+        }
+        "/help" => state.open_dialog(Dialog::Help),
+        _ => {
+            // Forward unrecognized slash commands (like /ulw, /arena, /ralph) as prompts
+            let sid = ensure_active_session(state, backend, Some(raw)).await?;
+            state.busy = true;
+            if let Err(e) = backend.prompt(&sid, raw.to_string()).await {
+                state.busy = false;
+                state.notify(ToastKind::Error, format!("Prompt error: {e}"));
+            }
+        }
     }
-
-    let popup = Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .block(Block::default().title(title).borders(Borders::ALL))
-        .style(Style::default().bg(theme.bg).fg(theme.fg));
-    frame.render_widget(popup, area);
+    Ok(false)
 }
 
-fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
-    let vertical = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage((100 - percent_y) / 2),
-            Constraint::Percentage(percent_y),
-            Constraint::Percentage((100 - percent_y) / 2),
-        ])
-        .split(area);
-    Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage((100 - percent_x) / 2),
-            Constraint::Percentage(percent_x),
-            Constraint::Percentage((100 - percent_x) / 2),
-        ])
-        .split(vertical[1])[1]
+async fn run_palette_command(
+    state: &mut TuiState,
+    backend: &TuiBackend,
+    id: &str,
+) -> Result<()> {
+    match id {
+        "new" => {
+            state.route = Route::Home;
+            state.active_session_id = None;
+            state.messages.clear();
+            state.shell_outputs.clear();
+        }
+        "sessions" => open_and_refresh_dialog(state, backend, Dialog::Sessions).await,
+        "rename" => {
+            if let Some(sid) = state.active_session_id.clone() {
+                state.open_dialog(Dialog::RenameSession {
+                    session_id: sid,
+                    input: state
+                        .active_session()
+                        .and_then(|s| s.title.clone())
+                        .unwrap_or_default(),
+                });
+            }
+        }
+        "fork" => {
+            let _ = execute_slash_command(state, backend, "/fork").await;
+        }
+        "compact" => compact_current_session(state, backend).await,
+        "undo" => undo_last_turn(state, backend).await,
+        "redo" => redo_reverted_turn(state, backend).await,
+        "delete" => {
+            let _ = execute_slash_command(state, backend, "/delete").await;
+        }
+        "agent" => open_and_refresh_dialog(state, backend, Dialog::Agents).await,
+        "agent_cycle" => cycle_agent(state, backend).await,
+        "model" => open_and_refresh_dialog(state, backend, Dialog::Models).await,
+        "fusion" => {
+            let _ = execute_slash_command(state, backend, "/auto").await;
+        }
+        "autopilot" => {
+            let _ = execute_slash_command(state, backend, "/autopilot").await;
+        }
+        "diff" => open_and_refresh_dialog(state, backend, Dialog::Diffs).await,
+        "mcp" => open_and_refresh_dialog(state, backend, Dialog::Mcp).await,
+        "customizations" => {
+            open_and_refresh_dialog(state, backend, Dialog::Customizations { tab: 0 }).await;
+        }
+        "memory" => open_and_refresh_dialog(state, backend, Dialog::Memory).await,
+        "logs" => open_and_refresh_dialog(state, backend, Dialog::Logs).await,
+        "status" => open_and_refresh_dialog(state, backend, Dialog::Status).await,
+        "sidebar" => toggle_sidebar(state),
+        "thinking" => {
+            let _ = execute_slash_command(state, backend, "/thinking").await;
+        }
+        "theme" => open_and_refresh_dialog(state, backend, Dialog::Themes).await,
+        "help" => state.open_dialog(Dialog::Help),
+        _ => {}
+    }
+    Ok(())
+}
+
+async fn open_and_refresh_dialog(state: &mut TuiState, backend: &TuiBackend, dialog: Dialog) {
+    match &dialog {
+        Dialog::Sessions => state.sessions = backend.list_sessions().await.unwrap_or_default(),
+        Dialog::Agents if state.agents.is_empty() => state.agents = backend.list_agents().await,
+        Dialog::Models if state.models.is_empty() => state.models = backend.list_models().await,
+        Dialog::Mcp => state.mcp_servers = backend.list_mcp().await,
+        Dialog::Customizations { .. } => {
+            state.skills = backend.list_skills().await;
+            state.commands = backend.list_commands().await;
+        }
+        Dialog::Diffs => {
+            if let Some(ref sid) = state.active_session_id {
+                state.diff_files = backend.diff_files(sid).await;
+                state.diff_lines = backend.list_diffs(sid).await;
+            }
+        }
+        Dialog::Logs => {
+            state.log_lines = backend.read_logs(200).await;
+        }
+        Dialog::Memory => {
+            state.memory_items = backend.list_memory().await;
+        }
+        _ => {}
+    }
+    state.open_dialog(dialog);
+    if matches!(state.dialog, Dialog::Logs) {
+        state.dialog_scroll = state.log_lines.len().saturating_sub(18);
+    }
+}
+
+async fn ensure_active_session(
+    state: &mut TuiState,
+    backend: &TuiBackend,
+    title_hint: Option<&str>,
+) -> Result<String> {
+    if let Some(ref sid) = state.active_session_id {
+        return Ok(sid.clone());
+    }
+    let title = title_hint.map(|t| {
+        let trimmed: String = t.chars().take(48).collect();
+        trimmed
+    });
+    let created = backend.create_session(&state.cwd, title).await?;
+    let id = created.id.clone();
+    state.sessions.insert(0, created);
+    state.active_session_id = Some(id.clone());
+    state.route = Route::Session(id.clone());
+    Ok(id)
+}
+
+async fn open_session(state: &mut TuiState, backend: &TuiBackend, session_id: &str) {
+    state.active_session_id = Some(session_id.to_string());
+    state.route = Route::Session(session_id.to_string());
+    state.messages = backend.list_messages(session_id).await.unwrap_or_default();
+    state.diff_files = backend.diff_files(session_id).await;
+    state.diff_lines = backend.list_diffs(session_id).await;
+    state.transcript_scroll_from_bottom = 0;
+    state.streaming_text.clear();
+    state.streaming_reasoning.clear();
+}
+
+async fn cycle_agent(state: &mut TuiState, backend: &TuiBackend) {
+    let primary = ["omni", "plan", "coder", "architect", "reviewer", "librarian"];
+    let pos = primary
+        .iter()
+        .position(|&a| a == state.agent_id)
+        .map(|i| (i + 1) % primary.len())
+        .unwrap_or(0);
+    let next = primary[pos].to_string();
+    state.agent_id = next.clone();
+    if let Some(ref sid) = state.active_session_id {
+        let _ = backend.switch_agent(sid, next.clone()).await;
+    }
+    state.notify(ToastKind::Info, format!("Agent: {}", TuiState::titlecase(&next)));
+}
+
+fn toggle_sidebar(state: &mut TuiState) {
+    state.sidebar_mode = match state.sidebar_mode {
+        SidebarMode::Auto | SidebarMode::Shown => SidebarMode::Hidden,
+        SidebarMode::Hidden => SidebarMode::Shown,
+    };
+}
+
+async fn compact_current_session(state: &mut TuiState, backend: &TuiBackend) {
+    if let Some(ref sid) = state.active_session_id {
+        match backend.compact_session(sid).await {
+            Ok(()) => state.notify(ToastKind::Success, "Session compacted"),
+            Err(e) => state.notify(ToastKind::Error, format!("Compact failed: {e}")),
+        }
+    }
+}
+
+async fn undo_last_turn(state: &mut TuiState, backend: &TuiBackend) {
+    let Some(ref sid) = state.active_session_id else {
+        return;
+    };
+    let last_user_id = state.messages.iter().rev().find_map(|m| match m {
+        PublicSessionMessage::User { id, .. } => Some(id.clone()),
+        _ => None,
+    });
+    let Some(mid) = last_user_id else {
+        state.notify(ToastKind::Warning, "Nothing to undo");
+        return;
+    };
+    match backend.stage_revert(sid, &mid).await {
+        Ok(()) => {
+            state.messages = backend.list_messages(sid).await.unwrap_or_default();
+            state.diff_files = backend.diff_files(sid).await;
+            state.notify(ToastKind::Success, "Last turn reverted");
+        }
+        Err(e) => state.notify(ToastKind::Error, format!("Undo failed: {e}")),
+    }
+}
+
+async fn redo_reverted_turn(state: &mut TuiState, backend: &TuiBackend) {
+    let Some(ref sid) = state.active_session_id else {
+        return;
+    };
+    match backend.clear_revert(sid).await {
+        Ok(()) => {
+            state.messages = backend.list_messages(sid).await.unwrap_or_default();
+            state.notify(ToastKind::Success, "Revert cleared");
+        }
+        Err(e) => state.notify(ToastKind::Error, format!("Redo failed: {e}")),
+    }
+}
+
+fn apply_autocomplete(state: &mut TuiState, insert: &str) {
+    if state.input.starts_with('/') {
+        state.input = insert.to_string();
+    } else if let Some(pos) = state.input.rfind('@') {
+        state.input.truncate(pos);
+        state.input.push_str(insert);
+    }
+    state.cursor = state.input.chars().count();
+    state.autocomplete_open = false;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use onethy_protocol::v2::{
+        LocationPublicRef, PublicSessionInfo, SessionTimeInfo, TokenUsageInfo,
+    };
+    use ratatui::backend::TestBackend;
+
+    fn sample_state() -> TuiState {
+        let model = ModelRef {
+            id: "big-pickle".to_string(),
+            provider_id: "opencode".to_string(),
+            variant: None,
+        };
+        let session = PublicSessionInfo {
+            id: "ses_test".to_string(),
+            parent_id: None,
+            fork: None,
+            project_id: "proj_1".to_string(),
+            agent: Some("omni".to_string()),
+            model: Some(model.clone()),
+            cost: 0.12,
+            tokens: TokenUsageInfo {
+                input: 1200,
+                output: 300,
+                reasoning: 0,
+                cache: Default::default(),
+            },
+            outcome: None,
+            time: SessionTimeInfo {
+                created: 1,
+                updated: 2,
+                busy: None,
+                idle: None,
+                viewed: None,
+                archived: None,
+            },
+            title: Some("Cosmic TUI Check".to_string()),
+            location: LocationPublicRef {
+                directory: "C:\\demo".to_string(),
+            },
+            subpath: None,
+            metadata: None,
+            permissions: None,
+            revert: None,
+        };
+        TuiState::new(
+            "REMOTE http://127.0.0.1:4097".to_string(),
+            "0.1.0".to_string(),
+            "C:\\demo".to_string(),
+            Some("main".to_string()),
+            vec![session],
+            model,
+        )
+    }
+
+    #[test]
+    fn theme_aliases_and_tint_work() {
+        assert_eq!(theme::theme_by_name("onethy-cosmic").name, "onethy");
+        assert_eq!(theme::theme_by_name("onethy-dark").name, "onethy");
+        assert_eq!(theme::theme_by_name("onethy-lunar").name, "onethy-lunar");
+        assert_eq!(theme::theme_by_name("unknown").name, "onethy");
+        let t = theme::tint(theme::hex(0x000000), theme::hex(0xFFFFFF), 0.5);
+        assert_eq!(t, ratatui::style::Color::Rgb(128, 128, 128));
+    }
+
+    #[test]
+    fn logo_breakpoints_cover_all_sizes() {
+        let th = theme::default_theme();
+        assert!(logo::render_logo_lines(120, 10, &th).is_empty());
+        assert_eq!(logo::render_logo_lines(18, 25, &th).len(), 3);
+        assert_eq!(logo::render_logo_lines(36, 25, &th).len(), 7);
+        assert_eq!(logo::render_logo_lines(70, 25, &th).len(), 4);
+        assert!(logo::render_logo_lines(120, 35, &th).len() >= 14);
+    }
+
+    #[test]
+    fn markdown_renders_heading_code_bold_and_bullets() {
+        let th = theme::default_theme();
+        let md = "# Title\n\n- item with **bold** and `code`\n```rust\nfn main() {}\n```";
+        let lines = markdown::render_markdown(md, &th, "   ", 80);
+        let text: String = lines
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Title"));
+        assert!(text.contains("• item"));
+        assert!(text.contains("bold"));
+        assert!(text.contains("code"));
+        assert!(text.contains("fn main()"));
+    }
+
+    #[test]
+    fn renders_home_and_session_without_panicking() {
+        let mut state = sample_state();
+        let backend = TestBackend::new(124, 38);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|frame| render::draw_ui(frame, &mut state))
+            .expect("draw home");
+        let home_buf: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(home_buf.contains("ORQUESTRADOR MULTI-AGENTE IA"));
+        assert!(home_buf.contains("ONETHY FUSION"));
+        assert!(home_buf.contains("Ctrl+P"));
+
+        state.route = Route::Session("ses_test".to_string());
+        state.active_session_id = Some("ses_test".to_string());
+        terminal
+            .draw(|frame| render::draw_ui(frame, &mut state))
+            .expect("draw session wide");
+        let sess_buf: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(sess_buf.contains("Context & Limits"));
+        assert!(sess_buf.contains("Memory Bank"));
+
+        let narrow_backend = TestBackend::new(80, 24);
+        let mut narrow = Terminal::new(narrow_backend).expect("narrow");
+        narrow
+            .draw(|frame| render::draw_ui(frame, &mut state))
+            .expect("draw session narrow");
+    }
 }

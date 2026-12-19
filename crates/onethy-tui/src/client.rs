@@ -2,8 +2,9 @@ use anyhow::{anyhow, Result};
 use futures_util::StreamExt;
 use onethy_core::OnethyEngine;
 use onethy_protocol::v2::{
-    AgentInfoV2, CreateSessionRequestV2, EventEnvelopeV2, McpServerV2, ModelInfoV2, ModelRef,
-    PermissionRequestV2, PromptRequestV2, PublicSessionInfo, PublicSessionMessage, SkillInfoV2,
+    AgentInfoV2, CommandInfoV2, CreateSessionRequestV2, EventEnvelopeV2, FileDiffInfoV2,
+    McpServerV2, ModelInfoV2, ModelRef, PermissionRequestV2, ProjectInfoV2, PromptRequestV2,
+    ProviderInfoV2, PublicSessionInfo, PublicSessionMessage, SkillInfoV2,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -509,6 +510,300 @@ impl TuiBackend {
                     .and_then(|v| serde_json::from_value(v["lines"].clone()).ok())
                     .unwrap_or_default(),
                 Err(_) => Vec::new(),
+            },
+        }
+    }
+
+    pub async fn list_commands(&self) -> Vec<CommandInfoV2> {
+        match self {
+            Self::Local(engine) => engine.commands_v2(None),
+            Self::Remote(remote) => match remote.http.get(remote.url("/api/command")).send().await {
+                Ok(resp) => resp
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| serde_json::from_value(v["data"].clone()).ok())
+                    .unwrap_or_default(),
+                Err(_) => Vec::new(),
+            },
+        }
+    }
+
+    pub async fn list_providers(&self) -> Vec<ProviderInfoV2> {
+        match self {
+            Self::Local(engine) => engine.providers_v2(),
+            Self::Remote(remote) => match remote.http.get(remote.url("/api/provider")).send().await {
+                Ok(resp) => resp
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| serde_json::from_value(v["data"].clone()).ok())
+                    .unwrap_or_default(),
+                Err(_) => Vec::new(),
+            },
+        }
+    }
+
+    pub async fn list_projects(&self, cwd: &str) -> Vec<ProjectInfoV2> {
+        match self {
+            Self::Local(engine) => engine.projects_v2(cwd),
+            Self::Remote(remote) => match remote.http.get(remote.url("/api/project")).send().await {
+                Ok(resp) => resp.json::<Vec<ProjectInfoV2>>().await.unwrap_or_default(),
+                Err(_) => Vec::new(),
+            },
+        }
+    }
+
+    pub async fn vcs_branch(&self, dir: &str) -> Option<String> {
+        match self {
+            Self::Local(_) => onethy_core::git::vcs_info(std::path::Path::new(dir))
+                .await
+                .branch
+                .current,
+            Self::Remote(remote) => match remote
+                .http
+                .get(remote.url("/api/vcs"))
+                .header("x-opencode-directory", dir)
+                .send()
+                .await
+            {
+                Ok(resp) => resp
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| {
+                        v["data"]["branch"]["current"]
+                            .as_str()
+                            .map(ToString::to_string)
+                    }),
+                Err(_) => None,
+            },
+        }
+    }
+
+    pub async fn diff_files(&self, session_id: &str) -> Vec<FileDiffInfoV2> {
+        match self {
+            Self::Local(engine) => {
+                let cwd = engine
+                    .get_session_v2(session_id)
+                    .ok()
+                    .flatten()
+                    .map(|s| s.location.directory)
+                    .unwrap_or_else(|| ".".to_string());
+                onethy_core::git::vcs_diff(std::path::Path::new(&cwd), "working", None).await
+            }
+            Self::Remote(remote) => match remote
+                .http
+                .get(remote.url(&format!("/api/session/{session_id}/diff")))
+                .send()
+                .await
+            {
+                Ok(resp) => resp
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| serde_json::from_value(v["data"].clone()).ok())
+                    .unwrap_or_default(),
+                Err(_) => Vec::new(),
+            },
+        }
+    }
+
+    pub async fn rename_session(&self, session_id: &str, title: String) -> Result<()> {
+        match self {
+            Self::Local(engine) => {
+                if let Some(mut s) = engine.get_session_v2(session_id)? {
+                    s.title = Some(title.clone());
+                    s.time.updated = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    engine.store.put_session_v2(&s)?;
+                    engine.emit_v2(
+                        "session.renamed",
+                        Some(&s.location.directory),
+                        json!({ "sessionID": session_id, "title": title }),
+                    );
+                }
+                Ok(())
+            }
+            Self::Remote(remote) => {
+                let resp = remote
+                    .http
+                    .patch(remote.url(&format!("/api/session/{session_id}")))
+                    .json(&json!({ "title": title }))
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    return Err(anyhow!("PATCH session returned {}", resp.status()));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub async fn fork_session(&self, session_id: &str) -> Result<PublicSessionInfo> {
+        match self {
+            Self::Local(engine) => Ok(engine.fork_session_v2(session_id)?),
+            Self::Remote(remote) => {
+                let val: Value = remote
+                    .http
+                    .post(remote.url(&format!("/api/session/{session_id}/fork")))
+                    .send()
+                    .await?
+                    .json()
+                    .await?;
+                Ok(serde_json::from_value(val["data"].clone())?)
+            }
+        }
+    }
+
+    pub async fn stage_revert(&self, session_id: &str, message_id: &str) -> Result<()> {
+        match self {
+            Self::Local(engine) => {
+                let _ = engine.stage_revert_v2(session_id, message_id, true)?;
+                Ok(())
+            }
+            Self::Remote(remote) => {
+                let resp = remote
+                    .http
+                    .post(remote.url(&format!("/api/session/{session_id}/revert/stage")))
+                    .json(&json!({ "messageID": message_id, "files": true }))
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    return Err(anyhow!("revert/stage returned {}", resp.status()));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub async fn clear_revert(&self, session_id: &str) -> Result<()> {
+        match self {
+            Self::Local(engine) => {
+                engine.clear_revert_v2(session_id)?;
+                Ok(())
+            }
+            Self::Remote(remote) => {
+                let resp = remote
+                    .http
+                    .delete(remote.url(&format!("/api/session/{session_id}/revert")))
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    return Err(anyhow!("DELETE revert returned {}", resp.status()));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub async fn toggle_mcp(&self, name: &str, connect: bool) -> Result<()> {
+        match self {
+            Self::Local(engine) => {
+                let _ = engine.set_mcp_connected_v2(name, connect).await?;
+                Ok(())
+            }
+            Self::Remote(remote) => {
+                let action = if connect { "connect" } else { "disconnect" };
+                let resp = remote
+                    .http
+                    .post(remote.url(&format!("/api/experimental/mcp/{name}/{action}")))
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    return Err(anyhow!("MCP {action} returned {}", resp.status()));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub async fn list_memory(&self) -> Vec<(String, String)> {
+        match self {
+            Self::Local(engine) => engine
+                .memory_list()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|d| {
+                    engine
+                        .memory_read(&d.name)
+                        .ok()
+                        .flatten()
+                        .map(|full| (d.name, full.content))
+                })
+                .collect(),
+            Self::Remote(remote) => match remote
+                .http
+                .get(remote.url("/api/experimental/memory"))
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let val = resp.json::<Value>().await.unwrap_or_default();
+                    val["files"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|f| {
+                                    let name = f["name"].as_str()?.to_string();
+                                    let content =
+                                        f["content"].as_str().unwrap_or_default().to_string();
+                                    Some((name, content))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                }
+                Err(_) => Vec::new(),
+            },
+        }
+    }
+
+    pub async fn run_shell_command(&self, dir: &str, command: &str) -> Result<String> {
+        let output = if cfg!(windows) {
+            tokio::process::Command::new("cmd")
+                .args(["/C", command])
+                .current_dir(dir)
+                .output()
+                .await?
+        } else {
+            tokio::process::Command::new("sh")
+                .args(["-c", command])
+                .current_dir(dir)
+                .output()
+                .await?
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let mut combined = String::new();
+        if !stdout.is_empty() {
+            combined.push_str(stdout.trim_end());
+        }
+        if !stderr.is_empty() {
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str(stderr.trim_end());
+        }
+        if combined.is_empty() {
+            combined = format!("(exit code: {})", output.status.code().unwrap_or(-1));
+        }
+        Ok(combined)
+    }
+
+    pub async fn server_version(&self) -> String {
+        match self {
+            Self::Local(_) => env!("CARGO_PKG_VERSION").to_string(),
+            Self::Remote(remote) => match remote.http.get(remote.url("/api/info")).send().await {
+                Ok(resp) => resp
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| v["version"].as_str().map(ToString::to_string))
+                    .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string()),
+                Err(_) => env!("CARGO_PKG_VERSION").to_string(),
             },
         }
     }
