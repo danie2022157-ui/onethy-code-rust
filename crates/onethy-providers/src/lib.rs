@@ -341,6 +341,297 @@ pub fn build_gemini_payload(request: &CompletionRequest) -> Value {
     payload
 }
 
+pub fn build_openai_responses_payload(request: &CompletionRequest) -> Value {
+    let mut input: Vec<Value> = Vec::new();
+    for msg in &request.messages {
+        match msg.role {
+            MessageRole::System => {}
+            MessageRole::User => {
+                let content: Vec<Value> = msg
+                    .parts
+                    .iter()
+                    .filter_map(|p| match p {
+                        ContentPart::Text { text } => {
+                            Some(json!({ "type": "input_text", "text": text }))
+                        }
+                        ContentPart::Image {
+                            mime_type,
+                            data_base64,
+                        } => Some(json!({
+                            "type": "input_image",
+                            "image_url": format!("data:{mime_type};base64,{data_base64}")
+                        })),
+                        _ => None,
+                    })
+                    .collect();
+                if !content.is_empty() {
+                    input.push(json!({
+                        "type": "message",
+                        "role": "user",
+                        "content": content
+                    }));
+                }
+            }
+            MessageRole::Assistant => {
+                let mut text = String::new();
+                for part in &msg.parts {
+                    if let ContentPart::Text { text: t } = part {
+                        text.push_str(t);
+                    }
+                }
+                if !text.is_empty() {
+                    input.push(json!({
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": text }]
+                    }));
+                }
+                for part in &msg.parts {
+                    if let ContentPart::ToolUse {
+                        call_id,
+                        name,
+                        input: args,
+                    } = part
+                    {
+                        input.push(json!({
+                            "type": "function_call",
+                            "call_id": call_id,
+                            "name": name,
+                            "arguments": serde_json::to_string(args).unwrap_or_else(|_| "{}".to_string())
+                        }));
+                    }
+                }
+            }
+            MessageRole::Tool => {
+                for part in &msg.parts {
+                    if let ContentPart::ToolResult {
+                        call_id, output, ..
+                    } = part
+                    {
+                        input.push(json!({
+                            "type": "function_call_output",
+                            "call_id": call_id,
+                            "output": output
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    let tools: Vec<Value> = request
+        .tools
+        .iter()
+        .map(|tool| {
+            json!({
+                "type": "function",
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.input_schema
+            })
+        })
+        .collect();
+
+    let mut payload = json!({
+        "model": request.model,
+        "instructions": request.system_prompt,
+        "input": input,
+        "stream": true
+    });
+    if !tools.is_empty() {
+        payload["tools"] = Value::Array(tools);
+    }
+    payload
+}
+
+fn handle_openai_responses_event(
+    val: &Value,
+    pending_tools: &mut BTreeMap<String, OpenAiToolAccumulator>,
+) -> Vec<Result<StreamDelta, ProviderError>> {
+    let mut emitted = Vec::new();
+    match val.get("type").and_then(Value::as_str) {
+        Some("response.output_text.delta") => {
+            if let Some(delta) = val.get("delta").and_then(Value::as_str) {
+                if !delta.is_empty() {
+                    emitted.push(Ok(StreamDelta::TextDelta(delta.to_string())));
+                }
+            }
+        }
+        Some("response.reasoning_text.delta") | Some("response.reasoning_summary_text.delta") => {
+            if let Some(delta) = val.get("delta").and_then(Value::as_str) {
+                if !delta.is_empty() {
+                    emitted.push(Ok(StreamDelta::ReasoningDelta(delta.to_string())));
+                }
+            }
+        }
+        Some("response.output_item.added") => {
+            if let Some(item) = val.get("item") {
+                if item.get("type").and_then(Value::as_str) == Some("function_call") {
+                    let key = item
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| {
+                            val.get("output_index")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0)
+                                .to_string()
+                        });
+                    let call_id = item
+                        .get("call_id")
+                        .or_else(|| item.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let name = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let args_json = item
+                        .get("arguments")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    pending_tools.insert(
+                        key,
+                        OpenAiToolAccumulator {
+                            id: call_id,
+                            name,
+                            args_json,
+                        },
+                    );
+                }
+            }
+        }
+        Some("response.function_call_arguments.delta") => {
+            let key = val
+                .get("item_id")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .unwrap_or_else(|| {
+                    val.get("output_index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        .to_string()
+                });
+            if let Some(delta) = val.get("delta").and_then(Value::as_str) {
+                pending_tools.entry(key).or_default().args_json.push_str(delta);
+            }
+        }
+        Some("response.function_call_arguments.done") => {
+            let key = val
+                .get("item_id")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .unwrap_or_else(|| {
+                    val.get("output_index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        .to_string()
+                });
+            if let Some(acc) = pending_tools.remove(&key) {
+                let raw_args = val
+                    .get("arguments")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&acc.args_json);
+                let parsed = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
+                emitted.push(Ok(StreamDelta::ToolCall {
+                    call_id: acc.id,
+                    name: acc.name,
+                    arguments: parsed,
+                }));
+            }
+        }
+        Some("response.output_item.done") => {
+            if let Some(item) = val.get("item") {
+                if item.get("type").and_then(Value::as_str) == Some("function_call") {
+                    let key = item
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| {
+                            val.get("output_index")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0)
+                                .to_string()
+                        });
+                    if let Some(acc) = pending_tools.remove(&key) {
+                        let raw_args = item
+                            .get("arguments")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&acc.args_json);
+                        let call_id = item
+                            .get("call_id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&acc.id)
+                            .to_string();
+                        let name = item
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&acc.name)
+                            .to_string();
+                        let parsed = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
+                        emitted.push(Ok(StreamDelta::ToolCall {
+                            call_id,
+                            name,
+                            arguments: parsed,
+                        }));
+                    }
+                }
+            }
+        }
+        Some("response.completed") => {
+            for acc in pending_tools.values() {
+                let parsed = serde_json::from_str(&acc.args_json).unwrap_or_else(|_| json!({}));
+                emitted.push(Ok(StreamDelta::ToolCall {
+                    call_id: acc.id.clone(),
+                    name: acc.name.clone(),
+                    arguments: parsed,
+                }));
+            }
+            pending_tools.clear();
+            emitted.push(Ok(StreamDelta::Done));
+        }
+        Some("response.failed") | Some("error") => {
+            let err = extract_sse_error(val)
+                .or_else(|| val.get("response").and_then(extract_sse_error))
+                .unwrap_or_else(|| ProviderError::Api {
+                    status: 502,
+                    body: val.to_string(),
+                });
+            emitted.push(Err(err));
+        }
+        _ => {}
+    }
+    emitted
+}
+
+pub fn parse_openai_responses_sse_lines(lines: &[&str]) -> Vec<StreamDelta> {
+    let mut deltas = Vec::new();
+    let mut pending_tools: BTreeMap<String, OpenAiToolAccumulator> = BTreeMap::new();
+    for line in lines {
+        let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+            continue;
+        };
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        deltas.extend(
+            handle_openai_responses_event(&val, &mut pending_tools)
+                .into_iter()
+                .flatten(),
+        );
+    }
+    deltas
+}
+
 fn provider_extra_headers(provider_id: &str, base_url: &str) -> Vec<(&'static str, &'static str)> {
     let mut headers = Vec::new();
     let base_lower = base_url.to_ascii_lowercase();
@@ -534,6 +825,19 @@ impl LlmProvider for ConfiguredProvider {
                 }
                 builder.send().await.map_err(|e| ProviderError::Http(e.to_string()))?
             }
+            ProviderKind::OpenAiResponses => {
+                let mut builder = self
+                    .client
+                    .post(format!("{base}/responses"))
+                    .json(&build_openai_responses_payload(&request));
+                for (name, val) in &extra_headers {
+                    builder = builder.header(*name, *val);
+                }
+                if let Some(key) = api_key {
+                    builder = builder.bearer_auth(key);
+                }
+                builder.send().await.map_err(|e| ProviderError::Http(e.to_string()))?
+            }
             ProviderKind::Anthropic => {
                 let key = api_key.ok_or_else(|| ProviderError::MissingApiKey(self.config.id.clone()))?;
                 let url = if base.ends_with("/v1") {
@@ -585,10 +889,11 @@ impl LlmProvider for ConfiguredProvider {
         let buffer = String::new();
         let openai_tools: BTreeMap<usize, OpenAiToolAccumulator> = BTreeMap::new();
         let anthropic_tools: BTreeMap<usize, OpenAiToolAccumulator> = BTreeMap::new();
+        let responses_tools: BTreeMap<String, OpenAiToolAccumulator> = BTreeMap::new();
 
         let parsed_stream = stream::unfold(
-            (bytes_stream, buffer, openai_tools, anthropic_tools),
-            move |(mut inner, mut buf, mut oai_tools, mut ant_tools)| async move {
+            (bytes_stream, buffer, openai_tools, anthropic_tools, responses_tools),
+            move |(mut inner, mut buf, mut oai_tools, mut ant_tools, mut resp_tools)| async move {
                 loop {
                     if let Some(newline_pos) = buf.find('\n') {
                         let line = buf[..newline_pos].trim_end_matches('\r').to_string();
@@ -611,8 +916,20 @@ impl LlmProvider for ConfiguredProvider {
                                 }));
                             }
                             oai_tools.clear();
+                            for acc in resp_tools.values() {
+                                let args = serde_json::from_str(&acc.args_json).unwrap_or_else(|_| json!({}));
+                                emitted.push(Ok(StreamDelta::ToolCall {
+                                    call_id: acc.id.clone(),
+                                    name: acc.name.clone(),
+                                    arguments: args,
+                                }));
+                            }
+                            resp_tools.clear();
                             emitted.push(Ok(StreamDelta::Done));
-                            return Some((stream::iter(emitted), (inner, buf, oai_tools, ant_tools)));
+                            return Some((
+                                stream::iter(emitted),
+                                (inner, buf, oai_tools, ant_tools, resp_tools),
+                            ));
                         }
 
                         let Ok(val) = serde_json::from_str::<Value>(data) else {
@@ -621,11 +938,14 @@ impl LlmProvider for ConfiguredProvider {
 
                         let mut emitted = Vec::new();
                         match kind {
+                            ProviderKind::OpenAiResponses => {
+                                emitted.extend(handle_openai_responses_event(&val, &mut resp_tools));
+                            }
                             ProviderKind::OpenAiCompatible => {
                                 if let Some(err) = extract_sse_error(&val) {
                                     return Some((
                                         stream::iter(vec![Err(err)]),
-                                        (inner, buf, oai_tools, ant_tools),
+                                        (inner, buf, oai_tools, ant_tools, resp_tools),
                                     ));
                                 }
                                 if let Some(choice) = val.get("choices").and_then(|c| c.get(0)) {
@@ -748,7 +1068,10 @@ impl LlmProvider for ConfiguredProvider {
                         }
 
                         if !emitted.is_empty() {
-                            return Some((stream::iter(emitted), (inner, buf, oai_tools, ant_tools)));
+                            return Some((
+                                stream::iter(emitted),
+                                (inner, buf, oai_tools, ant_tools, resp_tools),
+                            ));
                         }
                         continue;
                     }
@@ -760,7 +1083,7 @@ impl LlmProvider for ConfiguredProvider {
                         Some(Err(err)) => {
                             return Some((
                                 stream::iter(vec![Err(ProviderError::Http(err.to_string()))]),
-                                (inner, buf, oai_tools, ant_tools),
+                                (inner, buf, oai_tools, ant_tools, resp_tools),
                             ));
                         }
                         None => return None,
@@ -941,5 +1264,96 @@ mod tests {
             }
             other => panic!("expected ProviderError::Api, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn builds_and_parses_openai_responses_payload_and_stream() {
+        let req = CompletionRequest {
+            model: "gpt-5-codex".to_string(),
+            system_prompt: "You are OnethyCode.".to_string(),
+            messages: vec![
+                Message {
+                    id: "m1".to_string(),
+                    session_id: "s1".to_string(),
+                    role: MessageRole::User,
+                    parts: vec![
+                        ContentPart::Text {
+                            text: "Inspect this".to_string(),
+                        },
+                        ContentPart::Image {
+                            mime_type: "image/png".to_string(),
+                            data_base64: "AQID".to_string(),
+                        },
+                    ],
+                    created_at: Utc::now(),
+                },
+                Message {
+                    id: "m2".to_string(),
+                    session_id: "s1".to_string(),
+                    role: MessageRole::Assistant,
+                    parts: vec![
+                        ContentPart::Text {
+                            text: "Reading...".to_string(),
+                        },
+                        ContentPart::ToolUse {
+                            call_id: "call_r1".to_string(),
+                            name: "read_file".to_string(),
+                            input: json!({ "path": "Cargo.toml" }),
+                        },
+                    ],
+                    created_at: Utc::now(),
+                },
+                Message {
+                    id: "m3".to_string(),
+                    session_id: "s1".to_string(),
+                    role: MessageRole::Tool,
+                    parts: vec![ContentPart::ToolResult {
+                        call_id: "call_r1".to_string(),
+                        name: "read_file".to_string(),
+                        output: "[package]".to_string(),
+                        is_error: false,
+                    }],
+                    created_at: Utc::now(),
+                },
+            ],
+            tools: vec![ToolDefinition {
+                name: "read_file".to_string(),
+                description: "Read file".to_string(),
+                input_schema: json!({ "type": "object" }),
+                requires_approval: false,
+            }],
+        };
+
+        let payload = build_openai_responses_payload(&req);
+        assert_eq!(payload["instructions"], "You are OnethyCode.");
+        assert_eq!(payload["input"][0]["content"][0]["type"], "input_text");
+        assert_eq!(payload["input"][0]["content"][1]["type"], "input_image");
+        assert_eq!(payload["input"][1]["content"][0]["type"], "output_text");
+        assert_eq!(payload["input"][2]["type"], "function_call");
+        assert_eq!(payload["input"][3]["type"], "function_call_output");
+        assert_eq!(payload["tools"][0]["name"], "read_file");
+
+        let lines = vec![
+            r#"data: {"type":"response.reasoning_summary_text.delta","delta":"Plan: "}"#,
+            r#"data: {"type":"response.output_text.delta","delta":"OK "}"#,
+            r#"data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_42","name":"glob","arguments":""}}"#,
+            r#"data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{\"pattern\":"}"#,
+            r#"data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"\"*.rs\"}"}"#,
+            r#"data: {"type":"response.function_call_arguments.done","item_id":"fc_1","arguments":"{\"pattern\":\"*.rs\"}"}"#,
+            r#"data: {"type":"response.completed"}"#,
+        ];
+        let parsed = parse_openai_responses_sse_lines(&lines);
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed[0], StreamDelta::ReasoningDelta("Plan: ".to_string()));
+        assert_eq!(parsed[1], StreamDelta::TextDelta("OK ".to_string()));
+        assert_eq!(
+            parsed[2],
+            StreamDelta::ToolCall {
+                call_id: "call_42".to_string(),
+                name: "glob".to_string(),
+                arguments: json!({ "pattern": "*.rs" }),
+            }
+        );
+        assert_eq!(parsed[3], StreamDelta::Done);
     }
 }

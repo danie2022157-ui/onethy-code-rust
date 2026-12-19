@@ -140,11 +140,11 @@ switch ($normalized) {
         if (-not (Test-Path $LegacyDistDir)) {
             throw "Diretorio dist nao encontrado em $LegacyDistDir"
         }
-        $webDst = Join-Path $InstallDir "web-ui"
-        Write-Host "[onethydev] Sincronizando $LegacyDistDir -> $webDst ..." -ForegroundColor Cyan
+        $webDst = Join-Path $RepoRoot "web-ui"
+        Write-Host "[onethydev] Sincronizando $LegacyDistDir -> $webDst (dev repo)..." -ForegroundColor Cyan
         & robocopy $LegacyDistDir $webDst /MIR /XF *.map /NFL /NDL /NJH /NJS /NP
         if ($LASTEXITCODE -ge 8) { exit $LASTEXITCODE }
-        Write-Host "[onethydev] web-ui atualizada com sucesso." -ForegroundColor Green
+        Write-Host "[onethydev] web-ui dev atualizada com sucesso." -ForegroundColor Green
         exit 0
     }
     "doctor" {
@@ -228,13 +228,19 @@ switch ($normalized) {
             if (-not (Wait-ServerReady $Port)) {
                 throw "Servidor Rust nao respondeu na porta $Port"
             }
-            Write-Host "[onethydev] Backend Rust pronto em http://127.0.0.1:$Port | Subindo Vite HMR..." -ForegroundColor Green
-            $env:VITE_OPENCODE_SERVER_PORT = "$Port"
-            Push-Location $LegacyAppDir
-            try {
-                & bun run dev
-            } finally {
-                Pop-Location
+            if (Test-Path $LegacyAppDir) {
+                Write-Host "[onethydev] Backend Rust pronto em http://127.0.0.1:$Port | Subindo Vite HMR..." -ForegroundColor Green
+                $env:VITE_OPENCODE_SERVER_PORT = "$Port"
+                Push-Location $LegacyAppDir
+                try {
+                    & bun run dev
+                } finally {
+                    Pop-Location
+                }
+            } else {
+                Write-Host "[onethydev] Repo legado nao encontrado; servindo OnethyCode-Rust/web-ui em http://127.0.0.1:$Port/" -ForegroundColor Yellow
+                Open-AppWindow "http://127.0.0.1:$Port/"
+                Wait-Process -Id $srv.Id
             }
         } finally {
             if ($srv -and -not $srv.HasExited) {

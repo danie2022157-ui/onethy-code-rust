@@ -36,11 +36,11 @@ pub fn v2_router() -> Router<AppState> {
         .route("/api/project", get(project_list))
         .route("/api/project/:id", patch(project_update).delete(project_delete))
         .route("/api/worktree", get(worktree_list).post(worktree_create).delete(worktree_remove))
-        .route("/api/worktree/refresh", post(no_content))
+        .route("/api/worktree/refresh", post(worktree_refresh))
         .route("/api/config", get(config_v2_get).put(crate::put_config))
         .route("/api/config/shell", get(config_shells))
         .route("/api/experimental/config", patch(config_v2_patch))
-        .route("/api/debug/location", get(debug_locations).delete(no_content))
+        .route("/api/debug/location", get(debug_locations).delete(debug_location_reset))
         .route("/api/pair", post(server_pair))
         // Providers, models, integrations, credentials
         .route("/api/provider", get(provider_list))
@@ -69,8 +69,8 @@ pub fn v2_router() -> Router<AppState> {
         .route("/api/skill", get(skill_list))
         .route("/api/plugin", get(plugin_list))
         .route("/api/plugin/check", post(plugin_check))
-        .route("/api/plugin/update", post(no_content))
-        .route("/api/reference", get(empty_loc_list))
+        .route("/api/plugin/update", post(plugin_update))
+        .route("/api/reference", get(reference_list))
         .route("/api/mcp", get(mcp_list).post(crate::add_mcp))
         .route("/api/mcp/resource", get(mcp_resources))
         .route("/api/experimental/mcp/:server", put(mcp_upsert).delete(mcp_remove))
@@ -100,14 +100,14 @@ pub fn v2_router() -> Router<AppState> {
         .route("/api/session/:id/move", post(session_move))
         .route("/api/session/:id/shell", post(session_shell))
         .route("/api/session/:id/synthetic", post(session_synthetic))
-        .route("/api/session/:id/background", post(no_content))
+        .route("/api/session/:id/background", post(session_background))
         .route("/api/session/:id/environment", put(session_environment_put))
         .route("/api/session/:id/generate", post(session_generate))
         .route("/api/session/:id/agent", post(session_switch_agent))
         .route("/api/session/:id/model", post(session_switch_model))
         .route("/api/session/:id/prompt", post(session_prompt))
         .route("/api/session/:id/command", post(session_command))
-        .route("/api/experimental/session/:id/skill", post(no_content))
+        .route("/api/experimental/session/:id/skill", post(session_attach_skill))
         .route("/api/session/:id/interrupt", post(session_interrupt))
         .route("/api/session/:id/view", post(session_view))
         .route("/api/session/:id/compact", post(session_compact))
@@ -192,7 +192,7 @@ pub fn v2_router() -> Router<AppState> {
         .route("/api/pty/:id/connect-token", post(pty_connect_token))
         .route("/api/pty/:id/connect", get(pty_connect_ws))
         .route("/api/experimental/persistent-pty/handoff", post(persistent_pty_handoff))
-        .route("/api/experimental/persistent-pty/shutdown", post(no_content))
+        .route("/api/experimental/persistent-pty/shutdown", post(persistent_pty_shutdown))
         .route(
             "/api/experimental/persistent-pty/:id",
             get(persistent_pty_get)
@@ -216,7 +216,7 @@ pub fn v2_router() -> Router<AppState> {
         .route("/api/experimental/schedule/:id/pause", post(schedule_pause))
         .route("/api/experimental/schedule/:id/resume", post(schedule_resume))
         .route("/api/experimental/memory", get(memory_v2_get).put(memory_v2_put))
-        .route("/api/experimental/usage/limits", get(empty_loc_null))
+        .route("/api/experimental/usage/limits", get(usage_limits))
         .route("/api/websearch/provider", get(websearch_providers))
         .route("/api/websearch", post(websearch_run))
         .route("/api/experimental/voice/models", get(voice_models))
@@ -238,6 +238,9 @@ pub fn v2_router() -> Router<AppState> {
         .route("/api/experimental/desktop/open-path", post(desktop_open_path))
         .route("/api/experimental/desktop/reveal-path", post(desktop_reveal_path))
         .route("/api/experimental/desktop/check-updates", get(desktop_check_updates))
+        .route("/api/experimental/desktop/download-update", post(desktop_download_update))
+        .route("/api/experimental/desktop/notify", post(desktop_notify))
+        .route("/api/experimental/desktop/register-deeplink", post(desktop_register_deeplink))
 }
 
 fn tagged_error(
@@ -303,18 +306,211 @@ fn loc_env<T: serde::Serialize>(directory: &str, data: T) -> Json<LocationEnvelo
     })
 }
 
-async fn no_content() -> StatusCode {
+async fn worktree_refresh(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+) -> StatusCode {
+    let dir = extract_directory(&headers, q.as_deref());
+    let output = git::git_run_simple(
+        FsPath::new(&dir),
+        &["worktree".into(), "list".into(), "--porcelain".into()],
+    )
+    .await
+    .unwrap_or_default();
+    state
+        .engine
+        .emit_v2("worktree.updated", Some(&dir), json!({ "output": output }));
     StatusCode::NO_CONTENT
 }
 
-async fn empty_loc_list(headers: HeaderMap, RawQuery(q): RawQuery) -> impl IntoResponse {
-    let dir = extract_directory(&headers, q.as_deref());
-    loc_env(&dir, Vec::<Value>::new())
+async fn debug_location_reset(State(state): State<AppState>) -> StatusCode {
+    state.engine.invalidate_discovery_cache();
+    StatusCode::NO_CONTENT
 }
 
-async fn empty_loc_null(headers: HeaderMap, RawQuery(q): RawQuery) -> impl IntoResponse {
+async fn plugin_update(State(state): State<AppState>) -> StatusCode {
+    state.engine.invalidate_discovery_cache();
+    state.engine.refresh_catalog_background();
+    state.engine.emit_v2("plugin.updated", None, json!({}));
+    StatusCode::NO_CONTENT
+}
+
+async fn reference_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+) -> impl IntoResponse {
     let dir = extract_directory(&headers, q.as_deref());
-    loc_env(&dir, Value::Null)
+    let params = parse_query_params(q.as_deref());
+    let filter = query_param(&params, "query")
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let ws_path = FsPath::new(&dir);
+    let mut items: Vec<Value> = Vec::new();
+
+    for a in state.engine.agents_v2(Some(ws_path)) {
+        let candidate = format!("@{}", a.id);
+        if filter.is_empty()
+            || a.id.to_ascii_lowercase().contains(&filter)
+            || a.name.to_ascii_lowercase().contains(&filter)
+        {
+            items.push(json!({
+                "id": candidate,
+                "kind": "agent",
+                "name": a.name,
+                "description": a.description,
+                "value": a.id
+            }));
+        }
+    }
+    for s in state.engine.skills_v2(Some(ws_path)) {
+        if filter.is_empty()
+            || s.name.to_ascii_lowercase().contains(&filter)
+            || s.description
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains(&filter)
+        {
+            items.push(json!({
+                "id": format!("skill:{}", s.name),
+                "kind": "skill",
+                "name": s.name,
+                "description": s.description,
+                "value": s.name
+            }));
+        }
+    }
+    for c in state.engine.commands_v2(Some(ws_path)) {
+        if filter.is_empty() || c.name.to_ascii_lowercase().contains(&filter) {
+            items.push(json!({
+                "id": format!("/{}", c.name),
+                "kind": "command",
+                "name": c.name,
+                "description": c.description,
+                "value": c.name
+            }));
+        }
+    }
+    if items.len() < 60 {
+        if let Ok(entries) = fs::read_dir(ws_path) {
+            for entry in entries.flatten() {
+                if items.len() >= 60 {
+                    break;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') || name == "target" || name == "node_modules" {
+                    continue;
+                }
+                if filter.is_empty() || name.to_ascii_lowercase().contains(&filter) {
+                    let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+                    items.push(json!({
+                        "id": name,
+                        "kind": if is_dir { "directory" } else { "file" },
+                        "name": name,
+                        "description": if is_dir { "Workspace directory" } else { "Workspace file" },
+                        "value": entry.path().to_string_lossy()
+                    }));
+                }
+            }
+        }
+    }
+    items.truncate(60);
+    loc_env(&dir, items)
+}
+
+async fn session_background(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let Some(mut s) = state.engine.get_session_v2(&id)? else {
+        return Ok(tagged_error(
+            StatusCode::NOT_FOUND,
+            "SessionNotFoundError",
+            &[("sessionID", &id)],
+            format!("Session not found: {id}"),
+        ));
+    };
+    let mut meta = s
+        .metadata
+        .take()
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    meta.insert("background".to_string(), json!(true));
+    s.metadata = Some(Value::Object(meta));
+    s.time.updated = onethy_storage::v2_store::now_ms();
+    state.engine.store.put_session_v2(&s)?;
+    state.engine.emit_v2(
+        "session.updated",
+        Some(&s.location.directory),
+        serde_json::to_value(&s).unwrap_or_default(),
+    );
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+async fn session_attach_skill(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Response, ApiError> {
+    let Some(s) = state.engine.get_session_v2(&id)? else {
+        return Ok(tagged_error(
+            StatusCode::NOT_FOUND,
+            "SessionNotFoundError",
+            &[("sessionID", &id)],
+            format!("Session not found: {id}"),
+        ));
+    };
+    let skill_name = body
+        .get("skill")
+        .or_else(|| body.get("name"))
+        .or_else(|| body.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let ws = FsPath::new(&s.location.directory);
+    let Some(skill) = state
+        .engine
+        .skills_v2(Some(ws))
+        .into_iter()
+        .find(|sk| sk.name == skill_name)
+    else {
+        return Ok(tagged_error(
+            StatusCode::NOT_FOUND,
+            "SkillNotFoundError",
+            &[("skill", skill_name)],
+            format!("Skill not found: {skill_name}"),
+        ));
+    };
+    let _ = state.engine.store.put_session_instruction(
+        &id,
+        &format!("skill:{}", skill.name),
+        &skill.content,
+    );
+    state.engine.emit_v2(
+        "session.skill.loaded",
+        Some(&s.location.directory),
+        json!({ "sessionID": id, "skill": skill.name }),
+    );
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+async fn persistent_pty_shutdown(State(state): State<AppState>) -> StatusCode {
+    let stopped = state.engine.pty().shutdown_all().await;
+    state
+        .engine
+        .emit_v2("pty.shutdown", None, json!({ "stopped": stopped }));
+    StatusCode::NO_CONTENT
+}
+
+async fn usage_limits(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+) -> impl IntoResponse {
+    let dir = extract_directory(&headers, q.as_deref());
+    loc_env(&dir, state.engine.usage_limits_v2())
 }
 
 async fn api_info(headers: HeaderMap) -> Json<ServerInfoResponse> {
@@ -2798,7 +2994,7 @@ pub async fn serve_web_asset(Path(file): Path<String>) -> Response {
 
     if file.starts_with("index-") && file.ends_with(".js") {
         if let Ok(text) = String::from_utf8(bytes.clone()) {
-            let patch = r#"platform:`web`,async openDirectoryPickerDialog(){const r=await fetch("/api/experimental/desktop/pick-directory",{method:"POST"});if(!r.ok)return null;const d=await r.json();return d.path||null},async openPath(path,app){await fetch("/api/experimental/desktop/open-path",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path,app})})},async revealPath(path){const r=await fetch("/api/experimental/desktop/reveal-path",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path})});return r.ok},async readLogs(o={}){const p=new URLSearchParams();if(o.source)p.set("source",o.source);if(o.level)p.set("level",o.level);if(o.search)p.set("search",o.search);if(o.lines)p.set("lines",String(o.lines));const r=await fetch("/api/experimental/logs?"+p.toString());if(!r.ok)throw new Error("HTTP "+r.status);return r.json()},async exportDebugLogs(){const r=await fetch("/api/experimental/logs/export",{method:"POST"});if(!r.ok)throw new Error("HTTP "+r.status);const d=await r.json();return d.path},draftStore:"#;
+            let patch = r#"platform:`web`,async openDirectoryPickerDialog(){const r=await fetch("/api/experimental/desktop/pick-directory",{method:"POST"});if(!r.ok)return null;const d=await r.json();return d.path||null},async openPath(path,app){await fetch("/api/experimental/desktop/open-path",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path,app})})},async revealPath(path){const r=await fetch("/api/experimental/desktop/reveal-path",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path})});return r.ok},async notify(title,body){const r=await fetch("/api/experimental/desktop/notify",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({title,body})});return r.ok},async checkUpdate(){const r=await fetch("/api/experimental/desktop/check-updates");if(!r.ok)return null;return r.json()},async downloadUpdate(){const r=await fetch("/api/experimental/desktop/download-update",{method:"POST"});if(!r.ok)throw new Error("HTTP "+r.status);return r.json()},async readLogs(o={}){const p=new URLSearchParams();if(o.source)p.set("source",o.source);if(o.level)p.set("level",o.level);if(o.search)p.set("search",o.search);if(o.lines)p.set("lines",String(o.lines));const r=await fetch("/api/experimental/logs?"+p.toString());if(!r.ok)throw new Error("HTTP "+r.status);return r.json()},async exportDebugLogs(){const r=await fetch("/api/experimental/logs/export",{method:"POST"});if(!r.ok)throw new Error("HTTP "+r.status);const d=await r.json();return d.path},draftStore:"#;
             let mut patched = text
                 .replace("platform:`web`,draftStore:", patch)
                 .replace("platform:\"web\",draftStore:", patch);
@@ -2962,6 +3158,32 @@ async fn desktop_reveal_path(Json(body): Json<Value>) -> impl IntoResponse {
 
 async fn desktop_check_updates() -> impl IntoResponse {
     Json(onethy_core::v2_engine::check_github_updates_v2().await)
+}
+
+async fn desktop_download_update() -> Result<impl IntoResponse, ApiError> {
+    let staged = onethy_core::v2_engine::download_github_update_v2()
+        .await
+        .map_err(|e| ApiError::message(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(staged))
+}
+
+async fn desktop_notify(Json(body): Json<Value>) -> impl IntoResponse {
+    let title = body
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("OnethyCode");
+    let message = body
+        .get("body")
+        .or_else(|| body.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let ok = onethy_core::v2_engine::send_native_notification_v2(title, message);
+    Json(json!({ "ok": ok }))
+}
+
+async fn desktop_register_deeplink() -> impl IntoResponse {
+    let ok = onethy_core::v2_engine::register_deep_link_v2(None);
+    Json(json!({ "ok": ok }))
 }
 
 fn pick_directory_native() -> Option<String> {

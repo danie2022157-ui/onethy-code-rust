@@ -28,6 +28,7 @@ pub enum EffortLevel {
 pub enum ProviderKind {
     #[default]
     OpenAiCompatible,
+    OpenAiResponses,
     Anthropic,
     Gemini,
 }

@@ -2789,6 +2789,43 @@ fn convert_v2_to_completion_messages(
     out
 }
 
+impl OnethyEngine {
+    pub fn refresh_catalog_background(&self) {
+        ModelsCatalog::spawn_background_refresh();
+    }
+
+    pub fn usage_limits_v2(&self) -> Value {
+        let sessions = self.store.list_sessions_v2().unwrap_or_default();
+        let mut input: u64 = 0;
+        let mut output: u64 = 0;
+        let mut reasoning: u64 = 0;
+        let mut cache_read: u64 = 0;
+        let mut cache_write: u64 = 0;
+        let mut total_cost: f64 = 0.0;
+        for s in &sessions {
+            input = input.saturating_add(s.tokens.input);
+            output = output.saturating_add(s.tokens.output);
+            reasoning = reasoning.saturating_add(s.tokens.reasoning);
+            cache_read = cache_read.saturating_add(s.tokens.cache.read);
+            cache_write = cache_write.saturating_add(s.tokens.cache.write);
+            total_cost += s.cost;
+        }
+        json!({
+            "sessions": sessions.len(),
+            "tokens": {
+                "input": input,
+                "output": output,
+                "reasoning": reasoning,
+                "cacheRead": cache_read,
+                "cacheWrite": cache_write,
+                "total": input.saturating_add(output).saturating_add(reasoning)
+            },
+            "cost": total_cost,
+            "limits": []
+        })
+    }
+}
+
 pub async fn check_github_updates_v2() -> Value {
     let current = env!("CARGO_PKG_VERSION").to_string();
     let url = "https://api.github.com/repos/danie2022157-ui/onethy-code-rust/releases/latest";
@@ -2799,14 +2836,14 @@ pub async fn check_github_updates_v2() -> Value {
     {
         Ok(c) => c,
         Err(_) => {
-            return json!({ "current": current, "latest": current, "updateAvailable": false, "url": Value::Null });
+            return json!({ "current": current, "latest": current, "updateAvailable": false, "url": Value::Null, "assetName": Value::Null, "assetUrl": Value::Null });
         }
     };
     let Ok(resp) = client.get(url).send().await else {
-        return json!({ "current": current, "latest": current, "updateAvailable": false, "url": Value::Null });
+        return json!({ "current": current, "latest": current, "updateAvailable": false, "url": Value::Null, "assetName": Value::Null, "assetUrl": Value::Null });
     };
     let Ok(val) = resp.json::<Value>().await else {
-        return json!({ "current": current, "latest": current, "updateAvailable": false, "url": Value::Null });
+        return json!({ "current": current, "latest": current, "updateAvailable": false, "url": Value::Null, "assetName": Value::Null, "assetUrl": Value::Null });
     };
     let tag = val
         .get("tag_name")
@@ -2814,12 +2851,184 @@ pub async fn check_github_updates_v2() -> Value {
         .unwrap_or(&current);
     let latest = tag.trim_start_matches('v').to_string();
     let html_url = val.get("html_url").cloned().unwrap_or(Value::Null);
+    let (asset_name, asset_url) = find_windows_release_asset(&val);
     json!({
         "current": current,
         "latest": latest,
+        "tag": tag,
         "updateAvailable": latest != current,
         "url": html_url,
+        "assetName": asset_name,
+        "assetUrl": asset_url,
     })
+}
+
+fn find_windows_release_asset(release: &Value) -> (Option<String>, Option<String>) {
+    let Some(assets) = release.get("assets").and_then(Value::as_array) else {
+        return (None, None);
+    };
+    for asset in assets {
+        let Some(name) = asset.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".exe") || lower.ends_with(".msi") || lower.ends_with(".zip") {
+            let url = asset
+                .get("browser_download_url")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            if url.is_some() {
+                return (Some(name.to_string()), url);
+            }
+        }
+    }
+    (None, None)
+}
+
+pub async fn download_github_update_v2() -> Result<Value, String> {
+    let info = check_github_updates_v2().await;
+    let latest = info
+        .get("latest")
+        .and_then(Value::as_str)
+        .unwrap_or(env!("CARGO_PKG_VERSION"))
+        .to_string();
+    let tag = info
+        .get("tag")
+        .and_then(Value::as_str)
+        .unwrap_or(&latest)
+        .to_string();
+    let Some(asset_name) = info.get("assetName").and_then(Value::as_str) else {
+        return Err("Nenhum instalador Windows (.exe/.msi/.zip) encontrado na ultima release do GitHub.".to_string());
+    };
+    let Some(asset_url) = info.get("assetUrl").and_then(Value::as_str) else {
+        return Err("URL de download ausente na ultima release do GitHub.".to_string());
+    };
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .user_agent("OnethyCode-Rust")
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .get(asset_url)
+        .send()
+        .await
+        .map_err(|e| format!("Falha ao baixar update: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Download falhou com HTTP {}", resp.status()));
+    }
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    if bytes.is_empty() {
+        return Err("Arquivo de atualizacao vazio.".to_string());
+    }
+
+    let safe_tag: String = tag
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    let safe_name: String = asset_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    let base_dir = dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("onethycode")
+        .join("updates")
+        .join(if safe_tag.is_empty() { "latest" } else { &safe_tag });
+    std::fs::create_dir_all(&base_dir).map_err(|e| e.to_string())?;
+    let staged_path = base_dir.join(if safe_name.is_empty() {
+        "OnethyCode-Setup.exe"
+    } else {
+        &safe_name
+    });
+    std::fs::write(&staged_path, &bytes).map_err(|e| e.to_string())?;
+
+    Ok(json!({
+        "version": latest,
+        "tag": tag,
+        "assetName": asset_name,
+        "stagedPath": staged_path.to_string_lossy(),
+        "bytes": bytes.len(),
+        "ready": true
+    }))
+}
+
+pub fn escape_ps_single_quoted(input: &str) -> String {
+    input.replace('\'', "''")
+}
+
+pub fn send_native_notification_v2(title: &str, body: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let t = escape_ps_single_quoted(title);
+        let b = escape_ps_single_quoted(body);
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $n = New-Object System.Windows.Forms.NotifyIcon; $n.Icon = [System.Drawing.SystemIcons]::Information; $n.BalloonTipTitle = '{t}'; $n.BalloonTipText = '{b}'; $n.Visible = $true; $n.ShowBalloonTip(4000); Start-Sleep -Milliseconds 1200; $n.Dispose()"
+        );
+        std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = title;
+        let _ = body;
+        false
+    }
+}
+
+pub fn register_deep_link_v2(exe_path: Option<&str>) -> bool {
+    #[cfg(windows)]
+    {
+        let resolved = exe_path
+            .map(ToString::to_string)
+            .or_else(|| std::env::current_exe().ok().map(|p| p.to_string_lossy().to_string()));
+        let Some(exe) = resolved else {
+            return false;
+        };
+        let cmd_val = format!("\"{exe}\" \"%1\"");
+        let ok1 = std::process::Command::new("reg.exe")
+            .args([
+                "add",
+                "HKCU\\Software\\Classes\\onethycode",
+                "/ve",
+                "/d",
+                "URL:OnethyCode Protocol",
+                "/f",
+            ])
+            .status()
+            .is_ok_and(|s| s.success());
+        let ok2 = std::process::Command::new("reg.exe")
+            .args([
+                "add",
+                "HKCU\\Software\\Classes\\onethycode",
+                "/v",
+                "URL Protocol",
+                "/d",
+                "",
+                "/f",
+            ])
+            .status()
+            .is_ok_and(|s| s.success());
+        let ok3 = std::process::Command::new("reg.exe")
+            .args([
+                "add",
+                "HKCU\\Software\\Classes\\onethycode\\shell\\open\\command",
+                "/ve",
+                "/d",
+                &cmd_val,
+                "/f",
+            ])
+            .status()
+            .is_ok_and(|s| s.success());
+        ok1 && ok2 && ok3
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = exe_path;
+        false
+    }
 }
 
 fn is_tool_unsupported_error(raw: &str) -> bool {
@@ -3005,5 +3214,32 @@ mod tests {
             friendly_provider_error("api returned status 404: No endpoints found that support tool use")
                 .contains("endpoint")
         );
+    }
+
+    #[test]
+    fn aggregates_usage_limits_and_escapes_ps_strings() {
+        assert_eq!(escape_ps_single_quoted("it's ok"), "it''s ok");
+
+        let root = std::env::temp_dir().join(format!("onethy-usage-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let store = Arc::new(OnethyStore::open(root.join("db.redb")).unwrap());
+        let mem = Arc::new(GlobalMemoryBank::new(root.join("mem")).unwrap());
+        let cfg = Arc::new(ConfigStore::new(root.join("config.toml")));
+        let custom = Arc::new(CustomizationsStore::new(root.join("custom")));
+        let engine = OnethyEngine::with_dependencies(
+            store,
+            mem,
+            cfg,
+            custom,
+            Arc::new(default_provider_factory),
+        )
+        .unwrap();
+
+        let limits = engine.usage_limits_v2();
+        assert_eq!(limits["sessions"], 0);
+        assert_eq!(limits["tokens"]["total"], 0);
+        assert!(limits["limits"].is_array());
+
+        let _ = fs::remove_dir_all(root);
     }
 }

@@ -70,6 +70,8 @@ struct RawCatalogModel {
     cost: Option<Value>,
     #[serde(default)]
     api: Option<Value>,
+    #[serde(default)]
+    recommended_api: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -158,8 +160,11 @@ impl ModelsCatalog {
                 }
 
                 let model_id = raw_model.id.clone().unwrap_or_else(|| model_key.clone());
-                let (kind, base_url, pkg, reasoning_field) =
-                    resolve_api_route(&provider_id, raw_model.api.as_ref());
+                let (kind, base_url, pkg, reasoning_field) = resolve_api_route(
+                    &provider_id,
+                    raw_model.api.as_ref(),
+                    raw_model.recommended_api.as_deref(),
+                );
                 if !pkg.is_empty() {
                     default_pkg = pkg.clone();
                 }
@@ -523,6 +528,16 @@ impl ModelsCatalog {
                         "vars": rec.env_vars
                     }));
                 }
+                if matches!(
+                    id.as_str(),
+                    "openrouter" | "opencode" | "github-copilot" | "google" | "openai" | "gitlab"
+                ) {
+                    methods.push(json!({
+                        "id": "oauth",
+                        "type": "oauth",
+                        "label": "OAuth Login"
+                    }));
+                }
 
                 let mut connections = Vec::new();
                 if saved_keys.get(id).is_some_and(|v| !v.trim().is_empty()) {
@@ -796,8 +811,24 @@ fn default_cache_catalog_path() -> Option<PathBuf> {
 fn resolve_api_route(
     provider_id: &str,
     api: Option<&Value>,
+    recommended_api: Option<&str>,
 ) -> (ProviderKind, String, String, Option<String>) {
     if let Some(api_obj) = api.and_then(Value::as_object) {
+        if recommended_api == Some("responses") {
+            if let Some(responses) = api_obj.get("responses") {
+                let base = responses
+                    .get("base_url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("https://api.openai.com/v1")
+                    .to_string();
+                let pkg = responses
+                    .pointer("/sdk/opencodeai")
+                    .and_then(Value::as_str)
+                    .unwrap_or("@opencode/ai/providers/openai")
+                    .to_string();
+                return (ProviderKind::OpenAiResponses, base, pkg, None);
+            }
+        }
         if let Some(chat) = api_obj.get("chat-completions") {
             let base = chat
                 .get("base_url")
@@ -852,7 +883,7 @@ fn resolve_api_route(
                 .and_then(Value::as_str)
                 .unwrap_or("@opencode/ai/providers/openai")
                 .to_string();
-            return (ProviderKind::OpenAiCompatible, base, pkg, None);
+            return (ProviderKind::OpenAiResponses, base, pkg, None);
         }
     }
 
@@ -998,7 +1029,7 @@ mod tests {
         assert_eq!(route.base_url, "https://openrouter.ai/api/v1");
         assert_eq!(route.reasoning_field.as_deref(), Some("reasoning"));
 
-        let (kind, base, pkg, reasoning) = resolve_api_route("openrouter", None);
+        let (kind, base, pkg, reasoning) = resolve_api_route("openrouter", None, None);
         assert_eq!(kind, ProviderKind::OpenAiCompatible);
         assert_eq!(base, "https://openrouter.ai/api/v1");
         assert_eq!(pkg, "@opencode/ai/providers/openrouter");
@@ -1022,5 +1053,42 @@ mod tests {
         let parsed = ModelsCatalog::from_json_str(&no_tools_json.to_string()).unwrap();
         assert!(!parsed.model_supports_tools("openrouter", "test/no-tools:free"));
         assert!(parsed.model_supports_tools("openrouter", "unknown/model"));
+    }
+
+    #[test]
+    fn responses_api_routes_to_openai_responses_kind() {
+        let catalog_json = json!({
+            "openai": {
+                "name": "OpenAI",
+                "env": ["OPENAI_API_KEY"],
+                "models": {
+                    "gpt-5-codex": {
+                        "id": "gpt-5-codex",
+                        "type": "chat",
+                        "name": "GPT-5 Codex",
+                        "recommended_api": "responses",
+                        "api": {
+                            "chat-completions": { "base_url": "https://api.openai.com/v1" },
+                            "responses": { "base_url": "https://api.openai.com/v1" }
+                        }
+                    },
+                    "responses-only": {
+                        "id": "responses-only",
+                        "type": "chat",
+                        "name": "Responses Only",
+                        "api": {
+                            "responses": { "base_url": "https://opencode.ai/inference/openai/v1" }
+                        }
+                    }
+                }
+            }
+        });
+        let parsed = ModelsCatalog::from_json_str(&catalog_json.to_string()).unwrap();
+        let r1 = parsed.resolve_route("openai", "gpt-5-codex").unwrap();
+        assert_eq!(r1.kind, ProviderKind::OpenAiResponses);
+        assert_eq!(r1.base_url, "https://api.openai.com/v1");
+        let r2 = parsed.resolve_route("openai", "responses-only").unwrap();
+        assert_eq!(r2.kind, ProviderKind::OpenAiResponses);
+        assert_eq!(r2.base_url, "https://opencode.ai/inference/openai/v1");
     }
 }

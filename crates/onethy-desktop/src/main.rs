@@ -6,9 +6,14 @@ use serde_json::{json, Value};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::Manager;
+
 struct DesktopState {
     server_url: String,
     engine: Arc<OnethyEngine>,
+    pending_deep_link: std::sync::Mutex<Option<String>>,
 }
 
 #[tauri::command]
@@ -186,8 +191,29 @@ async fn browser_status(state: tauri::State<'_, DesktopState>) -> Result<Value, 
     serde_json::to_value(status).map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn send_notification(title: String, body: String) -> bool {
+    onethy_core::v2_engine::send_native_notification_v2(&title, &body)
+}
+
+#[tauri::command]
+fn register_deep_link() -> bool {
+    onethy_core::v2_engine::register_deep_link_v2(None)
+}
+
+#[tauri::command]
+fn take_pending_deep_link(state: tauri::State<'_, DesktopState>) -> Option<String> {
+    state.pending_deep_link.lock().ok()?.take()
+}
+
+#[tauri::command]
+async fn download_update() -> Result<Value, String> {
+    onethy_core::v2_engine::download_github_update_v2().await
+}
+
 fn main() {
     onethy_core::logging::init_logging("desktop");
+    let initial_deep_link = std::env::args().find(|a| a.starts_with("onethycode://"));
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -213,6 +239,77 @@ fn main() {
         .manage(DesktopState {
             server_url,
             engine,
+            pending_deep_link: std::sync::Mutex::new(initial_deep_link),
+        })
+        .setup(|app| {
+            let _ = onethy_core::v2_engine::register_deep_link_v2(None);
+
+            let open_item = MenuItem::with_id(app, "open", "Abrir OnethyCode", true, None::<&str>)?;
+            let updates_item =
+                MenuItem::with_id(app, "updates", "Verificar atualizacoes", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Sair", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open_item, &updates_item, &quit_item])?;
+
+            let mut tray_builder = TrayIconBuilder::new()
+                .menu(&menu)
+                .tooltip("OnethyCode")
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "open" => {
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.unminimize();
+                            let _ = window.set_focus();
+                        }
+                    }
+                    "updates" => {
+                        tauri::async_runtime::spawn(async {
+                            let info = onethy_core::v2_engine::check_github_updates_v2().await;
+                            let avail = info
+                                .get("updateAvailable")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            if avail {
+                                let latest = info
+                                    .get("latest")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                let _ = onethy_core::v2_engine::send_native_notification_v2(
+                                    "OnethyCode",
+                                    &format!("Nova versao disponivel: v{latest}"),
+                                );
+                            } else {
+                                let _ = onethy_core::v2_engine::send_native_notification_v2(
+                                    "OnethyCode",
+                                    "Voce ja esta na versao mais recente.",
+                                );
+                            }
+                        });
+                    }
+                    "quit" => {
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        if let Some(window) = tray.app_handle().get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.unminimize();
+                            let _ = window.set_focus();
+                        }
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            let _ = tray_builder.build(app)?;
+            Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             get_server_url,
@@ -228,7 +325,11 @@ fn main() {
             ssh_connect,
             ssh_disconnect,
             check_updates,
+            download_update,
             browser_status,
+            send_notification,
+            register_deep_link,
+            take_pending_deep_link,
         ])
         .run(tauri::generate_context!())
         .expect("error while running OnethyCode Tauri application");

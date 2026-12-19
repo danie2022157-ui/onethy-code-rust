@@ -784,6 +784,36 @@ mod tests {
             .as_str()
             .is_some_and(|p| p.contains("does_not_exist_12345.txt")));
 
+        let usage: Value = client
+            .get(format!("{base}/api/experimental/usage/limits"))
+            .send()
+            .await
+            .expect("usage limits")
+            .json()
+            .await
+            .expect("usage limits json");
+        assert!(usage["data"]["tokens"].is_object());
+        assert!(usage["data"]["sessions"].is_number());
+
+        let refs: Value = client
+            .get(format!("{base}/api/reference"))
+            .send()
+            .await
+            .expect("reference list")
+            .json()
+            .await
+            .expect("reference json");
+        assert!(refs["data"].as_array().is_some_and(|a| !a.is_empty()));
+
+        let bg_404 = client
+            .post(format!("{base}/api/session/ses_missing_bg/background"))
+            .send()
+            .await
+            .expect("bg 404");
+        assert_eq!(bg_404.status(), reqwest::StatusCode::NOT_FOUND);
+        let bg_404_body: Value = bg_404.json().await.expect("bg 404 json");
+        assert_eq!(bg_404_body["_tag"], "SessionNotFoundError");
+
         let providers: Value = client.get(format!("{base}/api/provider")).send().await.unwrap().json().await.unwrap();
         assert!(providers["data"].as_array().unwrap().iter().any(|p| p["id"] == "opencode"));
 
@@ -907,7 +937,9 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert!(usage_limits["data"].is_null(), "expected usage limits null: {usage_limits}");
+        assert!(usage_limits["data"]["tokens"].is_object(), "expected usage limits tokens object: {usage_limits}");
+        assert!(usage_limits["data"]["sessions"].as_u64().is_some_and(|n| n >= 1), "expected usage limits sessions >= 1: {usage_limits}");
+        assert!(usage_limits["data"]["limits"].is_array(), "expected usage limits array: {usage_limits}");
 
         let session_stats: Value = client
             .get(format!("{base}/api/experimental/session/stats"))

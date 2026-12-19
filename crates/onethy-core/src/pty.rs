@@ -296,6 +296,23 @@ impl PtyManager {
         let _ = stdin.flush().await;
         Ok(())
     }
+
+    pub async fn shutdown_all(&self) -> usize {
+        let procs: Vec<Arc<PtyProcess>> = {
+            let mut guard = self.sessions.write().expect("pty lock");
+            let items = guard.values().cloned().collect();
+            guard.clear();
+            items
+        };
+        self.tickets.write().expect("ticket lock").clear();
+        let count = procs.len();
+        for proc in procs {
+            proc.running.store(false, Ordering::Relaxed);
+            let mut child = proc.child.lock().await;
+            let _ = child.kill().await;
+        }
+        count
+    }
 }
 
 fn to_info(p: &PtyProcess) -> PtyInfoV2 {
