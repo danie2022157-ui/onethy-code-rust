@@ -1352,6 +1352,70 @@ mod tests {
             .unwrap();
         assert_eq!(get_child.status(), reqwest::StatusCode::NOT_FOUND);
 
+        // Integration connect (API Key returns 204 & Connection.Info shape) + OAuth schema
+        let connect_key_resp = client
+            .post(format!("{base}/api/integration/openrouter/connect/key"))
+            .json(&json!({ "key": "sk-or-test-12345", "label": "Test Key" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(connect_key_resp.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let openrouter_int: Value = client
+            .get(format!("{base}/api/integration/openrouter"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let conns = openrouter_int["data"]["connections"].as_array().unwrap();
+        let test_conn = conns
+            .iter()
+            .find(|c| c["type"] == "credential" && c["method"] == "key" && c["label"] == "Test Key")
+            .expect("saved credential connection in protocol shape");
+        let test_cred_id = test_conn["id"].as_str().unwrap().to_string();
+        let del_cred = client
+            .delete(format!("{base}/api/credential/{test_cred_id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_cred.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let oauth_start_resp = client
+            .post(format!("{base}/api/integration/openrouter/connect/oauth"))
+            .json(&json!({ "methodID": "oauth" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(oauth_start_resp.status(), reqwest::StatusCode::OK);
+        let oauth_start: Value = oauth_start_resp.json().await.unwrap();
+        let attempt_id = oauth_start["data"]["attemptID"].as_str().unwrap().to_string();
+        assert_eq!(oauth_start["data"]["mode"], "auto");
+        assert!(oauth_start["data"]["url"].as_str().unwrap().contains("openrouter.ai/auth"));
+        assert!(oauth_start["data"]["instructions"].is_string());
+        assert!(oauth_start["data"]["time"]["created"].is_u64());
+        assert!(oauth_start["data"]["time"]["expires"].is_u64());
+
+        let oauth_status: Value = client
+            .get(format!("{base}/api/integration/openrouter/connect/oauth/{attempt_id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(oauth_status["data"]["status"], "pending");
+        assert!(oauth_status["data"]["time"]["created"].is_u64());
+        assert!(oauth_status["data"]["time"]["expires"].is_u64());
+
+        let oauth_cancel = client
+            .delete(format!("{base}/api/integration/openrouter/connect/oauth/{attempt_id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(oauth_cancel.status(), reqwest::StatusCode::NO_CONTENT);
+
         handle.abort();
         let _ = fs::remove_dir_all(root);
     }

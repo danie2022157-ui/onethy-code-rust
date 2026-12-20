@@ -57,7 +57,7 @@ pub fn v2_router() -> Router<AppState> {
         )
         .route(
             "/api/integration/:id/connect/oauth/:attempt_id/complete",
-            post(integration_oauth_status),
+            post(integration_oauth_complete),
         )
         .route("/api/credential", get(credential_list).post(credential_create))
         .route("/api/credential/:id", patch(credential_update).delete(credential_delete))
@@ -820,11 +820,8 @@ async fn integration_get(
 async fn integration_connect_key(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    headers: HeaderMap,
-    RawQuery(q): RawQuery,
     Json(body): Json<Value>,
-) -> Result<impl IntoResponse, ApiError> {
-    let dir = extract_directory(&headers, q.as_deref());
+) -> Result<Response, ApiError> {
     let key = body
         .get("key")
         .or_else(|| body.get("apiKey"))
@@ -834,9 +831,17 @@ async fn integration_connect_key(
         .unwrap_or_default()
         .trim()
         .to_string();
+    if key.is_empty() {
+        return Ok(tagged_error(
+            StatusCode::BAD_REQUEST,
+            "InvalidRequestError",
+            &[],
+            "A chave de API é obrigatória",
+        ));
+    }
     let label = body.get("label").and_then(Value::as_str).map(ToString::to_string);
-    let entry = state.engine.connect_integration_key(&id, key, label)?;
-    Ok(loc_env(&dir, entry))
+    state.engine.connect_integration_key(&id, key, label)?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 async fn credential_list(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
@@ -873,6 +878,7 @@ async fn credential_update(
     if !ok {
         return Ok(StatusCode::NOT_FOUND);
     }
+    state.engine.emit_v2("integration.updated", None, json!({}));
     state.engine.emit_v2("credential.updated", None, json!({}));
     Ok(StatusCode::NO_CONTENT)
 }
@@ -885,6 +891,7 @@ async fn credential_activate(
     if !ok {
         return Ok(StatusCode::NOT_FOUND);
     }
+    state.engine.emit_v2("integration.updated", None, json!({}));
     state.engine.emit_v2("credential.updated", None, json!({}));
     state.engine.emit_v2("provider.updated", None, json!({}));
     state.engine.emit_v2("model.updated", None, json!({}));
@@ -896,6 +903,7 @@ async fn credential_delete(
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let _ = state.engine.store.delete_credential(&id)?;
+    state.engine.emit_v2("integration.updated", None, json!({}));
     state.engine.emit_v2("credential.updated", None, json!({}));
     state.engine.emit_v2("provider.updated", None, json!({}));
     state.engine.emit_v2("model.updated", None, json!({}));
@@ -2022,7 +2030,30 @@ async fn integration_oauth_start(
         .await
     {
         Ok(val) => loc_env(&dir, val).into_response(),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+        Err(err) => tagged_error(StatusCode::BAD_REQUEST, "InvalidRequestError", &[], err),
+    }
+}
+
+async fn integration_oauth_complete(
+    State(state): State<AppState>,
+    Path((id, attempt_id)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let code = body
+        .and_then(|Json(v)| v.get("code").and_then(Value::as_str).map(ToString::to_string));
+    match state
+        .engine
+        .oauth()
+        .complete_manual(std::sync::Arc::clone(&state.engine), &attempt_id, code)
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) if err == "not_found" => tagged_error(
+            StatusCode::NOT_FOUND,
+            "IntegrationAttemptNotFoundError",
+            &[("integrationID", &id), ("attemptID", &attempt_id)],
+            format!("OAuth attempt not found: {attempt_id}"),
+        ),
+        Err(err) => tagged_error(StatusCode::BAD_REQUEST, "InvalidRequestError", &[], err),
     }
 }
 

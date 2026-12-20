@@ -1,7 +1,7 @@
 use chrono::NaiveDate;
 use onethy_protocol::v2::{
-    IntegrationConnectionInfo, IntegrationInfo, ModelCapabilities, ModelCostCache, ModelCostTier,
-    ModelInfoV2, ModelLimit, ModelRef, ModelTime, ProviderInfoV2,
+    CredentialEntry, IntegrationConnectionInfo, IntegrationInfo, ModelCapabilities, ModelCostCache,
+    ModelCostTier, ModelInfoV2, ModelLimit, ModelRef, ModelTime, ProviderInfoV2,
 };
 use onethy_protocol::{ProviderConfig, ProviderKind};
 use serde::Deserialize;
@@ -510,54 +510,78 @@ impl ModelsCatalog {
 
     pub fn list_integrations(
         &self,
-        saved_keys: &HashMap<String, String>,
+        credentials: &[CredentialEntry],
     ) -> Vec<IntegrationInfo> {
         self.providers
             .iter()
             .map(|(id, rec)| {
                 let mut methods = vec![json!({
-                    "id": "key",
                     "type": "key",
                     "label": "API Key"
                 })];
                 if !rec.env_vars.is_empty() {
                     methods.push(json!({
-                        "id": "env",
                         "type": "env",
-                        "label": "Environment variable",
-                        "vars": rec.env_vars
+                        "names": rec.env_vars
                     }));
                 }
-                if matches!(
-                    id.as_str(),
-                    "openrouter" | "opencode" | "github-copilot" | "google" | "openai" | "gitlab"
-                ) {
+                let oauth_label = match id.as_str() {
+                    "openrouter" => Some("OpenRouter OAuth"),
+                    "opencode" => Some("OpenCode Console"),
+                    "github-copilot" => Some("GitHub Copilot"),
+                    "openai" => Some("ChatGPT / OpenAI"),
+                    "gitlab" => Some("GitLab OAuth"),
+                    "google"
+                        if std::env::var("GOOGLE_OAUTH_CLIENT_ID")
+                            .is_ok_and(|v| !v.trim().is_empty()) =>
+                    {
+                        Some("Google OAuth")
+                    }
+                    _ => None,
+                };
+                if let Some(label) = oauth_label {
                     methods.push(json!({
                         "id": "oauth",
                         "type": "oauth",
-                        "label": "OAuth Login"
+                        "label": label
                     }));
                 }
 
-                let mut connections = Vec::new();
-                if saved_keys.get(id).is_some_and(|v| !v.trim().is_empty()) {
-                    connections.push(IntegrationConnectionInfo {
-                        id: format!("cred_{id}"),
-                        label: Some("Saved key".to_string()),
-                        kind: "key".to_string(),
-                        active: true,
-                    });
-                } else if rec
-                    .env_vars
+                let mut connections: Vec<IntegrationConnectionInfo> = credentials
                     .iter()
-                    .any(|e| std::env::var(e).is_ok_and(|v| !v.trim().is_empty()))
-                {
-                    connections.push(IntegrationConnectionInfo {
-                        id: format!("env_{id}"),
-                        label: Some("Environment".to_string()),
-                        kind: "env".to_string(),
-                        active: true,
-                    });
+                    .filter(|c| c.integration_id == *id)
+                    .map(|c| {
+                        let is_oauth = c.value.get("method").and_then(Value::as_str) == Some("oauth")
+                            || c.value.get("type").and_then(Value::as_str) == Some("oauth");
+                        let method = if is_oauth { "oauth" } else { "key" };
+                        IntegrationConnectionInfo::Credential {
+                            id: c.id.clone(),
+                            label: c
+                                .label
+                                .clone()
+                                .filter(|l| !l.trim().is_empty())
+                                .unwrap_or_else(|| {
+                                    if is_oauth {
+                                        "OAuth".to_string()
+                                    } else {
+                                        "API Key".to_string()
+                                    }
+                                }),
+                            method: method.to_string(),
+                        }
+                    })
+                    .collect();
+
+                if connections.is_empty() {
+                    if let Some(env_name) = rec
+                        .env_vars
+                        .iter()
+                        .find(|e| std::env::var(e).is_ok_and(|v| !v.trim().is_empty()))
+                    {
+                        connections.push(IntegrationConnectionInfo::Env {
+                            name: env_name.clone(),
+                        });
+                    }
                 }
 
                 IntegrationInfo {

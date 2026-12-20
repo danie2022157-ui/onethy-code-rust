@@ -3,41 +3,81 @@ use base64::Engine;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+const DEFAULT_OAUTH_TIMEOUT_SECS: u64 = 300;
+const OPENAI_DEFAULT_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+const GITLAB_DEFAULT_CLIENT_ID: &str =
+    "fd180700a8f9c5d5557aca231632dd0611a1135a3bb510a741d5a988a3394fa7";
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
 
 #[derive(Debug, Clone)]
 pub struct OAuthAttempt {
     pub id: String,
     pub integration_id: String,
     pub status: String,
-    pub user_code: String,
+    pub mode: String,
+    pub instructions: String,
     pub verification_uri: String,
-    pub interval_secs: u64,
-    pub expires_in: u64,
+    pub created_ms: u64,
+    pub expires_ms: u64,
     pub error: Option<String>,
 }
 
 impl OAuthAttempt {
-    pub fn to_json(&self) -> Value {
+    pub fn to_attempt_json(&self) -> Value {
         json!({
-            "id": self.id,
             "attemptID": self.id,
-            "integrationID": self.integration_id,
-            "status": self.status,
-            "userCode": self.user_code,
-            "verificationUri": self.verification_uri,
-            "verificationUriComplete": self.verification_uri,
-            "interval": self.interval_secs,
-            "expiresIn": self.expires_in,
-            "error": self.error
+            "url": self.verification_uri,
+            "instructions": self.instructions,
+            "mode": self.mode,
+            "time": {
+                "created": self.created_ms,
+                "expires": self.expires_ms
+            }
         })
+    }
+
+    pub fn to_status_json(&self) -> Value {
+        let time = json!({
+            "created": self.created_ms,
+            "expires": self.expires_ms
+        });
+        match self.status.as_str() {
+            "pending" => json!({
+                "status": "pending",
+                "time": time
+            }),
+            "complete" => json!({
+                "status": "complete",
+                "time": time
+            }),
+            "expired" => json!({
+                "status": "expired",
+                "time": time
+            }),
+            _ => json!({
+                "status": "failed",
+                "message": self.error.clone().unwrap_or_else(|| "Autorização falhou".to_string()),
+                "time": time
+            }),
+        }
     }
 }
 
 pub struct OAuthManager {
     attempts: Arc<RwLock<HashMap<String, OAuthAttempt>>>,
+    cancel_senders: Arc<RwLock<HashMap<String, watch::Sender<bool>>>>,
 }
 
 impl Default for OAuthManager {
@@ -50,6 +90,7 @@ impl OAuthManager {
     pub fn new() -> Self {
         Self {
             attempts: Arc::new(RwLock::new(HashMap::new())),
+            cancel_senders: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -58,17 +99,68 @@ impl OAuthManager {
             .read()
             .ok()?
             .get(attempt_id)
-            .map(OAuthAttempt::to_json)
+            .map(OAuthAttempt::to_status_json)
     }
 
     pub fn cancel(&self, attempt_id: &str) -> bool {
-        if let Ok(mut guard) = self.attempts.write() {
+        let updated = if let Ok(mut guard) = self.attempts.write() {
             if let Some(a) = guard.get_mut(attempt_id) {
-                a.status = "cancelled".to_string();
-                return true;
+                if a.status == "pending" {
+                    a.status = "cancelled".to_string();
+                    a.error = Some("Autorização cancelada".to_string());
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if let Ok(mut senders) = self.cancel_senders.write() {
+            if let Some(tx) = senders.remove(attempt_id) {
+                let _ = tx.send(true);
             }
         }
-        false
+        updated
+    }
+
+    pub fn complete_manual(
+        &self,
+        engine: Arc<OnethyEngine>,
+        attempt_id: &str,
+        code: Option<String>,
+    ) -> Result<(), String> {
+        let (integration_id, status) = {
+            let guard = self.attempts.read().map_err(|_| "oauth lock poisoned".to_string())?;
+            let attempt = guard
+                .get(attempt_id)
+                .ok_or_else(|| "not_found".to_string())?;
+            (attempt.integration_id.clone(), attempt.status.clone())
+        };
+
+        if status == "complete" {
+            return Ok(());
+        }
+
+        if let Some(secret) = code.map(|c| c.trim().to_string()).filter(|c| !c.is_empty()) {
+            engine
+                .connect_integration_secret(
+                    &integration_id,
+                    secret,
+                    Some("OAuth".to_string()),
+                    "oauth",
+                )
+                .map_err(|e| e.to_string())?;
+            mark_attempt(&self.attempts, attempt_id, "complete", None);
+            if let Ok(mut senders) = self.cancel_senders.write() {
+                if let Some(tx) = senders.remove(attempt_id) {
+                    let _ = tx.send(true);
+                }
+            }
+            return Ok(());
+        }
+
+        Err("Aguardando conclusão da autorização no navegador.".to_string())
     }
 
     pub async fn start_device_flow(
@@ -76,16 +168,18 @@ impl OAuthManager {
         engine: Arc<OnethyEngine>,
         integration_id: &str,
     ) -> Result<Value, String> {
-        let (code_url, token_url, client_id) = match integration_id {
+        let (code_url, token_url, client_id, payload) = match integration_id {
             "opencode" => (
-                "https://opencode.ai/auth/device/code",
-                "https://opencode.ai/auth/device/token",
+                "https://opencode.ai/console/auth/device/code",
+                "https://opencode.ai/console/auth/device/token",
                 "opencode-cli",
+                json!({ "client_id": "opencode-cli", "supports_org_scope": true }),
             ),
             "github-copilot" => (
                 "https://github.com/login/device/code",
                 "https://github.com/login/oauth/access_token",
                 "Iv1.b507a08c87ecfe98",
+                json!({ "client_id": "Iv1.b507a08c87ecfe98", "scope": "read:user" }),
             ),
             "openrouter" | "google" | "antigravity" | "openai" | "chatgpt" | "gitlab" => {
                 return self.start_pkce_loopback(engine, integration_id).await;
@@ -105,7 +199,7 @@ impl OAuthManager {
         let resp = client
             .post(code_url)
             .header("Accept", "application/json")
-            .json(&json!({ "client_id": client_id, "scope": "read:user" }))
+            .json(&payload)
             .send()
             .await
             .map_err(|e| e.to_string())?;
@@ -124,33 +218,47 @@ impl OAuthManager {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let verification_uri = body
+        let raw_uri = body
             .get("verification_uri_complete")
             .or_else(|| body.get("verification_uri"))
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+            .unwrap_or("");
+        let verification_uri = if integration_id == "opencode" && raw_uri.starts_with('/') {
+            format!("https://opencode.ai/console{raw_uri}")
+        } else {
+            raw_uri.to_string()
+        };
         let interval_secs = body.get("interval").and_then(Value::as_u64).unwrap_or(5).max(3);
         let expires_in = body.get("expires_in").and_then(Value::as_u64).unwrap_or(600);
 
+        let created_ms = now_ms();
+        let expires_ms = created_ms + expires_in.saturating_mul(1000);
         let attempt_id = format!("oauth_{}", uuid::Uuid::new_v4().simple());
         let attempt = OAuthAttempt {
             id: attempt_id.clone(),
             integration_id: integration_id.to_string(),
             status: "pending".to_string(),
-            user_code,
+            mode: "auto".to_string(),
+            instructions: format!("Enter code: {user_code}"),
             verification_uri,
-            interval_secs,
-            expires_in,
+            created_ms,
+            expires_ms,
             error: None,
         };
-        let initial_json = attempt.to_json();
+        let initial_json = attempt.to_attempt_json();
         self.attempts
             .write()
             .expect("oauth lock")
             .insert(attempt_id.clone(), attempt);
 
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        self.cancel_senders
+            .write()
+            .expect("oauth cancel lock")
+            .insert(attempt_id.clone(), cancel_tx);
+
         let attempts_map = Arc::clone(&self.attempts);
+        let cancel_map = Arc::clone(&self.cancel_senders);
         let iid = integration_id.to_string();
         let aid = attempt_id.clone();
         let cid = client_id.to_string();
@@ -159,14 +267,22 @@ impl OAuthManager {
         tokio::spawn(async move {
             let max_polls = (expires_in / interval_secs).max(1);
             for _ in 0..max_polls {
-                tokio::time::sleep(Duration::from_secs(interval_secs)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(interval_secs)) => {}
+                    _ = cancel_rx.changed() => {
+                        break;
+                    }
+                }
+                if *cancel_rx.borrow() {
+                    break;
+                }
                 let still_pending = attempts_map
                     .read()
                     .ok()
                     .and_then(|g| g.get(&aid).map(|a| a.status == "pending"))
                     .unwrap_or(false);
                 if !still_pending {
-                    return;
+                    break;
                 }
 
                 let Ok(res) = client
@@ -186,36 +302,30 @@ impl OAuthManager {
                     continue;
                 };
                 if let Some(token) = val.get("access_token").and_then(Value::as_str) {
-                    let _ = engine.connect_integration_key(
+                    let _ = engine.connect_integration_secret(
                         &iid,
                         token.to_string(),
-                        Some("OAuth Device".to_string()),
+                        Some("OAuth".to_string()),
+                        "oauth",
                     );
-                    if let Ok(mut g) = attempts_map.write() {
-                        if let Some(a) = g.get_mut(&aid) {
-                            a.status = "completed".to_string();
-                        }
-                    }
-                    return;
+                    mark_attempt(&attempts_map, &aid, "complete", None);
+                    break;
                 }
                 if let Some(err) = val.get("error").and_then(Value::as_str) {
                     if err != "authorization_pending" && err != "slow_down" {
-                        if let Ok(mut g) = attempts_map.write() {
-                            if let Some(a) = g.get_mut(&aid) {
-                                a.status = "failed".to_string();
-                                a.error = Some(err.to_string());
-                            }
-                        }
-                        return;
+                        let desc = val
+                            .get("error_description")
+                            .and_then(Value::as_str)
+                            .unwrap_or(err)
+                            .to_string();
+                        mark_attempt(&attempts_map, &aid, "failed", Some(desc));
+                        break;
                     }
                 }
             }
-            if let Ok(mut g) = attempts_map.write() {
-                if let Some(a) = g.get_mut(&aid) {
-                    if a.status == "pending" {
-                        a.status = "expired".to_string();
-                    }
-                }
+            mark_attempt(&attempts_map, &aid, "expired", None);
+            if let Ok(mut senders) = cancel_map.write() {
+                senders.remove(&aid);
             }
         });
 
@@ -227,14 +337,6 @@ impl OAuthManager {
         engine: Arc<OnethyEngine>,
         integration_id: &str,
     ) -> Result<Value, String> {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|e| format!("failed to bind OAuth loopback listener: {e}"))?;
-        let port = listener
-            .local_addr()
-            .map_err(|e| e.to_string())?
-            .port();
-        let callback_url = format!("http://127.0.0.1:{port}/callback");
         let verifier = format!(
             "{}{}",
             uuid::Uuid::new_v4().simple(),
@@ -243,45 +345,52 @@ impl OAuthManager {
         let challenge = pkce_challenge_s256(&verifier);
         let state = uuid::Uuid::new_v4().simple().to_string();
 
-        let (verification_uri, target_integration, token_url, client_id, is_openrouter) =
+        let (listener, callback_path, callback_url, verification_uri, target_integration, token_url, client_id, is_openrouter) =
             match integration_id {
-                "openrouter" => (
-                    format!(
-                        "https://openrouter.ai/auth?callback_url={}&code_challenge={challenge}&code_challenge_method=S256",
-                        url_encode_minimal(&callback_url)
-                    ),
-                    "openrouter",
-                    "https://openrouter.ai/api/v1/auth/keys".to_string(),
-                    String::new(),
-                    true,
-                ),
-                "google" | "antigravity" => {
-                    let cid = std::env::var("GOOGLE_OAUTH_CLIENT_ID")
-                        .unwrap_or_else(|_| "onethycode-desktop".to_string());
+                "openrouter" => {
+                    let listener = TcpListener::bind("127.0.0.1:0")
+                        .await
+                        .map_err(|e| format!("Falha ao abrir porta local OAuth: {e}"))?;
+                    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+                    let cb = format!("http://127.0.0.1:{port}/callback");
                     let uri = format!(
-                        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&code_challenge={challenge}&code_challenge_method=S256&state={state}",
-                        url_encode_minimal(&cid),
-                        url_encode_minimal(&callback_url),
-                        url_encode_minimal("openid email profile"),
+                        "https://openrouter.ai/auth?callback_url={}&code_challenge={challenge}&code_challenge_method=S256",
+                        url_encode_minimal(&cb)
                     );
                     (
+                        listener,
+                        "/callback",
+                        cb,
                         uri,
-                        integration_id,
-                        "https://oauth2.googleapis.com/token".to_string(),
-                        cid,
-                        false,
+                        "openrouter",
+                        "https://openrouter.ai/api/v1/auth/keys".to_string(),
+                        String::new(),
+                        true,
                     )
                 }
                 "openai" | "chatgpt" => {
+                    let listener = match TcpListener::bind("127.0.0.1:1455").await {
+                        Ok(l) => l,
+                        Err(_) => TcpListener::bind("127.0.0.1:1457").await.map_err(|_| {
+                            "O login OAuth da OpenAI precisa da porta local 1455 ou 1457 livre. Feche outros processos usando essas portas ou conecte via API Key.".to_string()
+                        })?,
+                    };
+                    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+                    let cb = format!("http://localhost:{port}/auth/callback");
                     let cid = std::env::var("OPENAI_OAUTH_CLIENT_ID")
-                        .unwrap_or_else(|_| "app_EMoamEEZ73f0CkXaXp7hrann".to_string());
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())
+                        .unwrap_or_else(|| OPENAI_DEFAULT_CLIENT_ID.to_string());
                     let uri = format!(
-                        "https://auth.openai.com/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&code_challenge={challenge}&code_challenge_method=S256&state={state}",
+                        "https://auth.openai.com/oauth/authorize?response_type=code&client_id={}&redirect_uri={}&scope={}&code_challenge={challenge}&code_challenge_method=S256&id_token_add_organizations=true&codex_cli_simplified_flow=true&state={state}&originator=opencode",
                         url_encode_minimal(&cid),
-                        url_encode_minimal(&callback_url),
+                        url_encode_minimal(&cb),
                         url_encode_minimal("openid profile email offline_access"),
                     );
                     (
+                        listener,
+                        "/auth/callback",
+                        cb,
                         uri,
                         integration_id,
                         "https://auth.openai.com/oauth/token".to_string(),
@@ -290,14 +399,23 @@ impl OAuthManager {
                     )
                 }
                 "gitlab" => {
+                    let listener = TcpListener::bind("127.0.0.1:8080").await.map_err(|_| {
+                        "O login OAuth do GitLab precisa da porta local 8080 livre. Feche outros processos usando essa porta ou conecte via API Key.".to_string()
+                    })?;
+                    let cb = "http://127.0.0.1:8080/callback".to_string();
                     let cid = std::env::var("GITLAB_OAUTH_CLIENT_ID")
-                        .unwrap_or_else(|_| "onethycode-desktop".to_string());
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())
+                        .unwrap_or_else(|| GITLAB_DEFAULT_CLIENT_ID.to_string());
                     let uri = format!(
                         "https://gitlab.com/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope=api&code_challenge={challenge}&code_challenge_method=S256&state={state}",
                         url_encode_minimal(&cid),
-                        url_encode_minimal(&callback_url),
+                        url_encode_minimal(&cb),
                     );
                     (
+                        listener,
+                        "/callback",
+                        cb,
                         uri,
                         "gitlab",
                         "https://gitlab.com/oauth/token".to_string(),
@@ -305,127 +423,258 @@ impl OAuthManager {
                         false,
                     )
                 }
+                "google" | "antigravity" => {
+                    let cid = std::env::var("GOOGLE_OAUTH_CLIENT_ID")
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())
+                        .ok_or_else(|| {
+                            "Login OAuth do Google exige a variável GOOGLE_OAUTH_CLIENT_ID configurada. Use a opção Chave de API (API Key) para conectar o Gemini agora.".to_string()
+                        })?;
+                    let listener = TcpListener::bind("127.0.0.1:0")
+                        .await
+                        .map_err(|e| format!("Falha ao abrir porta local OAuth: {e}"))?;
+                    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+                    let cb = format!("http://127.0.0.1:{port}/callback");
+                    let uri = format!(
+                        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&code_challenge={challenge}&code_challenge_method=S256&state={state}",
+                        url_encode_minimal(&cid),
+                        url_encode_minimal(&cb),
+                        url_encode_minimal("openid email profile"),
+                    );
+                    (
+                        listener,
+                        "/callback",
+                        cb,
+                        uri,
+                        integration_id,
+                        "https://oauth2.googleapis.com/token".to_string(),
+                        cid,
+                        false,
+                    )
+                }
                 other => return Err(format!("Unsupported PKCE integration `{other}`")),
             };
 
+        let created_ms = now_ms();
+        let expires_ms = created_ms + DEFAULT_OAUTH_TIMEOUT_SECS * 1000;
         let attempt_id = format!("oauth_{}", uuid::Uuid::new_v4().simple());
         let attempt = OAuthAttempt {
             id: attempt_id.clone(),
             integration_id: target_integration.to_string(),
             status: "pending".to_string(),
-            user_code: String::new(),
+            mode: "auto".to_string(),
+            instructions:
+                "Conclua a autorização no navegador. Esta janela será atualizada automaticamente."
+                    .to_string(),
             verification_uri,
-            interval_secs: 2,
-            expires_in: 300,
+            created_ms,
+            expires_ms,
             error: None,
         };
-        let initial_json = attempt.to_json();
+        let initial_json = attempt.to_attempt_json();
         self.attempts
             .write()
             .expect("oauth lock")
             .insert(attempt_id.clone(), attempt);
 
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        self.cancel_senders
+            .write()
+            .expect("oauth cancel lock")
+            .insert(attempt_id.clone(), cancel_tx);
+
         let attempts_map = Arc::clone(&self.attempts);
+        let cancel_map = Arc::clone(&self.cancel_senders);
         let aid = attempt_id.clone();
         let iid = target_integration.to_string();
 
         tokio::spawn(async move {
-            let accept_res = tokio::time::timeout(Duration::from_secs(300), listener.accept()).await;
-            let Ok(Ok((mut socket, _))) = accept_res else {
-                mark_attempt(&attempts_map, &aid, "expired", Some("Tempo esgotado aguardando callback OAuth".to_string()));
-                return;
-            };
-            let mut buf = [0u8; 4096];
-            let n = socket.read(&mut buf).await.unwrap_or(0);
-            let req_text = String::from_utf8_lossy(&buf[..n]);
-            let first_line = req_text.lines().next().unwrap_or("");
-            let path = first_line.split_whitespace().nth(1).unwrap_or("");
-            let query = path.split_once('?').map(|(_, q)| q).unwrap_or("");
-            let mut code: Option<String> = None;
-            let mut ret_state: Option<String> = None;
-            for pair in query.split('&') {
-                if let Some((k, v)) = pair.split_once('=') {
-                    if k == "code" {
-                        code = Some(url_decode_minimal(v));
-                    } else if k == "state" {
-                        ret_state = Some(url_decode_minimal(v));
+            let deadline = Instant::now() + Duration::from_secs(DEFAULT_OAUTH_TIMEOUT_SECS);
+            let mut received: Option<(tokio::net::TcpStream, String)> = None;
+
+            loop {
+                let accept_res = tokio::select! {
+                    res = listener.accept() => res,
+                    _ = tokio::time::sleep_until(deadline) => {
+                        mark_attempt(
+                            &attempts_map,
+                            &aid,
+                            "expired",
+                            Some("Tempo esgotado aguardando callback OAuth".to_string()),
+                        );
+                        break;
+                    }
+                    _ = cancel_rx.changed() => {
+                        break;
+                    }
+                };
+                let Ok((mut socket, _)) = accept_res else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_text.lines().next().unwrap_or("");
+                let full_path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let (route_path, query) = full_path
+                    .split_once('?')
+                    .unwrap_or((full_path, ""));
+
+                if route_path != callback_path {
+                    let not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = socket.write_all(not_found.as_bytes()).await;
+                    continue;
+                }
+
+                received = Some((socket, query.to_string()));
+                break;
+            }
+
+            if let Some((mut socket, query)) = received {
+                let mut code: Option<String> = None;
+                let mut ret_state: Option<String> = None;
+                let mut oauth_error: Option<String> = None;
+                let mut oauth_error_desc: Option<String> = None;
+
+                for pair in query.split('&') {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        match k {
+                            "code" => code = Some(url_decode_minimal(v)),
+                            "state" => ret_state = Some(url_decode_minimal(v)),
+                            "error" => oauth_error = Some(url_decode_minimal(v)),
+                            "error_description" => oauth_error_desc = Some(url_decode_minimal(v)),
+                            _ => {}
+                        }
+                    }
+                }
+
+                if let Some(err) = oauth_error {
+                    let msg = oauth_error_desc.unwrap_or(err);
+                    let html = format!(
+                        "<html><body style='font-family:sans-serif;background:#02050c;color:#f8fafc;padding:40px;text-align:center'><h2>Falha na autenticação</h2><p>{msg}</p></body></html>"
+                    );
+                    let http_resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                        html.len()
+                    );
+                    let _ = socket.write_all(http_resp.as_bytes()).await;
+                    mark_attempt(&attempts_map, &aid, "failed", Some(msg));
+                } else {
+                    let html = if is_openrouter {
+                        "<html><body style='font-family:sans-serif;background:#02050c;color:#f8fafc;padding:40px;text-align:center'><h2>Autenticação OpenRouter concluída!</h2><p>Você pode fechar esta aba e voltar para o OnethyCode.</p></body></html>"
+                    } else {
+                        "<html><body style='font-family:sans-serif;background:#02050c;color:#f8fafc;padding:40px;text-align:center'><h2>Autenticação concluída!</h2><p>Você pode fechar esta aba e voltar para o OnethyCode.</p></body></html>"
+                    };
+                    let http_resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                        html.len()
+                    );
+                    let _ = socket.write_all(http_resp.as_bytes()).await;
+
+                    let valid_code = code.filter(|c| !c.is_empty());
+                    if let Some(auth_code) = valid_code {
+                        if !is_openrouter && ret_state.as_deref() != Some(state.as_str()) {
+                            mark_attempt(
+                                &attempts_map,
+                                &aid,
+                                "failed",
+                                Some("Estado OAuth inválido".to_string()),
+                            );
+                        } else if let Ok(client) = reqwest::Client::builder()
+                            .timeout(Duration::from_secs(20))
+                            .build()
+                        {
+                            let token_res = if is_openrouter {
+                                client
+                                    .post(&token_url)
+                                    .json(&json!({
+                                        "code": auth_code,
+                                        "code_verifier": verifier,
+                                        "code_challenge_method": "S256"
+                                    }))
+                                    .send()
+                                    .await
+                            } else {
+                                client
+                                    .post(&token_url)
+                                    .form(&[
+                                        ("grant_type", "authorization_code"),
+                                        ("code", auth_code.as_str()),
+                                        ("redirect_uri", callback_url.as_str()),
+                                        ("client_id", client_id.as_str()),
+                                        ("code_verifier", verifier.as_str()),
+                                    ])
+                                    .send()
+                                    .await
+                            };
+
+                            match token_res {
+                                Ok(resp) => {
+                                    let status = resp.status();
+                                    let val: Value =
+                                        resp.json().await.unwrap_or_else(|_| json!({}));
+                                    if !status.is_success() {
+                                        mark_attempt(
+                                            &attempts_map,
+                                            &aid,
+                                            "failed",
+                                            Some(format!("HTTP {status}: {val}")),
+                                        );
+                                    } else {
+                                        let secret = if is_openrouter {
+                                            val.get("key").and_then(Value::as_str)
+                                        } else {
+                                            val.get("access_token").and_then(Value::as_str)
+                                        };
+                                        if let Some(secret) = secret.filter(|s| !s.is_empty()) {
+                                            let _ = engine.connect_integration_secret(
+                                                &iid,
+                                                secret.to_string(),
+                                                Some("OAuth".to_string()),
+                                                "oauth",
+                                            );
+                                            mark_attempt(&attempts_map, &aid, "complete", None);
+                                        } else {
+                                            mark_attempt(
+                                                &attempts_map,
+                                                &aid,
+                                                "failed",
+                                                Some("Resposta OAuth sem token/chave".to_string()),
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    mark_attempt(
+                                        &attempts_map,
+                                        &aid,
+                                        "failed",
+                                        Some(format!("Falha ao trocar código OAuth por token: {err}")),
+                                    );
+                                }
+                            }
+                        } else {
+                            mark_attempt(
+                                &attempts_map,
+                                &aid,
+                                "failed",
+                                Some("Falha ao criar cliente HTTP OAuth".to_string()),
+                            );
+                        }
+                    } else {
+                        mark_attempt(
+                            &attempts_map,
+                            &aid,
+                            "failed",
+                            Some("Callback OAuth sem parâmetro code".to_string()),
+                        );
                     }
                 }
             }
 
-            let html = if is_openrouter {
-                "<html><body style='font-family:sans-serif;background:#02050c;color:#f8fafc;padding:40px;text-align:center'><h2>Autenticação OpenRouter concluída!</h2><p>Você pode fechar esta aba e voltar para o OnethyCode.</p></body></html>"
-            } else {
-                "<html><body style='font-family:sans-serif;background:#02050c;color:#f8fafc;padding:40px;text-align:center'><h2>Autenticação concluída!</h2><p>Você pode fechar esta aba e voltar para o OnethyCode.</p></body></html>"
-            };
-            let http_resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
-                html.len()
-            );
-            let _ = socket.write_all(http_resp.as_bytes()).await;
-
-            let Some(auth_code) = code.filter(|c| !c.is_empty()) else {
-                mark_attempt(&attempts_map, &aid, "failed", Some("Callback OAuth sem parametro code".to_string()));
-                return;
-            };
-            if !is_openrouter && ret_state.as_deref() != Some(state.as_str()) {
-                mark_attempt(&attempts_map, &aid, "failed", Some("Estado OAuth invalido".to_string()));
-                return;
+            if let Ok(mut senders) = cancel_map.write() {
+                senders.remove(&aid);
             }
-
-            let client = match reqwest::Client::builder().timeout(Duration::from_secs(20)).build() {
-                Ok(c) => c,
-                Err(e) => {
-                    mark_attempt(&attempts_map, &aid, "failed", Some(e.to_string()));
-                    return;
-                }
-            };
-
-            let token_res = if is_openrouter {
-                client
-                    .post(&token_url)
-                    .json(&json!({
-                        "code": auth_code,
-                        "code_verifier": verifier,
-                        "code_challenge_method": "S256"
-                    }))
-                    .send()
-                    .await
-            } else {
-                client
-                    .post(&token_url)
-                    .form(&[
-                        ("grant_type", "authorization_code"),
-                        ("code", auth_code.as_str()),
-                        ("redirect_uri", callback_url.as_str()),
-                        ("client_id", client_id.as_str()),
-                        ("code_verifier", verifier.as_str()),
-                    ])
-                    .send()
-                    .await
-            };
-
-            let Ok(resp) = token_res else {
-                mark_attempt(&attempts_map, &aid, "failed", Some("Falha ao trocar codigo OAuth por token".to_string()));
-                return;
-            };
-            let status = resp.status();
-            let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-            if !status.is_success() {
-                mark_attempt(&attempts_map, &aid, "failed", Some(format!("HTTP {status}: {val}")));
-                return;
-            }
-            let secret = if is_openrouter {
-                val.get("key").and_then(Value::as_str)
-            } else {
-                val.get("access_token").and_then(Value::as_str)
-            };
-            let Some(secret) = secret.filter(|s| !s.is_empty()) else {
-                mark_attempt(&attempts_map, &aid, "failed", Some("Resposta OAuth sem token/chave".to_string()));
-                return;
-            };
-            let _ = engine.connect_integration_key(&iid, secret.to_string(), Some("OAuth PKCE".to_string()));
-            mark_attempt(&attempts_map, &aid, "completed", None);
         });
 
         Ok(initial_json)
@@ -573,5 +822,76 @@ mod tests {
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
         assert_eq!(pkce_challenge_s256(verifier), expected);
+    }
+
+    #[test]
+    fn attempt_and_status_json_match_protocol_schema() {
+        let mut attempt = OAuthAttempt {
+            id: "oauth_123".to_string(),
+            integration_id: "openrouter".to_string(),
+            status: "pending".to_string(),
+            mode: "auto".to_string(),
+            instructions: "Authorize in browser".to_string(),
+            verification_uri: "https://openrouter.ai/auth?callback_url=http://127.0.0.1:9999/callback".to_string(),
+            created_ms: 1000,
+            expires_ms: 2000,
+            error: None,
+        };
+        let initial = attempt.to_attempt_json();
+        assert_eq!(initial["attemptID"], "oauth_123");
+        assert_eq!(initial["mode"], "auto");
+        assert_eq!(initial["instructions"], "Authorize in browser");
+        assert!(initial["url"].as_str().unwrap().contains("openrouter.ai/auth"));
+        assert_eq!(initial["time"]["created"], 1000);
+        assert_eq!(initial["time"]["expires"], 2000);
+
+        let pending = attempt.to_status_json();
+        assert_eq!(pending["status"], "pending");
+        assert_eq!(pending["time"]["created"], 1000);
+        assert_eq!(pending["time"]["expires"], 2000);
+
+        attempt.status = "complete".to_string();
+        assert_eq!(attempt.to_status_json()["status"], "complete");
+
+        attempt.status = "expired".to_string();
+        assert_eq!(attempt.to_status_json()["status"], "expired");
+
+        attempt.status = "failed".to_string();
+        attempt.error = Some("access_denied".to_string());
+        let failed = attempt.to_status_json();
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["message"], "access_denied");
+    }
+
+    #[tokio::test]
+    async fn cancel_updates_status_and_signals_watcher() {
+        let manager = OAuthManager::new();
+        let (tx, rx) = watch::channel(false);
+        manager.attempts.write().unwrap().insert(
+            "oauth_cancel_test".to_string(),
+            OAuthAttempt {
+                id: "oauth_cancel_test".to_string(),
+                integration_id: "openrouter".to_string(),
+                status: "pending".to_string(),
+                mode: "auto".to_string(),
+                instructions: "test".to_string(),
+                verification_uri: "https://example.com".to_string(),
+                created_ms: 1,
+                expires_ms: 2,
+                error: None,
+            },
+        );
+        manager
+            .cancel_senders
+            .write()
+            .unwrap()
+            .insert("oauth_cancel_test".to_string(), tx);
+
+        assert!(manager.cancel("oauth_cancel_test"));
+        assert!(*rx.borrow());
+        let st = manager.get_status("oauth_cancel_test").unwrap();
+        assert_eq!(st["status"], "failed");
+        assert_eq!(st["message"], "Autorização cancelada");
+        assert!(manager.cancel_senders.read().unwrap().is_empty());
     }
 }

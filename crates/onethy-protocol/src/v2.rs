@@ -215,13 +215,16 @@ pub struct ModelInfoV2 {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct IntegrationConnectionInfo {
-    pub id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub active: bool,
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum IntegrationConnectionInfo {
+    Credential {
+        id: String,
+        label: String,
+        method: String,
+    },
+    Env {
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

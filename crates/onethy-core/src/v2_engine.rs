@@ -228,26 +228,27 @@ impl OnethyEngine {
     }
 
     pub fn integrations_v2(&self) -> Vec<IntegrationInfo> {
-        let keys = self.saved_keys_map();
+        let creds = self.store.list_credentials().unwrap_or_default();
         self.v2
             .catalog
             .read()
             .expect("catalog")
-            .list_integrations(&keys)
+            .list_integrations(&creds)
     }
 
-    pub fn connect_integration_key(
+    pub fn connect_integration_secret(
         &self,
         integration_id: &str,
         key: String,
         label: Option<String>,
+        method: &str,
     ) -> Result<CredentialEntry, EngineError> {
         let now = now_ms();
         let entry = CredentialEntry {
             id: format!("cred_{}", uuid::Uuid::new_v4().simple()),
             integration_id: integration_id.to_string(),
             label,
-            value: json!({ "type": "key", "key": key }),
+            value: json!({ "type": "key", "key": key, "method": method }),
             active: true,
             time: ProjectTimeV2 {
                 created: now,
@@ -257,10 +258,20 @@ impl OnethyEngine {
             },
         };
         self.store.put_credential(&entry)?;
+        self.emit_v2("integration.updated", None, json!({}));
         self.emit_v2("credential.updated", None, json!({}));
         self.emit_v2("provider.updated", None, json!({}));
         self.emit_v2("model.updated", None, json!({}));
         Ok(entry)
+    }
+
+    pub fn connect_integration_key(
+        &self,
+        integration_id: &str,
+        key: String,
+        label: Option<String>,
+    ) -> Result<CredentialEntry, EngineError> {
+        self.connect_integration_secret(integration_id, key, label, "key")
     }
 
     pub fn agents_v2(&self, workspace: Option<&Path>) -> Vec<AgentInfoV2> {
