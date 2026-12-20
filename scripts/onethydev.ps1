@@ -6,8 +6,9 @@ param(
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = "C:\Users\Danyel Ashford\Documents\OnethyCode-Rust"
-$LegacyAppDir = "C:\Users\Danyel Ashford\Documents\Onethycode\packages\app"
-$LegacyDistDir = "C:\Users\Danyel Ashford\Documents\Onethycode\packages\app\dist"
+$UiRoot = Join-Path $RepoRoot "ui"
+$UiAppDir = Join-Path $UiRoot "packages\app"
+$UiDistDir = Join-Path $UiAppDir "dist"
 $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\OnethyCode"
 $DebugExe = Join-Path $RepoRoot "target\debug\onethy.exe"
 
@@ -120,7 +121,7 @@ function Show-Help {
     Write-Host "  onethydev desktop      Compila debug do app Desktop Tauri nativo (sem tocar producao)"
     Write-Host "  onethydev ui           Sobe o backend Rust + Vite HMR (<100ms) para editar a UI sem recompilar Rust"
     Write-Host "  onethydev logs         Acompanha os logs organizados em tempo real (onethycode-dev/logs/onethy.log)"
-    Write-Host "  onethydev sync         Sincroniza packages/app/dist -> web-ui instalada (sem arquivos .map)"
+    Write-Host "  onethydev sync         Compila ui/packages/app e sincroniza dist -> OnethyCode-Rust/web-ui (sem arquivos .map)"
     Write-Host "  onethydev doctor       Executa build incremental + diagnostico do ambiente Rust"
     Write-Host "  onethydev help         Mostra esta ajuda"
     Write-Host ""
@@ -137,12 +138,30 @@ switch ($normalized) {
         exit 0
     }
     "sync" {
-        if (-not (Test-Path $LegacyDistDir)) {
-            throw "Diretorio dist nao encontrado em $LegacyDistDir"
+        if (-not (Test-Path $UiAppDir)) {
+            throw "Diretorio UI nao encontrado em $UiAppDir"
+        }
+        if (-not (Test-Path (Join-Path $UiRoot "node_modules"))) {
+            Write-Host "[onethydev] Instalando dependencias em $UiRoot ..." -ForegroundColor Cyan
+            Push-Location $UiRoot
+            try {
+                & bun install
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } finally {
+                Pop-Location
+            }
+        }
+        Write-Host "[onethydev] Compilando UI em $UiAppDir ..." -ForegroundColor Cyan
+        Push-Location $UiAppDir
+        try {
+            & bun run build
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        } finally {
+            Pop-Location
         }
         $webDst = Join-Path $RepoRoot "web-ui"
-        Write-Host "[onethydev] Sincronizando $LegacyDistDir -> $webDst (dev repo)..." -ForegroundColor Cyan
-        & robocopy $LegacyDistDir $webDst /MIR /XF *.map /NFL /NDL /NJH /NJS /NP
+        Write-Host "[onethydev] Sincronizando $UiDistDir -> $webDst (dev repo)..." -ForegroundColor Cyan
+        & robocopy $UiDistDir $webDst /MIR /XF *.map /NFL /NDL /NJH /NJS /NP
         if ($LASTEXITCODE -ge 8) { exit $LASTEXITCODE }
         Write-Host "[onethydev] web-ui dev atualizada com sucesso." -ForegroundColor Green
         exit 0
@@ -228,17 +247,27 @@ switch ($normalized) {
             if (-not (Wait-ServerReady $Port)) {
                 throw "Servidor Rust nao respondeu na porta $Port"
             }
-            if (Test-Path $LegacyAppDir) {
-                Write-Host "[onethydev] Backend Rust pronto em http://127.0.0.1:$Port | Subindo Vite HMR..." -ForegroundColor Green
+            if (Test-Path $UiAppDir) {
+                if (-not (Test-Path (Join-Path $UiRoot "node_modules"))) {
+                    Write-Host "[onethydev] Instalando dependencias em $UiRoot ..." -ForegroundColor Cyan
+                    Push-Location $UiRoot
+                    try {
+                        & bun install
+                        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                    } finally {
+                        Pop-Location
+                    }
+                }
+                Write-Host "[onethydev] Backend Rust pronto em http://127.0.0.1:$Port | Subindo Vite HMR (ui/packages/app)..." -ForegroundColor Green
                 $env:VITE_OPENCODE_SERVER_PORT = "$Port"
-                Push-Location $LegacyAppDir
+                Push-Location $UiAppDir
                 try {
                     & bun run dev
                 } finally {
                     Pop-Location
                 }
             } else {
-                Write-Host "[onethydev] Repo legado nao encontrado; servindo OnethyCode-Rust/web-ui em http://127.0.0.1:$Port/" -ForegroundColor Yellow
+                Write-Host "[onethydev] Workspace ui/ nao encontrado; servindo OnethyCode-Rust/web-ui em http://127.0.0.1:$Port/" -ForegroundColor Yellow
                 Open-AppWindow "http://127.0.0.1:$Port/"
                 Wait-Process -Id $srv.Id
             }

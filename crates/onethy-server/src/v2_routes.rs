@@ -3000,17 +3000,29 @@ pub async fn serve_web_asset(Path(file): Path<String>) -> Response {
                 .replace("platform:\"web\",draftStore:", patch);
 
             // Replace the fallback iframe browser tab with OnethyCode's full Native Browser UI.
-            let browser_start = "b(E,{get when(){return e.auxActiveTab()===`browser`}";
-            let browser_end = "b(E,{get when(){return e.auxActiveTab()===`terminal`}";
-            if let (Some(a), Some(rel_b)) = (
-                patched.find(browser_start),
-                patched
-                    .find(browser_start)
-                    .and_then(|s| patched[s..].find(browser_end)),
-            ) {
-                let b = a + rel_b;
-                let native_browser_match = r#"b(E,{get when(){return e.auxActiveTab()===`browser`},get children(){const f=document.createElement("iframe");f.src="/api/browser/ui";f.title="OnethyCode Native Browser";f.style.cssText="width:100%;height:100%;border:0;flex:1;min-height:0;background:#02050c;";return f}}),"#;
-                patched.replace_range(a..b, native_browser_match);
+            let browser_patterns = [
+                (
+                    "W(Ke,{get when(){return e.auxActiveTab()===`browser`}",
+                    "W(Ke,{get when(){return e.auxActiveTab()===`terminal`}",
+                    r#"W(Ke,{get when(){return e.auxActiveTab()===`browser`},get children(){const f=document.createElement("iframe");f.src="/api/browser/ui";f.title="OnethyCode Native Browser";f.style.cssText="width:100%;height:100%;border:0;flex:1;min-height:0;background:#050811;";return f}}),"#,
+                ),
+                (
+                    "b(E,{get when(){return e.auxActiveTab()===`browser`}",
+                    "b(E,{get when(){return e.auxActiveTab()===`terminal`}",
+                    r#"b(E,{get when(){return e.auxActiveTab()===`browser`},get children(){const f=document.createElement("iframe");f.src="/api/browser/ui";f.title="OnethyCode Native Browser";f.style.cssText="width:100%;height:100%;border:0;flex:1;min-height:0;background:#050811;";return f}}),"#,
+                ),
+            ];
+            for (browser_start, browser_end, native_browser_match) in browser_patterns {
+                if let (Some(a), Some(rel_b)) = (
+                    patched.find(browser_start),
+                    patched
+                        .find(browser_start)
+                        .and_then(|s| patched[s..].find(browser_end)),
+                ) {
+                    let b = a + rel_b;
+                    patched.replace_range(a..b, native_browser_match);
+                    break;
+                }
             }
 
             if patched.len() != text.len() {

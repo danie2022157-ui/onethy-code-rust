@@ -7,3 +7,7 @@ crates/onethy-desktop/gen/
 Thumbs.db
 
 web-ui/
+ui/node_modules/
+ui/packages/*/node_modules/
+ui/packages/*/dist/
+ui/packages/*/.ts-dist/
