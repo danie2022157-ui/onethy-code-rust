@@ -994,6 +994,14 @@ fn draw_prompt_box(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) {
                         .add_modifier(Modifier::BOLD),
                 ));
             }
+            if let Some(ref eff) = state.model.variant {
+                if inner.width >= 68 {
+                    spans.push(Span::styled(
+                        format!(" · {eff}"),
+                        Style::default().fg(hex(0xA855F7)).bg(box_bg),
+                    ));
+                }
+            }
         }
         frame.render_widget(Paragraph::new(Line::from(spans)).style(Style::default().bg(box_bg)), meta_row);
 

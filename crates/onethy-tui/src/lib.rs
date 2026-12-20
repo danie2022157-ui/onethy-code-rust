@@ -686,6 +686,11 @@ async fn handle_key(
                     return Ok(false);
                 }
             };
+            let routed = state.route_for_prompt(&text);
+            if routed != state.model {
+                let _ = backend.switch_model(&sid, routed.clone()).await;
+                state.model = routed;
+            }
             state.busy = true;
             state.streaming_text.clear();
             state.streaming_reasoning.clear();
@@ -1144,6 +1149,33 @@ async fn execute_slash_command(
                 format!("Thinking blocks: {}", if state.show_thinking { "shown" } else { "hidden" }),
             );
         }
+        "/effort" => {
+            let val = arg.trim().to_ascii_lowercase();
+            match val.as_str() {
+                "" | "default" | "auto" => {
+                    state.manual_effort = None;
+                    state.model.variant = None;
+                    if let Some(ref sid) = state.active_session_id {
+                        let _ = backend.switch_model(sid, state.model.clone()).await;
+                    }
+                    state.notify(ToastKind::Info, "Reasoning effort: auto/default");
+                }
+                "none" | "low" | "medium" | "high" | "xhigh" | "max" => {
+                    state.manual_effort = Some(val.clone());
+                    state.model.variant = Some(val.clone());
+                    if let Some(ref sid) = state.active_session_id {
+                        let _ = backend.switch_model(sid, state.model.clone()).await;
+                    }
+                    state.notify(ToastKind::Success, format!("Reasoning effort: {val}"));
+                }
+                _ => {
+                    state.notify(
+                        ToastKind::Warning,
+                        "Usage: /effort default|none|low|medium|high|xhigh|max",
+                    );
+                }
+            }
+        }
         "/auto" | "/fusion" => {
             state.fusion_tier = state.fusion_tier.next();
             state.notify(
@@ -1186,6 +1218,11 @@ async fn execute_slash_command(
                     return Ok(false);
                 }
             };
+            let routed = state.route_for_prompt(raw);
+            if routed != state.model {
+                let _ = backend.switch_model(&sid, routed.clone()).await;
+                state.model = routed;
+            }
             state.busy = true;
             if let Err(e) = backend.prompt(&sid, raw.to_string()).await {
                 state.busy = false;
@@ -1527,5 +1564,85 @@ mod tests {
         narrow
             .draw(|frame| render::draw_ui(frame, &mut state))
             .expect("draw session narrow");
+    }
+
+    #[test]
+    fn fusion_auto_mode_routes_model_and_effort() {
+        use crate::state::AutoTier;
+        use onethy_protocol::v2::{
+            ModelCapabilities, ModelInfoV2, ModelLimit, ModelTime, ModelVariant,
+        };
+        let mk = |id: &str, name: &str, efforts: &[&str]| ModelInfoV2 {
+            id: id.to_string(),
+            model_id: id.to_string(),
+            provider_id: "github-copilot".to_string(),
+            canonical: None,
+            model_type: Some("chat".to_string()),
+            family: None,
+            name: name.to_string(),
+            compatibility: None,
+            package: None,
+            settings: serde_json::json!({}),
+            headers: Default::default(),
+            body: serde_json::json!({}),
+            capabilities: ModelCapabilities {
+                tools: true,
+                input: vec!["text".to_string()],
+                output: vec!["text".to_string()],
+                temperature: None,
+            },
+            variants: efforts
+                .iter()
+                .map(|e| ModelVariant {
+                    id: (*e).to_string(),
+                    settings: Some(serde_json::json!({ "effort": e })),
+                    headers: None,
+                    body: None,
+                })
+                .collect(),
+            time: ModelTime { released: 0 },
+            cost: vec![],
+            status: "active".to_string(),
+            enabled: true,
+            limit: ModelLimit {
+                context: 128_000,
+                input: None,
+                output: Some(16_384),
+            },
+        };
+
+        let mut state = TuiState::new(
+            "local".to_string(),
+            "0.2.0".to_string(),
+            ".".to_string(),
+            None,
+            Vec::new(),
+            ModelRef {
+                id: "claude-sonnet-5".to_string(),
+                provider_id: "github-copilot".to_string(),
+                variant: None,
+            },
+        );
+        state.models = vec![
+            mk("gemini-3.8-flash", "Gemini 3.8 Flash", &["low", "medium"]),
+            mk("claude-sonnet-5", "Claude Sonnet 5", &["low", "medium", "high", "max"]),
+        ];
+
+        let simple = state.route_for_prompt("oi, tudo bem?");
+        assert_eq!(simple.id, "gemini-3.8-flash");
+        assert_eq!(simple.variant.as_deref(), Some("low"));
+
+        let complex = state.route_for_prompt("refatore a arquitetura async em rust e corrija o bug");
+        assert_eq!(complex.id, "claude-sonnet-5");
+        assert_eq!(complex.variant.as_deref(), Some("high"));
+
+        state.fusion_tier = AutoTier::Intelligence;
+        let forced = state.route_for_prompt("oi");
+        assert_eq!(forced.id, "claude-sonnet-5");
+        assert_eq!(forced.variant.as_deref(), Some("high"));
+
+        state.manual_effort = Some("max".to_string());
+        let overridden = state.route_for_prompt("oi");
+        assert_eq!(overridden.variant.as_deref(), Some("max"));
     }
 }

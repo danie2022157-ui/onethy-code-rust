@@ -191,6 +191,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/fork", "Fork current session"),
     ("/rename", "Rename current session"),
     ("/thinking", "Toggle thinking blocks visibility"),
+    ("/effort", "Set reasoning effort (default|none|low|medium|high|max)"),
     ("/auto", "Toggle Omni Fusion / cycle tier"),
     ("/keep", "Keep reviewed file changes"),
     ("/omni", "Switch to Omni orchestrator"),
@@ -232,6 +233,7 @@ pub struct TuiState {
     pub autopilot: bool,
     pub fusion_enabled: bool,
     pub fusion_tier: AutoTier,
+    pub manual_effort: Option<String>,
     pub theme: Theme,
     pub theme_before_preview: Option<Theme>,
     pub sidebar_mode: SidebarMode,
@@ -303,6 +305,7 @@ impl TuiState {
             autopilot: true,
             fusion_enabled: true,
             fusion_tier: AutoTier::Auto,
+            manual_effort: None,
             theme: if theme.name.is_empty() {
                 default_theme()
             } else {
@@ -475,32 +478,96 @@ impl TuiState {
     }
 
     pub fn fusion_tier_models(&self) -> (String, String, String) {
-        let classify = |id: &str, name: &str| {
-            let t = format!("{id} {name}").to_ascii_lowercase();
-            if ["flash", "mini", "haiku", "nano", "lite", "small", "fast"]
-                .iter()
-                .any(|k| t.contains(k))
-            {
-                "efficiency"
-            } else if [
-                "opus", "gpt-5", "gpt-6", "o3", "o1", "pro", "sonnet-4", "r1", "max", "large",
-            ]
-            .iter()
-            .any(|k| t.contains(k))
-            {
-                "intelligence"
-            } else {
-                "balanced"
-            }
-        };
         let pick = |target: &str| -> String {
             self.models
                 .iter()
-                .find(|m| classify(&m.id, &m.name) == target)
+                .find(|m| classify_model_tier(&m.id, &m.name) == target)
                 .map(|m| format!("{} ({})", m.name, m.provider_id))
                 .unwrap_or_else(|| self.model_display_name())
         };
         (pick("efficiency"), pick("balanced"), pick("intelligence"))
+    }
+
+    pub fn route_for_prompt(&self, prompt: &str) -> ModelRef {
+        let (target_tier, auto_effort) = match self.fusion_tier {
+            AutoTier::Efficiency => ("efficiency", "low"),
+            AutoTier::Balanced => ("balanced", "medium"),
+            AutoTier::Intelligence => ("intelligence", "high"),
+            AutoTier::Auto => {
+                let lower = prompt.trim().to_ascii_lowercase();
+                let complex_keywords = [
+                    "arquitetura",
+                    "refator",
+                    "migra",
+                    "debug",
+                    "corrija",
+                    "implement",
+                    "otimiz",
+                    "security",
+                    "plan",
+                    "design",
+                    "stack",
+                    "error",
+                    "crash",
+                    "bug",
+                    "test",
+                    "async",
+                    "sql",
+                    "rust",
+                ];
+                let is_complex = prompt.chars().count() >= 240
+                    || prompt.contains('\n')
+                    || complex_keywords.iter().any(|k| lower.contains(k));
+                if is_complex {
+                    ("intelligence", "high")
+                } else if prompt.chars().count() <= 64 {
+                    ("efficiency", "low")
+                } else {
+                    ("balanced", "medium")
+                }
+            }
+        };
+
+        let chosen = if self.fusion_enabled {
+            self.models
+                .iter()
+                .find(|m| {
+                    m.enabled
+                        && m.provider_id == self.model.provider_id
+                        && classify_model_tier(&m.id, &m.name) == target_tier
+                })
+                .or_else(|| {
+                    self.models
+                        .iter()
+                        .find(|m| m.enabled && classify_model_tier(&m.id, &m.name) == target_tier)
+                })
+                .or_else(|| {
+                    self.models
+                        .iter()
+                        .find(|m| m.provider_id == self.model.provider_id && m.id == self.model.id)
+                })
+        } else {
+            self.models
+                .iter()
+                .find(|m| m.provider_id == self.model.provider_id && m.id == self.model.id)
+        };
+
+        let (provider_id, id, variants) = match chosen {
+            Some(m) => (m.provider_id.clone(), m.id.clone(), m.variants.as_slice()),
+            None => (self.model.provider_id.clone(), self.model.id.clone(), &[][..]),
+        };
+
+        let variant = if let Some(ref manual) = self.manual_effort {
+            Some(manual.clone())
+        } else {
+            resolve_model_variant(variants, auto_effort)
+        };
+
+        ModelRef {
+            id,
+            provider_id,
+            variant,
+        }
     }
 
     pub fn autocomplete_items(&self) -> Vec<AutocompleteItem> {
@@ -642,4 +709,47 @@ impl TuiState {
         self.dialog_scroll = 0;
         self.delete_confirm_id = None;
     }
+}
+
+pub fn classify_model_tier(id: &str, name: &str) -> &'static str {
+    let t = format!("{id} {name}").to_ascii_lowercase();
+    if ["flash", "mini", "haiku", "nano", "lite", "small", "fast"]
+        .iter()
+        .any(|k| t.contains(k))
+    {
+        "efficiency"
+    } else if [
+        "opus", "gpt-5", "gpt-6", "o3", "o1", "pro", "sonnet-4", "sonnet-5", "r1", "max", "large",
+    ]
+    .iter()
+    .any(|k| t.contains(k))
+    {
+        "intelligence"
+    } else {
+        "balanced"
+    }
+}
+
+fn resolve_model_variant(
+    variants: &[onethy_protocol::v2::ModelVariant],
+    target: &str,
+) -> Option<String> {
+    if variants.is_empty() {
+        return None;
+    }
+    if variants.iter().any(|v| v.id == target) {
+        return Some(target.to_string());
+    }
+    let fallbacks: &[&str] = match target {
+        "high" => &["xhigh", "max", "medium"],
+        "low" => &["minimal", "medium"],
+        "medium" => &["low", "high"],
+        _ => &[],
+    };
+    for fb in fallbacks {
+        if variants.iter().any(|v| v.id == *fb) {
+            return Some((*fb).to_string());
+        }
+    }
+    Some(variants[0].id.clone())
 }
