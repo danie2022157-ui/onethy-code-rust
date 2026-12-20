@@ -1,7 +1,7 @@
 use chrono::NaiveDate;
 use onethy_protocol::v2::{
     CredentialEntry, IntegrationConnectionInfo, IntegrationInfo, ModelCapabilities, ModelCostCache,
-    ModelCostTier, ModelInfoV2, ModelLimit, ModelRef, ModelTime, ProviderInfoV2,
+    ModelCostTier, ModelInfoV2, ModelLimit, ModelRef, ModelTime, ModelVariant, ProviderInfoV2,
 };
 use onethy_protocol::{ProviderConfig, ProviderKind};
 use serde::Deserialize;
@@ -20,6 +20,7 @@ pub struct ModelRoute {
     pub env_vars: Vec<String>,
     pub default_api_key: Option<String>,
     pub reasoning_field: Option<String>,
+    pub supports_reasoning: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -87,7 +88,17 @@ struct RawCapabilities {
     #[serde(default)]
     tools: Option<RawToolsCap>,
     #[serde(default)]
+    reasoning: Option<RawReasoningCap>,
+    #[serde(default)]
     temperature: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RawReasoningCap {
+    #[serde(default)]
+    supported: Option<bool>,
+    #[serde(default)]
+    effort: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -108,13 +119,21 @@ struct RawLimit {
 
 impl ModelsCatalog {
     pub fn load_default() -> Self {
-        for candidate in candidate_catalog_paths() {
-            if candidate.exists() {
-                if let Ok(raw) = std::fs::read_to_string(&candidate) {
-                    if let Ok(mut catalog) = Self::from_json_str(&raw) {
-                        catalog.source_path = Some(candidate);
-                        return catalog;
-                    }
+        let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = candidate_catalog_paths()
+            .into_iter()
+            .filter_map(|p| {
+                let modified = std::fs::metadata(&p).ok()?.modified().ok()?;
+                Some((modified, p))
+            })
+            .collect();
+        // Prefer the newest valid catalog file so a freshly cached live catalog
+        // always beats a stale bundled/env models-catalog.json.
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (_, candidate) in candidates {
+            if let Ok(raw) = std::fs::read_to_string(&candidate) {
+                if let Ok(mut catalog) = Self::from_json_str(&raw) {
+                    catalog.source_path = Some(candidate);
+                    return catalog;
                 }
             }
         }
@@ -181,6 +200,34 @@ impl ModelsCatalog {
                 let modalities = raw_model.modalities.unwrap_or_default();
                 let caps = raw_model.capabilities.unwrap_or_default();
                 let limit = raw_model.limit.unwrap_or_default();
+                let supports_reasoning = caps
+                    .reasoning
+                    .as_ref()
+                    .and_then(|r| r.supported)
+                    .unwrap_or(false);
+                let variants: Vec<ModelVariant> = if supports_reasoning {
+                    let raw_efforts = caps
+                        .reasoning
+                        .as_ref()
+                        .map(|r| r.effort.clone())
+                        .unwrap_or_default();
+                    let efforts: Vec<String> = if raw_efforts.is_empty() {
+                        vec!["low".to_string(), "medium".to_string(), "high".to_string()]
+                    } else {
+                        raw_efforts
+                    };
+                    efforts
+                        .into_iter()
+                        .map(|eff| ModelVariant {
+                            settings: Some(json!({ "effort": eff })),
+                            id: eff,
+                            headers: None,
+                            body: None,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
 
                 let info = ModelInfoV2 {
                     id: model_id.clone(),
@@ -201,7 +248,7 @@ impl ModelsCatalog {
                         output: normalize_modalities(&modalities.output, "text"),
                         temperature: caps.temperature,
                     },
-                    variants: Vec::new(),
+                    variants,
                     time: ModelTime { released },
                     cost: vec![cost_tier],
                     status,
@@ -223,6 +270,7 @@ impl ModelsCatalog {
                         env_vars: env_vars.clone(),
                         default_api_key,
                         reasoning_field,
+                        supports_reasoning,
                     },
                 );
                 models.push(info);
@@ -637,32 +685,32 @@ impl ModelsCatalog {
         }
     }
 
+    pub async fn fetch_live_catalog() -> Option<ModelsCatalog> {
+        let client = reqwest::Client::builder()
+            .http1_only()
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .ok()?;
+        let resp = client.get(LIVE_CATALOG_URL).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let text = resp.text().await.ok()?;
+        let mut catalog = Self::from_json_str(&text).ok()?;
+        if let Some(cache_path) = default_cache_catalog_path() {
+            if let Some(parent) = cache_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::write(&cache_path, &text).is_ok() {
+                catalog.source_path = Some(cache_path);
+            }
+        }
+        Some(catalog)
+    }
+
     pub fn spawn_background_refresh() {
         tokio::spawn(async move {
-            let Ok(client) = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(15))
-                .build()
-            else {
-                return;
-            };
-            let Ok(resp) = client.get(LIVE_CATALOG_URL).send().await else {
-                return;
-            };
-            if !resp.status().is_success() {
-                return;
-            }
-            let Ok(text) = resp.text().await else {
-                return;
-            };
-            if Self::from_json_str(&text).is_err() {
-                return;
-            }
-            if let Some(cache_path) = default_cache_catalog_path() {
-                if let Some(parent) = cache_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let _ = std::fs::write(cache_path, text);
-            }
+            let _ = Self::fetch_live_catalog().await;
         });
     }
 }
@@ -694,6 +742,7 @@ pub async fn probe_local_providers() -> Vec<(String, LoadedProviderRecord)> {
                                 env_vars: Vec::new(),
                                 default_api_key: Some("ollama".to_string()),
                                 reasoning_field: Some("reasoning".to_string()),
+                                supports_reasoning: false,
                             },
                         );
                     }
@@ -742,6 +791,7 @@ pub async fn probe_local_providers() -> Vec<(String, LoadedProviderRecord)> {
                                 env_vars: Vec::new(),
                                 default_api_key: Some("lm-studio".to_string()),
                                 reasoning_field: None,
+                                supports_reasoning: false,
                             },
                         );
                     }
@@ -1114,5 +1164,39 @@ mod tests {
         let r2 = parsed.resolve_route("openai", "responses-only").unwrap();
         assert_eq!(r2.kind, ProviderKind::OpenAiResponses);
         assert_eq!(r2.base_url, "https://opencode.ai/inference/openai/v1");
+    }
+
+    #[test]
+    fn reasoning_capabilities_populate_variants_and_route_flag() {
+        let catalog_json = json!({
+            "github-copilot": {
+                "name": "GitHub Copilot",
+                "env": ["GITHUB_TOKEN"],
+                "models": {
+                    "claude-sonnet-5": {
+                        "id": "claude-sonnet-5",
+                        "type": "chat",
+                        "name": "Claude Sonnet 5",
+                        "capabilities": {
+                            "tools": { "supported": true },
+                            "reasoning": { "supported": true, "effort": ["low", "high"] }
+                        },
+                        "api": {
+                            "chat-completions": { "base_url": "https://api.githubcopilot.com" }
+                        }
+                    }
+                }
+            }
+        });
+        let parsed = ModelsCatalog::from_json_str(&catalog_json.to_string()).unwrap();
+        let route = parsed.resolve_route("github-copilot", "claude-sonnet-5").unwrap();
+        assert!(route.supports_reasoning);
+        let mut keys = HashMap::new();
+        keys.insert("github-copilot".to_string(), "ghp_test".to_string());
+        let models = parsed.available_models(None, &keys, &[]);
+        let m = models.iter().find(|m| m.id == "claude-sonnet-5").unwrap();
+        assert_eq!(m.variants.len(), 2);
+        assert_eq!(m.variants[0].id, "low");
+        assert_eq!(m.variants[1].settings.as_ref().unwrap()["effort"], "high");
     }
 }

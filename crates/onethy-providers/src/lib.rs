@@ -26,6 +26,8 @@ pub struct CompletionRequest {
     pub system_prompt: String,
     pub messages: Vec<Message>,
     pub tools: Vec<ToolDefinition>,
+    pub reasoning_effort: Option<String>,
+    pub supports_reasoning: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -92,6 +94,14 @@ impl ConfiguredProvider {
 }
 
 pub fn build_openai_payload(request: &CompletionRequest) -> Value {
+    build_openai_payload_for(request, "", "")
+}
+
+pub fn build_openai_payload_for(
+    request: &CompletionRequest,
+    provider_id: &str,
+    base_url: &str,
+) -> Value {
     let mut api_messages = vec![json!({ "role": "system", "content": request.system_prompt })];
     for msg in &request.messages {
         match msg.role {
@@ -204,6 +214,30 @@ pub fn build_openai_payload(request: &CompletionRequest) -> Value {
     if !tools.is_empty() {
         payload["tools"] = Value::Array(tools);
     }
+    let effort = request
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let is_openrouter = provider_id.eq_ignore_ascii_case("openrouter")
+        || base_url.to_ascii_lowercase().contains("openrouter.ai");
+    if effort == Some("none") {
+        // Explicitly disabled
+    } else if let Some(eff) = effort {
+        if is_openrouter {
+            payload["reasoning"] = json!({ "effort": eff, "exclude": false });
+            payload["include_reasoning"] = json!(true);
+        } else {
+            let norm = match eff {
+                "max" | "xhigh" => "high",
+                "minimal" => "low",
+                other => other,
+            };
+            payload["reasoning_effort"] = json!(norm);
+        }
+    } else if request.supports_reasoning && is_openrouter {
+        payload["include_reasoning"] = json!(true);
+    }
     payload
 }
 
@@ -280,6 +314,21 @@ pub fn build_anthropic_payload(request: &CompletionRequest) -> Value {
     if !tools.is_empty() {
         payload["tools"] = Value::Array(tools);
     }
+    let effort = request
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if effort != Some("none") && (effort.is_some() || request.supports_reasoning) {
+        let budget = match effort {
+            Some("minimal" | "low") => 2048u64,
+            Some("high") => 16_384,
+            Some("xhigh" | "max") => 24_576,
+            _ => 8192,
+        };
+        payload["max_tokens"] = json!((budget + 4096).max(8192));
+        payload["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
+    }
     payload
 }
 
@@ -341,6 +390,25 @@ pub fn build_gemini_payload(request: &CompletionRequest) -> Value {
     });
     if !declarations.is_empty() {
         payload["tools"] = json!([{ "functionDeclarations": declarations }]);
+    }
+    let effort = request
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if effort != Some("none") && (effort.is_some() || request.supports_reasoning) {
+        let mut tc = json!({ "includeThoughts": true });
+        if let Some(eff) = effort {
+            let budget = match eff {
+                "minimal" | "low" => 2048u64,
+                "medium" => 8192,
+                "high" => 16_384,
+                "xhigh" | "max" => 24_576,
+                _ => 8192,
+            };
+            tc["thinkingBudget"] = json!(budget);
+        }
+        payload["generationConfig"] = json!({ "thinkingConfig": tc });
     }
     payload
 }
@@ -445,6 +513,22 @@ pub fn build_openai_responses_payload(request: &CompletionRequest) -> Value {
     if !tools.is_empty() {
         payload["tools"] = Value::Array(tools);
     }
+    let effort = request
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if effort != Some("none") && (effort.is_some() || request.supports_reasoning) {
+        let mut r = json!({ "summary": "auto" });
+        if let Some(eff) = effort {
+            let norm = match eff {
+                "max" | "xhigh" => "high",
+                other => other,
+            };
+            r["effort"] = json!(norm);
+        }
+        payload["reasoning"] = r;
+    }
     payload
 }
 
@@ -461,7 +545,9 @@ fn handle_openai_responses_event(
                 }
             }
         }
-        Some("response.reasoning_text.delta") | Some("response.reasoning_summary_text.delta") => {
+        Some("response.reasoning.delta")
+        | Some("response.reasoning_text.delta")
+        | Some("response.reasoning_summary_text.delta") => {
             if let Some(delta) = val.get("delta").and_then(Value::as_str) {
                 if !delta.is_empty() {
                     emitted.push(Ok(StreamDelta::ReasoningDelta(delta.to_string())));
@@ -663,6 +749,7 @@ fn extract_openai_reasoning(delta: &Value) -> Option<String> {
     if let Some(reasoning) = delta
         .get("reasoning_content")
         .or_else(|| delta.get("reasoning"))
+        .or_else(|| delta.get("thinking"))
         .and_then(Value::as_str)
     {
         if !reasoning.is_empty() {
@@ -672,10 +759,18 @@ fn extract_openai_reasoning(delta: &Value) -> Option<String> {
     if let Some(details) = delta.get("reasoning_details").and_then(Value::as_array) {
         let mut combined = String::new();
         for item in details {
-            if item.get("type").and_then(Value::as_str) == Some("reasoning.text") {
-                if let Some(text) = item.get("text").and_then(Value::as_str) {
-                    combined.push_str(text);
+            match item.get("type").and_then(Value::as_str) {
+                Some("reasoning.text") => {
+                    if let Some(text) = item.get("text").and_then(Value::as_str) {
+                        combined.push_str(text);
+                    }
                 }
+                Some("reasoning.summary") => {
+                    if let Some(summary) = item.get("summary").and_then(Value::as_str) {
+                        combined.push_str(summary);
+                    }
+                }
+                _ => {}
             }
         }
         if !combined.is_empty() {
@@ -683,6 +778,78 @@ fn extract_openai_reasoning(delta: &Value) -> Option<String> {
         }
     }
     None
+}
+
+#[derive(Default)]
+struct ThinkTagRouter {
+    in_think: bool,
+    pending: String,
+}
+
+impl ThinkTagRouter {
+    fn push(&mut self, chunk: &str) -> Vec<StreamDelta> {
+        self.pending.push_str(chunk);
+        let mut out = Vec::new();
+        loop {
+            let tag = if self.in_think { "</think>" } else { "<think>" };
+            if let Some(idx) = self.pending.find(tag) {
+                if idx > 0 {
+                    let piece = self.pending[..idx].to_string();
+                    out.push(if self.in_think {
+                        StreamDelta::ReasoningDelta(piece)
+                    } else {
+                        StreamDelta::TextDelta(piece)
+                    });
+                }
+                self.pending.drain(..idx + tag.len());
+                self.in_think = !self.in_think;
+                continue;
+            }
+            let keep = partial_tag_suffix_len(&self.pending, tag);
+            let emit_len = self.pending.len().saturating_sub(keep);
+            if emit_len > 0 {
+                // Ensure UTF-8 char boundary
+                let mut end = emit_len;
+                while end > 0 && !self.pending.is_char_boundary(end) {
+                    end -= 1;
+                }
+                if end > 0 {
+                    let piece = self.pending[..end].to_string();
+                    self.pending.drain(..end);
+                    out.push(if self.in_think {
+                        StreamDelta::ReasoningDelta(piece)
+                    } else {
+                        StreamDelta::TextDelta(piece)
+                    });
+                }
+            }
+            break;
+        }
+        out
+    }
+
+    fn flush(&mut self) -> Vec<StreamDelta> {
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
+        let piece = std::mem::take(&mut self.pending);
+        vec![if self.in_think {
+            StreamDelta::ReasoningDelta(piece)
+        } else {
+            StreamDelta::TextDelta(piece)
+        }]
+    }
+}
+
+fn partial_tag_suffix_len(s: &str, tag: &str) -> usize {
+    let max_len = s.len().min(tag.len().saturating_sub(1));
+    for len in (1..=max_len).rev() {
+        let start = s.len() - len;
+        if s.is_char_boundary(start) && tag.starts_with(&s[start..]) {
+            return len;
+        }
+    }
+    0
 }
 
 fn extract_sse_error(val: &Value) -> Option<ProviderError> {
@@ -857,7 +1024,7 @@ impl LlmProvider for ConfiguredProvider {
         let resp = match self.config.kind {
             ProviderKind::OpenAiCompatible => {
                 let url = format!("{base}/chat/completions");
-                let payload = build_openai_payload(&request);
+                let payload = build_openai_payload_for(&request, &self.config.id, base);
                 send_request_with_retry(|| {
                     let mut builder = self.client.post(&url).json(&payload);
                     for (name, val) in &extra_headers {
@@ -940,10 +1107,11 @@ impl LlmProvider for ConfiguredProvider {
         let openai_tools: BTreeMap<usize, OpenAiToolAccumulator> = BTreeMap::new();
         let anthropic_tools: BTreeMap<usize, OpenAiToolAccumulator> = BTreeMap::new();
         let responses_tools: BTreeMap<String, OpenAiToolAccumulator> = BTreeMap::new();
+        let think_router = ThinkTagRouter::default();
 
         let parsed_stream = stream::unfold(
-            (bytes_stream, buffer, openai_tools, anthropic_tools, responses_tools),
-            move |(mut inner, mut buf, mut oai_tools, mut ant_tools, mut resp_tools)| async move {
+            (bytes_stream, buffer, openai_tools, anthropic_tools, responses_tools, think_router),
+            move |(mut inner, mut buf, mut oai_tools, mut ant_tools, mut resp_tools, mut think)| async move {
                 loop {
                     if let Some(newline_pos) = buf.find('\n') {
                         let line = buf[..newline_pos].trim_end_matches('\r').to_string();
@@ -956,7 +1124,8 @@ impl LlmProvider for ConfiguredProvider {
                             continue;
                         }
                         if data == "[DONE]" {
-                            let mut emitted = Vec::new();
+                            let mut emitted: Vec<Result<StreamDelta, ProviderError>> =
+                                think.flush().into_iter().map(Ok).collect();
                             for acc in oai_tools.values() {
                                 let args = serde_json::from_str(&acc.args_json).unwrap_or_else(|_| json!({}));
                                 emitted.push(Ok(StreamDelta::ToolCall {
@@ -978,7 +1147,7 @@ impl LlmProvider for ConfiguredProvider {
                             emitted.push(Ok(StreamDelta::Done));
                             return Some((
                                 stream::iter(emitted),
-                                (inner, buf, oai_tools, ant_tools, resp_tools),
+                                (inner, buf, oai_tools, ant_tools, resp_tools, think),
                             ));
                         }
 
@@ -995,18 +1164,18 @@ impl LlmProvider for ConfiguredProvider {
                                 if let Some(err) = extract_sse_error(&val) {
                                     return Some((
                                         stream::iter(vec![Err(err)]),
-                                        (inner, buf, oai_tools, ant_tools, resp_tools),
+                                        (inner, buf, oai_tools, ant_tools, resp_tools, think),
                                     ));
                                 }
                                 if let Some(choice) = val.get("choices").and_then(|c| c.get(0)) {
                                     if let Some(delta) = choice.get("delta") {
-                                        if let Some(text) = delta.get("content").and_then(Value::as_str) {
-                                            if !text.is_empty() {
-                                                emitted.push(Ok(StreamDelta::TextDelta(text.to_string())));
-                                            }
-                                        }
                                         if let Some(reasoning) = extract_openai_reasoning(delta) {
                                             emitted.push(Ok(StreamDelta::ReasoningDelta(reasoning)));
+                                        }
+                                        if let Some(text) = delta.get("content").and_then(Value::as_str) {
+                                            if !text.is_empty() {
+                                                emitted.extend(think.push(text).into_iter().map(Ok));
+                                            }
                                         }
                                         if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                                             for call in calls {
@@ -1027,6 +1196,7 @@ impl LlmProvider for ConfiguredProvider {
                                         }
                                     }
                                     if choice.get("finish_reason").and_then(Value::as_str) == Some("tool_calls") {
+                                        emitted.extend(think.flush().into_iter().map(Ok));
                                         for acc in oai_tools.values() {
                                             let args = serde_json::from_str(&acc.args_json).unwrap_or_else(|_| json!({}));
                                             emitted.push(Ok(StreamDelta::ToolCall {
@@ -1100,7 +1270,15 @@ impl LlmProvider for ConfiguredProvider {
                                     for part in parts {
                                         if let Some(t) = part.get("text").and_then(Value::as_str) {
                                             if !t.is_empty() {
-                                                emitted.push(Ok(StreamDelta::TextDelta(t.to_string())));
+                                                let is_thought = part
+                                                    .get("thought")
+                                                    .and_then(Value::as_bool)
+                                                    .unwrap_or(false);
+                                                if is_thought {
+                                                    emitted.push(Ok(StreamDelta::ReasoningDelta(t.to_string())));
+                                                } else {
+                                                    emitted.push(Ok(StreamDelta::TextDelta(t.to_string())));
+                                                }
                                             }
                                         }
                                         if let Some(fc) = part.get("functionCall") {
@@ -1120,7 +1298,7 @@ impl LlmProvider for ConfiguredProvider {
                         if !emitted.is_empty() {
                             return Some((
                                 stream::iter(emitted),
-                                (inner, buf, oai_tools, ant_tools, resp_tools),
+                                (inner, buf, oai_tools, ant_tools, resp_tools, think),
                             ));
                         }
                         continue;
@@ -1133,10 +1311,20 @@ impl LlmProvider for ConfiguredProvider {
                         Some(Err(err)) => {
                             return Some((
                                 stream::iter(vec![Err(ProviderError::Http(err.to_string()))]),
-                                (inner, buf, oai_tools, ant_tools, resp_tools),
+                                (inner, buf, oai_tools, ant_tools, resp_tools, think),
                             ));
                         }
-                        None => return None,
+                        None => {
+                            let flushed: Vec<Result<StreamDelta, ProviderError>> =
+                                think.flush().into_iter().map(Ok).collect();
+                            if !flushed.is_empty() {
+                                return Some((
+                                    stream::iter(flushed),
+                                    (inner, buf, oai_tools, ant_tools, resp_tools, think),
+                                ));
+                            }
+                            return None;
+                        }
                     }
                 }
             },
@@ -1195,6 +1383,8 @@ mod tests {
                 input_schema: json!({"type":"object"}),
                 requires_approval: false,
             }],
+            reasoning_effort: None,
+            supports_reasoning: false,
         };
 
         let openai = build_openai_payload(&req);
@@ -1231,6 +1421,8 @@ mod tests {
                 created_at: Utc::now(),
             }],
             tools: Vec::new(),
+            reasoning_effort: None,
+            supports_reasoning: false,
         };
 
         let openai = build_openai_payload(&req);
@@ -1280,6 +1472,8 @@ mod tests {
                 created_at: Utc::now(),
             }],
             tools: Vec::new(),
+            reasoning_effort: None,
+            supports_reasoning: false,
         };
         let payload = build_openai_payload(&req);
         assert!(payload["messages"][1]["content"].is_null());
@@ -1372,6 +1566,8 @@ mod tests {
                 input_schema: json!({ "type": "object" }),
                 requires_approval: false,
             }],
+            reasoning_effort: None,
+            supports_reasoning: false,
         };
 
         let payload = build_openai_responses_payload(&req);
@@ -1432,5 +1628,61 @@ mod tests {
         let msg = format_reqwest_error(&err);
         assert!(msg.contains(':'), "expected cause chain in formatted error: {msg}");
         assert!(msg.len() > err.to_string().len(), "expected source details appended: {msg}");
+    }
+
+    #[test]
+    fn routes_think_tags_and_builds_reasoning_payloads() {
+        let mut router = ThinkTagRouter::default();
+        let mut all = Vec::new();
+        for chunk in ["<thi", "nk>plan A", "</th", "ink>answer"] {
+            all.extend(router.push(chunk));
+        }
+        all.extend(router.flush());
+        assert_eq!(
+            all,
+            vec![
+                StreamDelta::ReasoningDelta("plan A".to_string()),
+                StreamDelta::TextDelta("answer".to_string()),
+            ]
+        );
+
+        let req = CompletionRequest {
+            model: "test-think".to_string(),
+            system_prompt: "sys".to_string(),
+            messages: vec![],
+            tools: vec![],
+            reasoning_effort: Some("high".to_string()),
+            supports_reasoning: true,
+        };
+        let or_payload = build_openai_payload_for(&req, "openrouter", "https://openrouter.ai/api/v1");
+        assert_eq!(or_payload["reasoning"]["effort"], "high");
+        assert_eq!(or_payload["reasoning"]["exclude"], false);
+        assert_eq!(or_payload["include_reasoning"], true);
+
+        let resp_payload = build_openai_responses_payload(&req);
+        assert_eq!(resp_payload["reasoning"]["summary"], "auto");
+        assert_eq!(resp_payload["reasoning"]["effort"], "high");
+
+        let ant_payload = build_anthropic_payload(&req);
+        assert_eq!(ant_payload["thinking"]["type"], "enabled");
+        assert_eq!(ant_payload["thinking"]["budget_tokens"], 16_384);
+
+        let gem_payload = build_gemini_payload(&req);
+        assert_eq!(gem_payload["generationConfig"]["thinkingConfig"]["includeThoughts"], true);
+        assert_eq!(gem_payload["generationConfig"]["thinkingConfig"]["thinkingBudget"], 16_384);
+
+        let summary_delta = json!({
+            "reasoning_details": [{ "type": "reasoning.summary", "summary": "Summary step" }]
+        });
+        assert_eq!(
+            extract_openai_reasoning(&summary_delta),
+            Some("Summary step".to_string())
+        );
+
+        let resp_events = vec![r#"data: {"type":"response.reasoning.delta","delta":"Step 1"}"#];
+        assert_eq!(
+            parse_openai_responses_sse_lines(&resp_events),
+            vec![StreamDelta::ReasoningDelta("Step 1".to_string())]
+        );
     }
 }

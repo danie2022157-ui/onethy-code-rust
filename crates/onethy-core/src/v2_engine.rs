@@ -60,13 +60,15 @@ impl V2Runtime {
     pub fn new() -> Self {
         let catalog = Arc::new(RwLock::new(ModelsCatalog::load_default()));
         let local_active = Arc::new(RwLock::new(Vec::new()));
+        let discovery_cache = Arc::new(RwLock::new(HashMap::new()));
         let (events, _) = broadcast::channel(1024);
 
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let cat_clone = Arc::clone(&catalog);
             let local_clone = Arc::clone(&local_active);
+            let cache_clone = Arc::clone(&discovery_cache);
+            let events_clone = events.clone();
             handle.spawn(async move {
-                ModelsCatalog::spawn_background_refresh();
                 let found = probe_local_providers().await;
                 if !found.is_empty() {
                     let mut names = Vec::new();
@@ -78,6 +80,33 @@ impl V2Runtime {
                     }
                     if let Ok(mut lguard) = local_clone.write() {
                         *lguard = names;
+                    }
+                }
+                if let Some(mut fresh) = ModelsCatalog::fetch_live_catalog().await {
+                    let locals = probe_local_providers().await;
+                    let mut names = Vec::new();
+                    for (id, rec) in locals {
+                        names.push(id.clone());
+                        fresh.providers.insert(id, rec);
+                    }
+                    if let Ok(mut guard) = cat_clone.write() {
+                        *guard = fresh;
+                    }
+                    if let Ok(mut lguard) = local_clone.write() {
+                        *lguard = names;
+                    }
+                    if let Ok(mut cguard) = cache_clone.write() {
+                        cguard.clear();
+                    }
+                    for ev in ["provider.updated", "model.updated", "integration.updated"] {
+                        let _ = events_clone.send(EventEnvelopeV2 {
+                            id: format!("evt_{}", uuid::Uuid::new_v4().simple()),
+                            event_type: ev.to_string(),
+                            created: Some(now_ms()),
+                            data: json!({}),
+                            location: None,
+                            metadata: None,
+                        });
                     }
                 }
             });
@@ -97,7 +126,7 @@ impl V2Runtime {
             snapshots: Arc::new(crate::snapshots::SnapshotManager::new()),
             watcher: Arc::new(crate::watcher::FileWatcherManager::new()),
             ssh: Arc::new(crate::ssh::SshManager::new()),
-            discovery_cache: Arc::new(RwLock::new(HashMap::new())),
+            discovery_cache,
             persistent_ptys: Arc::new(RwLock::new(HashMap::new())),
             session_env: Arc::new(RwLock::new(HashMap::new())),
             session_reviews: Arc::new(RwLock::new(HashMap::new())),
@@ -981,6 +1010,13 @@ impl OnethyEngine {
             .read()
             .expect("catalog")
             .model_supports_tools(&model_ref.provider_id, &model_ref.id);
+        let supports_reasoning = route.supports_reasoning;
+        let mut reasoning_effort = model_ref
+            .variant
+            .clone()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let mut enable_reasoning = supports_reasoning || reasoning_effort.is_some();
         let available_tools = {
             let mut defs = self.tools.definitions();
             defs.extend(self.mcp.active_tool_definitions());
@@ -1039,6 +1075,8 @@ impl OnethyEngine {
                     system_prompt: system_prompt.clone(),
                     messages: history.clone(),
                     tools: step_tools.clone(),
+                    reasoning_effort: reasoning_effort.clone(),
+                    supports_reasoning: enable_reasoning,
                 })
                 .await;
             let mut stream = match first_attempt {
@@ -1059,6 +1097,39 @@ impl OnethyEngine {
                                 system_prompt: system_prompt.clone(),
                                 messages: history,
                                 tools: Vec::new(),
+                                reasoning_effort: reasoning_effort.clone(),
+                                supports_reasoning: enable_reasoning,
+                            })
+                            .await
+                            .map_err(|retry_err| {
+                                let retry_raw = retry_err.to_string();
+                                tracing::error!(
+                                    "[llm] Provider error provider={} model={}: {}",
+                                    model_ref.provider_id,
+                                    model_ref.id,
+                                    retry_raw
+                                );
+                                friendly_provider_error(&retry_raw)
+                            })?
+                    } else if (reasoning_effort.is_some() || enable_reasoning)
+                        && is_reasoning_unsupported_error(&raw)
+                    {
+                        tracing::warn!(
+                            "[llm] Model rejected reasoning params; retrying without reasoning provider={} model={}: {}",
+                            model_ref.provider_id,
+                            model_ref.id,
+                            raw
+                        );
+                        reasoning_effort = None;
+                        enable_reasoning = false;
+                        provider
+                            .stream_completion(CompletionRequest {
+                                model: model_ref.id.clone(),
+                                system_prompt: system_prompt.clone(),
+                                messages: history,
+                                tools: step_tools.clone(),
+                                reasoning_effort: None,
+                                supports_reasoning: false,
                             })
                             .await
                             .map_err(|retry_err| {
@@ -1085,25 +1156,50 @@ impl OnethyEngine {
 
             let mut text_open = false;
             let mut text_buf = String::new();
+            let mut text_ordinal = 0usize;
+            let mut total_text_chars = 0usize;
             let mut reasoning_open = false;
             let mut reasoning_buf = String::new();
+            let mut reasoning_ordinal = 0usize;
+            let mut reasoning_started_at = started;
+            let mut total_reasoning_chars = 0usize;
             let mut pending_calls: Vec<(String, String, Value)> = Vec::new();
 
             while let Some(item) = stream.next().await {
                 match item {
                     Ok(StreamDelta::ReasoningDelta(delta)) => {
+                        if text_open {
+                            text_open = false;
+                            parts.push(AssistantContentPart::Text {
+                                text: text_buf.clone(),
+                            });
+                            self.emit_v2(
+                                "session.text.ended",
+                                Some(&dir),
+                                json!({
+                                    "sessionID": session_id,
+                                    "assistantMessageID": assistant_id,
+                                    "ordinal": text_ordinal,
+                                    "text": text_buf
+                                }),
+                            );
+                            text_buf.clear();
+                        }
                         if !reasoning_open {
                             reasoning_open = true;
+                            reasoning_ordinal = parts.len();
+                            reasoning_started_at = now_ms();
                             self.emit_v2(
                                 "session.reasoning.started",
                                 Some(&dir),
                                 json!({
                                     "sessionID": session_id,
                                     "assistantMessageID": assistant_id,
-                                    "ordinal": 0
+                                    "ordinal": reasoning_ordinal
                                 }),
                             );
                         }
+                        total_reasoning_chars += delta.len();
                         reasoning_buf.push_str(&delta);
                         self.emit_v2(
                             "session.reasoning.delta",
@@ -1111,7 +1207,7 @@ impl OnethyEngine {
                             json!({
                                 "sessionID": session_id,
                                 "assistantMessageID": assistant_id,
-                                "ordinal": 0,
+                                "ordinal": reasoning_ordinal,
                                 "delta": delta
                             }),
                         );
@@ -1122,7 +1218,7 @@ impl OnethyEngine {
                             parts.push(AssistantContentPart::Reasoning {
                                 text: reasoning_buf.clone(),
                                 time: Some(ReasoningTimeV2 {
-                                    created: started,
+                                    created: reasoning_started_at,
                                     completed: Some(now_ms()),
                                 }),
                             });
@@ -1132,23 +1228,26 @@ impl OnethyEngine {
                                 json!({
                                     "sessionID": session_id,
                                     "assistantMessageID": assistant_id,
-                                    "ordinal": 0,
+                                    "ordinal": reasoning_ordinal,
                                     "text": reasoning_buf
                                 }),
                             );
+                            reasoning_buf.clear();
                         }
                         if !text_open {
                             text_open = true;
+                            text_ordinal = parts.len();
                             self.emit_v2(
                                 "session.text.started",
                                 Some(&dir),
                                 json!({
                                     "sessionID": session_id,
                                     "assistantMessageID": assistant_id,
-                                    "ordinal": parts.len()
+                                    "ordinal": text_ordinal
                                 }),
                             );
                         }
+                        total_text_chars += delta.len();
                         text_buf.push_str(&delta);
                         self.emit_v2(
                             "session.text.delta",
@@ -1156,7 +1255,7 @@ impl OnethyEngine {
                             json!({
                                 "sessionID": session_id,
                                 "assistantMessageID": assistant_id,
-                                "ordinal": parts.len(),
+                                "ordinal": text_ordinal,
                                 "delta": delta
                             }),
                         );
@@ -1166,6 +1265,44 @@ impl OnethyEngine {
                         name,
                         arguments,
                     }) => {
+                        if reasoning_open {
+                            reasoning_open = false;
+                            parts.push(AssistantContentPart::Reasoning {
+                                text: reasoning_buf.clone(),
+                                time: Some(ReasoningTimeV2 {
+                                    created: reasoning_started_at,
+                                    completed: Some(now_ms()),
+                                }),
+                            });
+                            self.emit_v2(
+                                "session.reasoning.ended",
+                                Some(&dir),
+                                json!({
+                                    "sessionID": session_id,
+                                    "assistantMessageID": assistant_id,
+                                    "ordinal": reasoning_ordinal,
+                                    "text": reasoning_buf
+                                }),
+                            );
+                            reasoning_buf.clear();
+                        }
+                        if text_open {
+                            text_open = false;
+                            parts.push(AssistantContentPart::Text {
+                                text: text_buf.clone(),
+                            });
+                            self.emit_v2(
+                                "session.text.ended",
+                                Some(&dir),
+                                json!({
+                                    "sessionID": session_id,
+                                    "assistantMessageID": assistant_id,
+                                    "ordinal": text_ordinal,
+                                    "text": text_buf
+                                }),
+                            );
+                            text_buf.clear();
+                        }
                         self.emit_v2(
                             "session.tool.input.started",
                             Some(&dir),
@@ -1206,7 +1343,7 @@ impl OnethyEngine {
                 parts.push(AssistantContentPart::Reasoning {
                     text: reasoning_buf.clone(),
                     time: Some(ReasoningTimeV2 {
-                        created: started,
+                        created: reasoning_started_at,
                         completed: Some(now_ms()),
                     }),
                 });
@@ -1216,13 +1353,13 @@ impl OnethyEngine {
                     json!({
                         "sessionID": session_id,
                         "assistantMessageID": assistant_id,
-                        "ordinal": 0,
+                        "ordinal": reasoning_ordinal,
                         "text": reasoning_buf
                     }),
                 );
+                reasoning_buf.clear();
             }
             if text_open {
-                let ord = parts.len();
                 parts.push(AssistantContentPart::Text {
                     text: text_buf.clone(),
                 });
@@ -1232,10 +1369,11 @@ impl OnethyEngine {
                     json!({
                         "sessionID": session_id,
                         "assistantMessageID": assistant_id,
-                        "ordinal": ord,
+                        "ordinal": text_ordinal,
                         "text": text_buf
                     }),
                 );
+                text_buf.clear();
             }
 
             for (call_id, name, arguments) in &pending_calls {
@@ -1450,15 +1588,15 @@ impl OnethyEngine {
                 "[llm] step={} complete finish={} text_chars={} reasoning_chars={} tool_calls={} duration_ms={}",
                 step,
                 finish,
-                text_buf.len(),
-                reasoning_buf.len(),
+                total_text_chars,
+                total_reasoning_chars,
                 pending_calls.len(),
                 step_started.elapsed().as_millis()
             );
             let tokens = TokenUsageInfo {
                 input: 0,
-                output: (text_buf.len() / 4) as u64,
-                reasoning: (reasoning_buf.len() / 4) as u64,
+                output: (total_text_chars / 4) as u64,
+                reasoning: (total_reasoning_chars / 4) as u64,
                 cache: TokenCacheInfo::default(),
             };
             let done_ms = now_ms();
@@ -1967,6 +2105,8 @@ impl OnethyEngine {
             system_prompt: "You are OnethyCode (100% pure Rust). Respond concisely.".to_string(),
             messages,
             tools: Vec::new(),
+            reasoning_effort: None,
+            supports_reasoning: false,
         };
         let mut stream = provider.stream_completion(req).await?;
         let mut output = String::new();
@@ -2802,7 +2942,40 @@ fn convert_v2_to_completion_messages(
 
 impl OnethyEngine {
     pub fn refresh_catalog_background(&self) {
-        ModelsCatalog::spawn_background_refresh();
+        let cat_clone = Arc::clone(&self.v2.catalog);
+        let local_clone = Arc::clone(&self.v2.local_active);
+        let cache_clone = Arc::clone(&self.v2.discovery_cache);
+        let events_clone = self.v2.events.clone();
+        tokio::spawn(async move {
+            let Some(mut fresh) = ModelsCatalog::fetch_live_catalog().await else {
+                return;
+            };
+            let locals = probe_local_providers().await;
+            let mut names = Vec::new();
+            for (id, rec) in locals {
+                names.push(id.clone());
+                fresh.providers.insert(id, rec);
+            }
+            if let Ok(mut guard) = cat_clone.write() {
+                *guard = fresh;
+            }
+            if let Ok(mut lguard) = local_clone.write() {
+                *lguard = names;
+            }
+            if let Ok(mut cguard) = cache_clone.write() {
+                cguard.clear();
+            }
+            for ev in ["provider.updated", "model.updated", "integration.updated"] {
+                let _ = events_clone.send(EventEnvelopeV2 {
+                    id: format!("evt_{}", uuid::Uuid::new_v4().simple()),
+                    event_type: ev.to_string(),
+                    created: Some(now_ms()),
+                    data: json!({}),
+                    location: None,
+                    metadata: None,
+                });
+            }
+        });
     }
 
     pub fn usage_limits_v2(&self) -> Value {
@@ -3057,8 +3230,20 @@ fn is_tool_unsupported_error(raw: &str) -> bool {
         || lower.contains("tools is not supported")
 }
 
+fn is_reasoning_unsupported_error(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("reasoning_effort")
+        || lower.contains("thinkingconfig")
+        || lower.contains("thinking.budget_tokens")
+        || (lower.contains("unsupported parameter")
+            && (lower.contains("reasoning") || lower.contains("thinking")))
+}
+
 fn friendly_provider_error(raw: &str) -> String {
     let lower = raw.to_ascii_lowercase();
+    if raw.contains("model_deprecated") || lower.contains("has been deprecated") {
+        return "Este modelo foi descontinuado pelo provedor. Selecione outro modelo mais recente no seletor de modelos.".to_string();
+    }
     if raw.contains("FreeUsageLimitError") {
         return "Limite de uso gratuito atingido no gateway OpenCode. Conecte uma chave de API (Gemini, Groq, OpenRouter, OpenAI, Anthropic), use um modelo local (Ollama/LM Studio) ou assine o OpenCode Go.".to_string();
     }
@@ -3223,6 +3408,17 @@ mod tests {
             "api returned status 400: This model does not support function calling"
         ));
         assert!(!is_tool_unsupported_error("api returned status 500: internal error"));
+        assert!(is_reasoning_unsupported_error(
+            "api returned status 400: unsupported parameter: reasoning_effort"
+        ));
+        assert!(is_reasoning_unsupported_error(
+            "api returned status 400: unknown field thinkingConfig"
+        ));
+        assert!(!is_reasoning_unsupported_error("api returned status 500: server error"));
+        let dep_msg = friendly_provider_error(
+            r#"api returned status 400: {"error":{"message":"The requested model has been deprecated","code":"model_deprecated"}}"#,
+        );
+        assert!(dep_msg.contains("descontinuado"), "unexpected message: {dep_msg}");
 
         assert!(friendly_provider_error("api returned status 402: insufficient credits").contains("402"));
         assert!(friendly_provider_error("api returned status 429: free-models-per-min").contains("OpenRouter"));

@@ -1197,6 +1197,16 @@ impl OnethyEngine {
                 system_prompt: system_prompt.clone(),
                 messages: history,
                 tools: available_tools.clone(),
+                reasoning_effort: Some(
+                    match effort {
+                        EffortLevel::Low => "low",
+                        EffortLevel::Medium => "medium",
+                        EffortLevel::High => "high",
+                        EffortLevel::Max => "max",
+                    }
+                    .to_string(),
+                ),
+                supports_reasoning: true,
             };
 
             let mut stream = provider.stream_completion(completion_req).await?;

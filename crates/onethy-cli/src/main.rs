@@ -230,6 +230,7 @@ async fn main() -> Result<()> {
                 "OnethyCode Rust server listening on http://{addr} (logs: {})",
                 onethy_core::logging::hub().file_path().display()
             );
+            engine.refresh_catalog_background();
             onethy_server::serve(engine, addr).await?;
         }
         Some(Commands::Desktop { port }) => {

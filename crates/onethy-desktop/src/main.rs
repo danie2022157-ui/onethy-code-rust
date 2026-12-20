@@ -221,6 +221,7 @@ fn main() {
         .expect("failed to start tokio runtime");
 
     let engine = OnethyEngine::open_default().expect("failed to open OnethyCode Rust engine");
+    engine.refresh_catalog_background();
     let primary_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4096);
     let fallback_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 
