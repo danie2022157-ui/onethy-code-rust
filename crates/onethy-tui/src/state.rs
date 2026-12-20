@@ -193,6 +193,8 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/thinking", "Toggle thinking blocks visibility"),
     ("/effort", "Set reasoning effort (default|none|low|medium|high|max)"),
     ("/auto", "Toggle Omni Fusion / cycle tier"),
+    ("/autopilot", "Switch to Autopilot (auto-approve)"),
+    ("/interactive", "Switch to Interactive (ask before actions)"),
     ("/keep", "Keep reviewed file changes"),
     ("/omni", "Switch to Omni orchestrator"),
     ("/plan", "Switch to Plan agent"),

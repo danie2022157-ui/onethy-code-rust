@@ -1295,11 +1295,25 @@ async fn execute_slash_command(
             );
         }
         "/autopilot" => {
-            state.autopilot = !state.autopilot;
-            state.notify(
-                ToastKind::Info,
-                format!("Autopilot: {}", if state.autopilot { "ON" } else { "OFF" }),
-            );
+            state.autopilot = true;
+            let mode = "autopilot";
+            match backend.set_permission_mode(mode).await {
+                Ok(()) => state.notify(
+                    ToastKind::Success,
+                    "Autopilot ON (auto-approve tools & commands)",
+                ),
+                Err(e) => state.notify(ToastKind::Error, format!("Failed to sync mode: {e}")),
+            }
+        }
+        "/interactive" | "/ask" => {
+            state.autopilot = false;
+            match backend.set_permission_mode("interactive").await {
+                Ok(()) => state.notify(
+                    ToastKind::Info,
+                    "Interactive ON (ask before protected actions)",
+                ),
+                Err(e) => state.notify(ToastKind::Error, format!("Failed to sync mode: {e}")),
+            }
         }
         "/omni" | "/plan" | "/reviewer" | "/architect" | "/coder" | "/librarian" => {
             let id = cmd.trim_start_matches('/').to_string();

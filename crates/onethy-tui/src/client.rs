@@ -332,6 +332,28 @@ impl TuiBackend {
         }
     }
 
+    pub async fn set_permission_mode(&self, mode: &str) -> Result<()> {
+        let payload = json!({ "permissionMode": mode });
+        match self {
+            Self::Local(engine) => {
+                engine.patch_config_v2(&payload)?;
+                Ok(())
+            }
+            Self::Remote(remote) => {
+                let resp = remote
+                    .http
+                    .patch(remote.url("/api/experimental/config"))
+                    .json(&payload)
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    return Err(anyhow!("config patch returned {}", resp.status()));
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub async fn compact_session(&self, session_id: &str) -> Result<()> {
         match self {
             Self::Local(engine) => {

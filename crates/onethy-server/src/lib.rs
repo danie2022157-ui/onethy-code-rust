@@ -1483,6 +1483,80 @@ mod tests {
             .unwrap();
         assert_eq!(ses_del.status(), reqwest::StatusCode::NO_CONTENT);
 
+        // V2 config GET/PATCH sync + session log SSE + websearch HTML parser + PTY handoff
+        let cfg_patch = client
+            .patch(format!("{base}/api/experimental/config"))
+            .json(&json!({ "permissionMode": "interactive" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cfg_patch.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let cfg_entries: Value = client
+            .get(format!("{base}/api/config"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let cfg_arr = cfg_entries.as_array().expect("config entries array");
+        assert!(!cfg_arr.is_empty());
+        assert_eq!(cfg_arr[0]["type"], "document");
+        assert_eq!(
+            cfg_arr[0]["info"]["experimental"]["permissionMode"],
+            "interactive"
+        );
+
+        let log_404 = client
+            .get(format!("{base}/api/experimental/session/ses_missing_log/log?follow=false"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(log_404.status(), reqwest::StatusCode::NOT_FOUND);
+
+        let ses_for_log: Value = client
+            .post(format!("{base}/api/session"))
+            .json(&json!({ "title": "Log SSE Test" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let log_sid = ses_for_log["data"]["id"].as_str().unwrap().to_string();
+        let log_resp = client
+            .get(format!("{base}/api/experimental/session/{log_sid}/log?follow=false"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(log_resp.status(), reqwest::StatusCode::OK);
+        let log_text = log_resp.text().await.unwrap();
+        assert!(log_text.contains("\"synced\""), "unexpected log sse: {log_text}");
+        let _ = client.delete(format!("{base}/api/session/{log_sid}")).send().await;
+
+        let handoff_empty: Value = client
+            .post(format!("{base}/api/experimental/persistent-pty/handoff"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(handoff_empty["handoff"].is_null());
+
+        let ddg_html = r#"
+          <table>
+            <tr><td><a rel="nofollow" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fdocs&amp;rut=1" class="result-link">Rust &amp; Axum Guide</a></td></tr>
+            <tr><td class="result-snippet">Build <b>fast</b> APIs &#39;natively&#39;.</td></tr>
+          </table>
+        "#;
+        let parsed = v2_routes::parse_ddg_lite_results(ddg_html, 5);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0]["url"], "https://example.com/docs");
+        assert_eq!(parsed[0]["title"], "Rust & Axum Guide");
+        assert_eq!(parsed[0]["content"], "Build fast APIs 'natively'.");
+
         handle.abort();
         let _ = fs::remove_dir_all(root);
     }

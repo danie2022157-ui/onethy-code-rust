@@ -1389,7 +1389,10 @@ impl OnethyEngine {
             }
 
             for (call_id, name, arguments) in &pending_calls {
-                let needs_prompt = cfg.permission_mode == PermissionMode::Interactive
+                // Re-read permission_mode dynamically so toggling Autopilot <-> Interactive
+                // takes effect immediately without restarting the run.
+                let current_mode = self.config().permission_mode;
+                let needs_prompt = current_mode == PermissionMode::Interactive
                     && !always_allowed.read().expect("allowed").contains(name)
                     && registry
                         .definitions()
@@ -1456,7 +1459,7 @@ impl OnethyEngine {
                 );
                 let tool_ctx = ToolContext {
                     workspace_dir: ws_path.to_path_buf(),
-                    permission_mode: PermissionMode::Autopilot,
+                    permission_mode: current_mode,
                     memory_bank: Arc::clone(&self.memory_bank),
                     browser: Arc::clone(&self.browser),
                     always_allowed: Arc::clone(&always_allowed),
@@ -2351,6 +2354,14 @@ impl OnethyEngine {
 
     pub fn patch_config_v2(&self, patch: &Value) -> Result<(), EngineError> {
         let mut cfg = self.config();
+        if let Some(model_str) = patch.get("model").and_then(Value::as_str) {
+            if let Some((p, m)) = model_str.split_once('/') {
+                if !p.trim().is_empty() && !m.trim().is_empty() {
+                    cfg.default_provider = p.trim().to_string();
+                    cfg.default_model = m.trim().to_string();
+                }
+            }
+        }
         if let Some(p) = patch
             .get("default_provider")
             .or_else(|| patch.get("defaultProvider"))
@@ -2370,7 +2381,9 @@ impl OnethyEngine {
             .or_else(|| patch.get("permissionMode"))
             .and_then(Value::as_str)
         {
-            cfg.permission_mode = if mode == "interactive" {
+            cfg.permission_mode = if mode.eq_ignore_ascii_case("interactive")
+                || mode.eq_ignore_ascii_case("ask")
+            {
                 PermissionMode::Interactive
             } else {
                 PermissionMode::Autopilot
@@ -2383,9 +2396,201 @@ impl OnethyEngine {
         {
             cfg.max_steps = steps.max(1) as usize;
         }
+        if let Some(shell_val) = patch.get("shell") {
+            if shell_val.is_null() {
+                self.store.put_setting("default_shell", "")?;
+            } else if let Some(s) = shell_val.as_str() {
+                self.store.put_setting("default_shell", s.trim())?;
+            }
+        }
         self.update_config(cfg)?;
+        self.emit_v2("config.updated", None, json!({}));
         tracing::info!("[config] Updated global configuration");
         Ok(())
+    }
+
+    pub fn config_entries_v2(&self, directory: Option<&str>) -> Vec<Value> {
+        let cfg = self.config();
+        let shell = self
+            .store
+            .get_setting("default_shell")
+            .ok()
+            .flatten()
+            .filter(|s| !s.is_empty());
+        let permission_mode = match cfg.permission_mode {
+            PermissionMode::Interactive => "interactive",
+            PermissionMode::Autopilot => "autopilot",
+        };
+        let mut mcp_map = serde_json::Map::new();
+        for srv in &cfg.mcp_servers {
+            mcp_map.insert(
+                srv.name.clone(),
+                json!({
+                    "enabled": srv.enabled,
+                    "transport": srv.transport,
+                }),
+            );
+        }
+        let mut info = json!({
+            "model": format!("{}/{}", cfg.default_provider, cfg.default_model),
+            "default_agent": "omni",
+            "mcp": Value::Object(mcp_map),
+            "experimental": {
+                "permissionMode": permission_mode,
+                "maxSteps": cfg.max_steps,
+                "defaultProvider": cfg.default_provider,
+                "defaultModel": cfg.default_model,
+            }
+        });
+        if let Some(s) = shell {
+            info["shell"] = json!(s);
+        }
+        let mut entries = vec![json!({
+            "type": "document",
+            "path": self.config_path().to_string_lossy(),
+            "info": info,
+        })];
+        if let Some(dir) = directory {
+            let base = Path::new(dir);
+            for folder in [".omnicode", ".opencode"] {
+                let candidate = base.join(folder);
+                if candidate.is_dir() {
+                    entries.push(json!({
+                        "type": "directory",
+                        "path": candidate.to_string_lossy(),
+                    }));
+                }
+            }
+        }
+        entries
+    }
+
+    pub fn mcp_bridge_tools_v2(&self) -> Vec<Value> {
+        let mut defs = self.mcp.active_tool_definitions();
+        defs.extend(self.tools.definitions());
+        defs.into_iter()
+            .map(|d| {
+                json!({
+                    "name": d.name,
+                    "description": d.description,
+                    "inputSchema": d.input_schema,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn mcp_bridge_call_v2(
+        self: &Arc<Self>,
+        name: &str,
+        arguments: Value,
+        directory: &Path,
+    ) -> Result<Value, String> {
+        let (output, is_error) = if self.mcp.has_tool(name) {
+            self.mcp
+                .call_tool(name, arguments, &self.config().mcp_servers)
+                .await
+                .map_err(|e| e.to_string())?
+        } else {
+            let registry = ToolRegistry::new();
+            let cfg = self.config();
+            let always_allowed = Arc::new(RwLock::new(
+                cfg.always_allowed_tools
+                    .iter()
+                    .cloned()
+                    .collect::<BTreeSet<String>>(),
+            ));
+            let ctx = ToolContext {
+                workspace_dir: directory.to_path_buf(),
+                permission_mode: cfg.permission_mode,
+                memory_bank: Arc::clone(&self.memory_bank),
+                browser: Arc::clone(&self.browser),
+                always_allowed,
+                approval: None,
+                session_id: None,
+                bridge: Some(Arc::new(EngineBridge(Arc::clone(self)))),
+            };
+            let res = registry
+                .call(name, arguments, &ctx)
+                .await
+                .map_err(|e| e.to_string())?;
+            (res.output, res.is_error)
+        };
+        Ok(json!({
+            "content": [{ "type": "text", "text": output }],
+            "isError": is_error,
+        }))
+    }
+
+    pub async fn mcp_bridge_resources_v2(&self) -> Vec<Value> {
+        let mut out: Vec<Value> = self
+            .memory_bank
+            .list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|doc| {
+                json!({
+                    "uri": format!("memory://{}", doc.name),
+                    "name": doc.name,
+                    "mimeType": "text/markdown",
+                })
+            })
+            .collect();
+        let catalog = self.mcp.list_resources(&self.config().mcp_servers).await;
+        out.extend(catalog.resources);
+        out
+    }
+
+    pub fn persistent_pty_handoff_v2(&self, directory: &str) -> Option<Value> {
+        let has_active = !self
+            .v2
+            .persistent_ptys
+            .read()
+            .expect("persistent pty lock")
+            .is_empty();
+        if !has_active {
+            return None;
+        }
+        Some(json!({
+            "directory": directory,
+            "instanceID": format!("onethy-pid-{}", std::process::id()),
+            "ticket": format!("pty_handoff_{}", uuid::Uuid::new_v4().simple()),
+            "expiresAt": now_ms() + 60_000,
+        }))
+    }
+
+    pub async fn generate_decisions_v2(&self, body: &Value) -> Result<Value, String> {
+        let questions = body
+            .get("questions")
+            .and_then(Value::as_array)
+            .filter(|qs| !qs.is_empty())
+            .ok_or_else(|| "questions must be a non-empty array".to_string())?;
+        let mut seen = BTreeSet::new();
+        for q in questions {
+            let name = q
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "every question requires a non-empty name".to_string())?;
+            if !seen.insert(name.to_string()) {
+                return Err(format!("duplicate question name: {name}"));
+            }
+        }
+        let model_ref: Option<ModelRef> = body
+            .get("model")
+            .and_then(|m| serde_json::from_value(m.clone()).ok());
+        let input_parts = body
+            .get("input")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let prompt = build_decisions_prompt(&input_parts, questions);
+        let raw = self
+            .generate_text_v2(&prompt, model_ref, None)
+            .await
+            .map_err(|e| e.to_string())?;
+        let answers = parse_decision_answers(questions, &raw);
+        Ok(json!({ "answers": answers }))
     }
 
     pub fn create_persistent_pty_v2(
@@ -3369,6 +3574,212 @@ fn format_persistent_pty(session_id: &str, p: &onethy_protocol::v2::PtyInfoV2) -
     })
 }
 
+fn build_decisions_prompt(input_parts: &[Value], questions: &[Value]) -> String {
+    let mut evidence = String::new();
+    for part in input_parts {
+        let kind = part.get("type").and_then(Value::as_str).unwrap_or("text");
+        match kind {
+            "text" => {
+                if let Some(t) = part.get("text").and_then(Value::as_str) {
+                    evidence.push_str(t);
+                    evidence.push('\n');
+                }
+            }
+            "json" => {
+                if let Some(v) = part.get("value") {
+                    evidence.push_str(&v.to_string());
+                    evidence.push('\n');
+                }
+            }
+            "file" => {
+                let name = part.get("name").and_then(Value::as_str).unwrap_or("file");
+                let mime = part.get("mime").and_then(Value::as_str).unwrap_or("application/octet-stream");
+                evidence.push_str(&format!("[Attached file: {name} ({mime})]\n"));
+            }
+            _ => {}
+        }
+    }
+    format!(
+        "You are a calibrated decision engine. Evaluate the evidence and answer every question below.\n\
+         Respond with ONLY a valid JSON object matching {{\"answers\": [...]}} in the exact question order.\n\
+         Schemas per question type:\n\
+         - predicate: {{\"type\":\"predicate\",\"name\":\"<name>\",\"probability\":<0..1>}}\n\
+         - choice: {{\"type\":\"choice\",\"name\":\"<name>\",\"choice\":<value>,\"probabilities\":[{{\"value\":<value>,\"probability\":<0..1>}}],\"confidence\":<0..1>}}\n\
+         - score: {{\"type\":\"score\",\"name\":\"<name>\",\"score\":<float index>,\"probabilities\":[{{\"value\":<int>,\"label\":\"<label>\",\"probability\":<0..1>}}],\"confidence\":<0..1>}}\n\n\
+         Evidence:\n{evidence}\n\
+         Questions:\n{}",
+        serde_json::to_string_pretty(questions).unwrap_or_else(|_| "[]".to_string())
+    )
+}
+
+fn extract_json_payload(raw: &str) -> Option<Value> {
+    let trimmed = raw.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        return Some(v);
+    }
+    let unfenced = if let Some(start) = trimmed.find("```") {
+        let after_fence = &trimmed[start + 3..];
+        let body = after_fence
+            .strip_prefix("json")
+            .or_else(|| after_fence.strip_prefix("JSON"))
+            .unwrap_or(after_fence);
+        body.split("```").next().unwrap_or(body).trim()
+    } else {
+        trimmed
+    };
+    if let Ok(v) = serde_json::from_str::<Value>(unfenced) {
+        return Some(v);
+    }
+    let start = unfenced.find(['{', '['])?;
+    let end = unfenced.rfind(['}', ']'])?;
+    if end < start {
+        return None;
+    }
+    serde_json::from_str::<Value>(&unfenced[start..=end]).ok()
+}
+
+fn clamp01(v: f64) -> f64 {
+    if v.is_nan() {
+        0.0
+    } else {
+        v.clamp(0.0, 1.0)
+    }
+}
+
+pub fn parse_decision_answers(questions: &[Value], llm_text: &str) -> Vec<Value> {
+    let parsed = extract_json_payload(llm_text);
+    let raw_answers: Vec<Value> = match parsed {
+        Some(Value::Array(arr)) => arr,
+        Some(Value::Object(mut obj)) => obj
+            .remove("answers")
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+
+    questions
+        .iter()
+        .enumerate()
+        .map(|(idx, q)| {
+            let name = q.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+            let qtype = q.get("type").and_then(Value::as_str).unwrap_or("predicate");
+            let candidate = raw_answers
+                .iter()
+                .find(|a| a.get("name").and_then(Value::as_str) == Some(name.as_str()))
+                .or_else(|| raw_answers.get(idx));
+            let Some(ans) = candidate else {
+                return json!({
+                    "type": "error",
+                    "name": name,
+                    "reason": "parse_error",
+                    "message": "Model did not return an answer for this question",
+                });
+            };
+            match qtype {
+                "predicate" => {
+                    let Some(p) = ans.get("probability").and_then(Value::as_f64) else {
+                        return json!({
+                            "type": "error",
+                            "name": name,
+                            "reason": "parse_error",
+                            "message": "Missing numeric probability for predicate answer",
+                        });
+                    };
+                    json!({
+                        "type": "predicate",
+                        "name": name,
+                        "probability": clamp01(p),
+                    })
+                }
+                "choice" => {
+                    let Some(choice) = ans.get("choice").cloned() else {
+                        return json!({
+                            "type": "error",
+                            "name": name,
+                            "reason": "parse_error",
+                            "message": "Missing choice value in model answer",
+                        });
+                    };
+                    let probs: Vec<Value> = ans
+                        .get("probabilities")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| {
+                                    let val = item.get("value")?.clone();
+                                    let p = clamp01(item.get("probability")?.as_f64()?);
+                                    Some(json!({ "value": val, "probability": p }))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let confidence = ans
+                        .get("confidence")
+                        .and_then(Value::as_f64)
+                        .map(clamp01)
+                        .unwrap_or_else(|| {
+                            probs
+                                .iter()
+                                .find(|p| p.get("value") == Some(&choice))
+                                .and_then(|p| p.get("probability"))
+                                .and_then(Value::as_f64)
+                                .unwrap_or(0.5)
+                        });
+                    json!({
+                        "type": "choice",
+                        "name": name,
+                        "choice": choice,
+                        "probabilities": probs,
+                        "confidence": confidence,
+                    })
+                }
+                "score" => {
+                    let Some(score) = ans.get("score").and_then(Value::as_f64) else {
+                        return json!({
+                            "type": "error",
+                            "name": name,
+                            "reason": "parse_error",
+                            "message": "Missing numeric score in model answer",
+                        });
+                    };
+                    let probs: Vec<Value> = ans
+                        .get("probabilities")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| {
+                                    let value = item.get("value")?.as_i64()?;
+                                    let label = item.get("label")?.as_str()?.to_string();
+                                    let p = clamp01(item.get("probability")?.as_f64()?);
+                                    Some(json!({ "value": value, "label": label, "probability": p }))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let confidence = ans
+                        .get("confidence")
+                        .and_then(Value::as_f64)
+                        .map(clamp01)
+                        .unwrap_or(0.5);
+                    json!({
+                        "type": "score",
+                        "name": name,
+                        "score": score,
+                        "probabilities": probs,
+                        "confidence": confidence,
+                    })
+                }
+                other => json!({
+                    "type": "error",
+                    "name": name,
+                    "reason": "unsupported_type",
+                    "message": format!("Unsupported question type: {other}"),
+                }),
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3465,6 +3876,85 @@ mod tests {
         assert_eq!(summary["sessions"], 0);
         assert_eq!(summary["tokens"]["total"], 0);
         assert!(summary["limits"].is_array());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn parses_decision_answers_and_syncs_config_entries_and_pty_handoff() {
+        let questions = vec![
+            json!({ "type": "predicate", "name": "is_urgent", "instructions": "Urgent?" }),
+            json!({
+                "type": "choice",
+                "name": "route",
+                "instructions": "Pick",
+                "choices": [{ "value": "fast" }, { "value": "deep" }]
+            }),
+            json!({
+                "type": "score",
+                "name": "risk",
+                "instructions": "Rate risk",
+                "levels": [{ "label": "low" }, { "label": "high" }]
+            }),
+            json!({ "type": "predicate", "name": "missing_q", "instructions": "Unanswered" }),
+        ];
+        let llm_reply = r#"```json
+{"answers":[
+  {"type":"predicate","name":"is_urgent","probability":1.4},
+  {"type":"choice","name":"route","choice":"deep","probabilities":[{"value":"fast","probability":0.2},{"value":"deep","probability":0.8}],"confidence":0.8},
+  {"type":"score","name":"risk","score":0.9,"probabilities":[{"value":0,"label":"low","probability":0.1},{"value":1,"label":"high","probability":0.9}],"confidence":0.9}
+]}
+```"#;
+        let answers = parse_decision_answers(&questions, llm_reply);
+        assert_eq!(answers.len(), 4);
+        assert_eq!(answers[0]["type"], "predicate");
+        assert_eq!(answers[0]["probability"], 1.0);
+        assert_eq!(answers[1]["choice"], "deep");
+        assert_eq!(answers[1]["confidence"], 0.8);
+        assert_eq!(answers[2]["type"], "score");
+        assert_eq!(answers[2]["score"], 0.9);
+        assert_eq!(answers[3]["type"], "error");
+        assert_eq!(answers[3]["reason"], "parse_error");
+
+        let root = std::env::temp_dir().join(format!("onethy-cfg-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join(".omnicode")).unwrap();
+        let store = Arc::new(OnethyStore::open(root.join("db.redb")).unwrap());
+        let mem = Arc::new(GlobalMemoryBank::new(root.join("mem")).unwrap());
+        let cfg = Arc::new(ConfigStore::new(root.join("config.toml")));
+        let custom = Arc::new(CustomizationsStore::new(root.join("custom")));
+        let engine = OnethyEngine::with_dependencies(
+            store,
+            mem,
+            cfg,
+            custom,
+            Arc::new(default_provider_factory),
+        )
+        .unwrap();
+
+        assert!(engine.persistent_pty_handoff_v2(".").is_none());
+        engine
+            .v2
+            .persistent_ptys
+            .write()
+            .unwrap()
+            .insert("pty_test_1".to_string(), "ses_test".to_string());
+        let handoff = engine
+            .persistent_pty_handoff_v2(&root.to_string_lossy())
+            .expect("handoff when active pty exists");
+        assert!(handoff["ticket"].as_str().unwrap().starts_with("pty_handoff_"));
+        assert!(handoff["instanceID"].as_str().unwrap().starts_with("onethy-pid-"));
+        assert!(handoff["expiresAt"].as_i64().unwrap() > 0);
+
+        engine
+            .patch_config_v2(&json!({ "permissionMode": "interactive", "shell": "pwsh.exe" }))
+            .unwrap();
+        assert_eq!(engine.config().permission_mode, PermissionMode::Interactive);
+        let entries = engine.config_entries_v2(Some(&root.to_string_lossy()));
+        assert!(entries.len() >= 2);
+        assert_eq!(entries[0]["type"], "document");
+        assert_eq!(entries[0]["info"]["experimental"]["permissionMode"], "interactive");
+        assert_eq!(entries[0]["info"]["shell"], "pwsh.exe");
+        assert_eq!(entries[1]["type"], "directory");
 
         let _ = fs::remove_dir_all(root);
     }

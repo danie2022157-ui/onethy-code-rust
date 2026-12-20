@@ -725,8 +725,13 @@ async fn worktree_remove(
     StatusCode::NO_CONTENT
 }
 
-async fn config_v2_get() -> impl IntoResponse {
-    Json(Vec::<Value>::new())
+async fn config_v2_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+) -> impl IntoResponse {
+    let dir = extract_directory(&headers, q.as_deref());
+    Json(state.engine.config_entries_v2(Some(&dir)))
 }
 
 async fn config_shells() -> impl IntoResponse {
@@ -2262,11 +2267,16 @@ async fn websearch_run(
     let dir = extract_directory(&headers, q.as_deref());
     let query = body.get("query").and_then(Value::as_str).unwrap_or("");
     let Ok(client) = reqwest::Client::builder()
+        .http1_only()
         .timeout(Duration::from_secs(15))
         .user_agent("Mozilla/5.0 OnethyCode-Rust")
         .build()
     else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "http client init failed" }))).into_response();
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "http client init failed" })),
+        )
+            .into_response();
     };
     let text = match client
         .get("https://lite.duckduckgo.com/lite/")
@@ -2276,10 +2286,149 @@ async fn websearch_run(
     {
         Ok(resp) => resp.text().await.unwrap_or_default(),
         Err(e) => {
-            return (StatusCode::BAD_GATEWAY, Json(json!({ "error": e.to_string() }))).into_response();
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response();
         }
     };
-    loc_env(&dir, json!({ "query": query, "results": [{ "snippet": text.chars().take(4000).collect::<String>() }] })).into_response()
+    let results = parse_ddg_lite_results(&text, 10);
+    loc_env(
+        &dir,
+        json!({
+            "providerID": "duckduckgo",
+            "query": query,
+            "results": results,
+        }),
+    )
+    .into_response()
+}
+
+fn strip_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    decode_html_entities(&out)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn decode_html_entities(input: &str) -> String {
+    let mut s = input
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&nbsp;", " ");
+    if let Ok(num_re) = regex::Regex::new(r"&#(\d+);") {
+        s = num_re
+            .replace_all(&s, |caps: &regex::Captures<'_>| {
+                caps[1]
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(|c| c.to_string())
+                    .unwrap_or_default()
+            })
+            .into_owned();
+    }
+    if let Ok(hex_re) = regex::Regex::new(r"&#x([0-9a-fA-F]+);") {
+        s = hex_re
+            .replace_all(&s, |caps: &regex::Captures<'_>| {
+                u32::from_str_radix(&caps[1], 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(|c| c.to_string())
+                    .unwrap_or_default()
+            })
+            .into_owned();
+    }
+    s
+}
+
+fn unwrap_ddg_url(raw_href: &str) -> String {
+    let href = decode_html_entities(raw_href.trim());
+    let normalized = if href.starts_with("//") {
+        format!("https:{href}")
+    } else if href.starts_with("/l/?") {
+        format!("https://duckduckgo.com{href}")
+    } else {
+        href
+    };
+    if let Ok(parsed) = url::Url::parse(&normalized) {
+        if parsed.path().starts_with("/l/") {
+            for (k, v) in parsed.query_pairs() {
+                if k == "uddg" && !v.trim().is_empty() {
+                    return v.into_owned();
+                }
+            }
+        }
+    }
+    normalized
+}
+
+pub fn parse_ddg_lite_results(html: &str, max_results: usize) -> Vec<Value> {
+    let link_re = regex::Regex::new(
+        r#"(?is)<a\b[^>]*class=['"][^'"]*result-link[^'"]*['"][^>]*href=['"]([^'"]+)['"][^>]*>(.*?)</a>"#,
+    )
+    .expect("ddg link regex");
+    let link_re_alt = regex::Regex::new(
+        r#"(?is)<a\b[^>]*href=['"]([^'"]+)['"][^>]*class=['"][^'"]*result-link[^'"]*['"][^>]*>(.*?)</a>"#,
+    )
+    .expect("ddg alt link regex");
+    let snippet_re = regex::Regex::new(
+        r#"(?is)<td\b[^>]*class=['"][^'"]*result-snippet[^'"]*['"][^>]*>(.*?)</td>"#,
+    )
+    .expect("ddg snippet regex");
+    let fallback_re = regex::Regex::new(
+        r#"(?is)<a\b[^>]*rel=['"]nofollow['"][^>]*href=['"]((?:https?:|//|/l/\?)[^'"]+)['"][^>]*>(.*?)</a>"#,
+    )
+    .expect("ddg fallback regex");
+
+    let mut links: Vec<(String, String)> = link_re
+        .captures_iter(html)
+        .chain(link_re_alt.captures_iter(html))
+        .map(|cap| (unwrap_ddg_url(&cap[1]), strip_html_tags(&cap[2])))
+        .filter(|(u, t)| !u.is_empty() && !t.is_empty())
+        .collect();
+    if links.is_empty() {
+        links = fallback_re
+            .captures_iter(html)
+            .map(|cap| (unwrap_ddg_url(&cap[1]), strip_html_tags(&cap[2])))
+            .filter(|(u, t)| (u.starts_with("http://") || u.starts_with("https://")) && !t.is_empty())
+            .collect();
+    }
+    let snippets: Vec<String> = snippet_re
+        .captures_iter(html)
+        .map(|cap| strip_html_tags(&cap[1]))
+        .collect();
+
+    links
+        .into_iter()
+        .enumerate()
+        .take(max_results)
+        .map(|(i, (url, title))| {
+            let content = snippets.get(i).cloned().unwrap_or_default();
+            json!({
+                "url": url,
+                "title": title,
+                "content": content,
+                "snippet": content,
+                "time": {},
+            })
+        })
+        .collect()
 }
 
 async fn config_v2_patch(
@@ -2482,10 +2631,81 @@ async fn session_review_decide(
     Json(DataEnvelope { data: item })
 }
 
-async fn session_log_sse() -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let synced = json!({ "type": "synced" }).to_string();
-    let initial = stream::once(async move { Ok::<Event, Infallible>(Event::default().data(synced)) });
-    Sse::new(initial).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("heartbeat"))
+async fn session_log_sse(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    RawQuery(q): RawQuery,
+) -> Response {
+    match state.engine.get_session_v2(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return tagged_error(
+                StatusCode::NOT_FOUND,
+                "SessionNotFoundError",
+                &[("sessionID", &id)],
+                format!("Session not found: {id}"),
+            );
+        }
+        Err(e) => return ApiError::from(e).into_response(),
+    }
+    let params = parse_query_params(q.as_deref());
+    let after = query_param(&params, "after")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let follow = query_param(&params, "follow")
+        .map(|s| !matches!(s.to_ascii_lowercase().as_str(), "false" | "0" | "no"))
+        .unwrap_or(true);
+
+    // Subscribe BEFORE snapshotting so no live events are missed between replay and follow.
+    let rx = state.engine.subscribe_v2();
+    let messages = state.engine.list_messages_v2(&id).unwrap_or_default();
+    let mut initial_items: Vec<Result<Event, Infallible>> = Vec::new();
+    let mut last_seq = 0u64;
+    for (idx, msg) in messages.into_iter().enumerate() {
+        let seq = (idx as u64) + 1;
+        last_seq = seq;
+        if seq <= after {
+            continue;
+        }
+        let payload = json!({
+            "type": "session.message",
+            "seq": seq,
+            "sessionID": id,
+            "data": msg,
+        });
+        initial_items.push(Ok(Event::default().data(payload.to_string())));
+    }
+    initial_items.push(Ok(Event::default().data(json!({ "type": "synced" }).to_string())));
+
+    let replay = stream::iter(initial_items);
+    let sid_filter = id.clone();
+    let live_seq = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(last_seq));
+    let live = BroadcastStream::new(rx).filter_map(move |item| {
+        if !follow {
+            return None;
+        }
+        let evt = item.ok()?;
+        if evt.data.get("sessionID").and_then(Value::as_str) != Some(sid_filter.as_str()) {
+            return None;
+        }
+        let seq = live_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let payload = json!({
+            "id": evt.id,
+            "type": evt.event_type,
+            "seq": seq,
+            "created": evt.created,
+            "data": evt.data,
+        });
+        Some(Ok::<Event, Infallible>(Event::default().data(payload.to_string())))
+    });
+
+    if follow {
+        Sse::new(replay.chain(live))
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("heartbeat"))
+            .into_response()
+    } else {
+        Sse::new(replay).into_response()
+    }
 }
 
 async fn session_wait(
@@ -2687,8 +2907,13 @@ async fn persistent_pty_read(
     })
 }
 
-async fn persistent_pty_handoff() -> impl IntoResponse {
-    Json(json!({ "handoff": Value::Null }))
+async fn persistent_pty_handoff(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+) -> impl IntoResponse {
+    let dir = extract_directory(&headers, q.as_deref());
+    Json(json!({ "handoff": state.engine.persistent_pty_handoff_v2(&dir) }))
 }
 
 async fn persistent_pty_get(
@@ -2816,86 +3041,282 @@ async fn generate_image(
     Json(body): Json<Value>,
 ) -> Response {
     let keys = state.engine.saved_keys_map();
-    let api_key = keys
-        .get("openai")
-        .cloned()
-        .or_else(|| std::env::var("OPENAI_API_KEY").ok())
-        .filter(|k| !k.trim().is_empty());
-    let Some(api_key) = api_key else {
+    let requested_provider = body
+        .get("model")
+        .and_then(|m| m.get("providerID"))
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase);
+    let requested_model = body
+        .get("model")
+        .and_then(|m| m.get("id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let prompt = body.get("prompt").and_then(Value::as_str).unwrap_or("");
+    if prompt.trim().is_empty() {
+        return tagged_error(
+            StatusCode::BAD_REQUEST,
+            "InvalidRequestError",
+            &[],
+            "prompt is required for image generation",
+        );
+    }
+
+    let lookup_key = |provider: &str, envs: &[&str]| -> Option<String> {
+        keys.get(provider)
+            .cloned()
+            .or_else(|| envs.iter().find_map(|e| std::env::var(e).ok()))
+            .filter(|k| !k.trim().is_empty())
+    };
+    let openai_key = lookup_key("openai", &["OPENAI_API_KEY"]);
+    let google_key = lookup_key("google", &["GOOGLE_API_KEY", "GEMINI_API_KEY"])
+        .or_else(|| lookup_key("gemini", &["GEMINI_API_KEY"]));
+    let openrouter_key = lookup_key("openrouter", &["OPENROUTER_API_KEY"]);
+
+    let chosen = match requested_provider.as_deref() {
+        Some("google") | Some("gemini") => ("google", google_key.clone()),
+        Some("openrouter") => ("openrouter", openrouter_key.clone()),
+        Some("openai") => ("openai", openai_key.clone()),
+        _ => {
+            if openai_key.is_some() {
+                ("openai", openai_key.clone())
+            } else if google_key.is_some() {
+                ("google", google_key.clone())
+            } else {
+                ("openrouter", openrouter_key.clone())
+            }
+        }
+    };
+    let (provider, Some(api_key)) = chosen else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "OpenAI API key not configured for image generation" })),
+            Json(json!({
+                "error": "No API key configured for image generation (supported: openai, google/gemini, openrouter)"
+            })),
         )
             .into_response();
     };
-    let prompt = body.get("prompt").and_then(Value::as_str).unwrap_or("");
-    let size = body.get("size").and_then(Value::as_str).unwrap_or("1024x1024");
-    let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(60)).build() else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "http client failed" }))).into_response();
+
+    let Ok(client) = reqwest::Client::builder()
+        .http1_only()
+        .timeout(Duration::from_secs(90))
+        .build()
+    else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "http client failed" })),
+        )
+            .into_response();
     };
-    let resp = match client
-        .post("https://api.openai.com/v1/images/generations")
-        .bearer_auth(&api_key)
-        .json(&json!({
-            "model": "gpt-image-1",
-            "prompt": prompt,
-            "size": size,
-            "response_format": "b64_json"
-        }))
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => return (StatusCode::BAD_GATEWAY, Json(json!({ "error": e.to_string() }))).into_response(),
-    };
-    let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-    let images: Vec<Value> = val
-        .get("data")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| {
-                    item.get("b64_json").and_then(Value::as_str).map(|b64| {
-                        json!({ "base64": b64, "mimeType": "image/png" })
-                    })
+
+    let aspect = body.get("aspect").and_then(Value::as_str);
+    let size = body
+        .get("size")
+        .and_then(Value::as_str)
+        .unwrap_or(match aspect {
+            Some("16:9") | Some("4:3") | Some("3:2") => "1536x1024",
+            Some("9:16") | Some("3:4") | Some("2:3") => "1024x1536",
+            _ => "1024x1024",
+        });
+
+    let images: Vec<Value> = match provider {
+        "openai" => {
+            let model = requested_model.unwrap_or("gpt-image-1");
+            let n = body.get("n").and_then(Value::as_u64).unwrap_or(1).clamp(1, 4);
+            let resp = match client
+                .post("https://api.openai.com/v1/images/generations")
+                .bearer_auth(&api_key)
+                .json(&json!({
+                    "model": model,
+                    "prompt": prompt,
+                    "n": n,
+                    "size": size,
+                    "response_format": "b64_json"
+                }))
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({ "error": e.to_string() })),
+                    )
+                        .into_response();
+                }
+            };
+            let status = resp.status();
+            let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+            if !status.is_success() {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "error": format!("openai image api returned {status}: {val}") })),
+                )
+                    .into_response();
+            }
+            val.get("data")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            item.get("b64_json").and_then(Value::as_str).map(|b64| {
+                                json!({
+                                    "type": "image",
+                                    "data": b64,
+                                    "mime": "image/png",
+                                    "base64": b64,
+                                    "mimeType": "image/png",
+                                })
+                            })
+                        })
+                        .collect()
                 })
-                .collect()
-        })
-        .unwrap_or_default();
+                .unwrap_or_default()
+        }
+        "google" => {
+            let model = requested_model.unwrap_or("gemini-2.0-flash-preview-image-generation");
+            let url = format!(
+                "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            );
+            let resp = match client
+                .post(&url)
+                .query(&[("key", api_key.as_str())])
+                .json(&json!({
+                    "contents": [{ "parts": [{ "text": prompt }] }],
+                    "generationConfig": { "responseModalities": ["IMAGE", "TEXT"] }
+                }))
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({ "error": e.to_string() })),
+                    )
+                        .into_response();
+                }
+            };
+            let status = resp.status();
+            let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+            if !status.is_success() {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "error": format!("google image api returned {status}: {val}") })),
+                )
+                    .into_response();
+            }
+            val.get("candidates")
+                .and_then(Value::as_array)
+                .map(|cands| {
+                    cands
+                        .iter()
+                        .flat_map(|c| {
+                            c.get("content")
+                                .and_then(|ct| ct.get("parts"))
+                                .and_then(Value::as_array)
+                                .cloned()
+                                .unwrap_or_default()
+                        })
+                        .filter_map(|part| {
+                            let inline = part.get("inlineData")?;
+                            let b64 = inline.get("data").and_then(Value::as_str)?;
+                            let mime = inline
+                                .get("mimeType")
+                                .and_then(Value::as_str)
+                                .unwrap_or("image/png");
+                            Some(json!({
+                                "type": "image",
+                                "data": b64,
+                                "mime": mime,
+                                "base64": b64,
+                                "mimeType": mime,
+                            }))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+        _ => {
+            let model = requested_model.unwrap_or("google/gemini-2.5-flash-image-preview");
+            let resp = match client
+                .post("https://openrouter.ai/api/v1/chat/completions")
+                .bearer_auth(&api_key)
+                .header("HTTP-Referer", "https://onethycode.local")
+                .header("X-Title", "OnethyCode")
+                .json(&json!({
+                    "model": model,
+                    "messages": [{ "role": "user", "content": prompt }],
+                    "modalities": ["image", "text"]
+                }))
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({ "error": e.to_string() })),
+                    )
+                        .into_response();
+                }
+            };
+            let status = resp.status();
+            let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+            if !status.is_success() {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "error": format!("openrouter image api returned {status}: {val}") })),
+                )
+                    .into_response();
+            }
+            val.get("choices")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|ch| ch.get("message"))
+                .and_then(|m| m.get("images"))
+                .and_then(Value::as_array)
+                .map(|imgs| {
+                    imgs.iter()
+                        .filter_map(|img| {
+                            let url = img.get("image_url").and_then(|u| u.get("url")).and_then(Value::as_str)?;
+                            let rest = url.strip_prefix("data:")?;
+                            let (meta, b64) = rest.split_once(";base64,")?;
+                            let mime = if meta.is_empty() { "image/png" } else { meta };
+                            Some(json!({
+                                "type": "image",
+                                "data": b64,
+                                "mime": mime,
+                                "base64": b64,
+                                "mimeType": mime,
+                            }))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+    };
+
     Json(DataEnvelope {
         data: json!({ "images": images }),
     })
     .into_response()
 }
 
-async fn generate_decisions(Json(body): Json<Value>) -> impl IntoResponse {
-    let answers: Vec<Value> = body
-        .get("questions")
-        .and_then(Value::as_array)
-        .map(|qs| {
-            qs.iter()
-                .map(|q| {
-                    let kind = q.get("type").and_then(Value::as_str).unwrap_or("predicate");
-                    match kind {
-                        "choice" => {
-                            let first = q
-                                .get("choices")
-                                .and_then(Value::as_array)
-                                .and_then(|c| c.first())
-                                .cloned()
-                                .unwrap_or_else(|| json!(""));
-                            json!({ "type": "choice", "choice": first, "probability": 0.5 })
-                        }
-                        "score" => json!({ "type": "score", "score": 0.5 }),
-                        _ => json!({ "type": "predicate", "answer": false, "probability": 0.5 }),
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    Json(DataEnvelope {
-        data: json!({ "answers": answers }),
-    })
+async fn generate_decisions(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Response {
+    match state.engine.generate_decisions_v2(&body).await {
+        Ok(data) => Json(DataEnvelope { data }).into_response(),
+        Err(msg) if msg.contains("questions") || msg.contains("question") => {
+            tagged_error(StatusCode::BAD_REQUEST, "InvalidRequestError", &[], msg)
+        }
+        Err(msg) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "_tag": "ProviderRequestError", "message": msg })),
+        )
+            .into_response(),
+    }
 }
 
 async fn media_get(Path(hash): Path<String>) -> Response {
@@ -3033,9 +3454,33 @@ pub async fn serve_web_asset(Path(file): Path<String>) -> Response {
     };
     let mime = guess_mime(&asset_path);
 
+    if file.starts_with("current-") && file.ends_with(".js") {
+        if let Ok(text) = String::from_utf8(bytes.clone()) {
+            let sync_default_from = r#"setAutoApproveDefault(e){t(`permissions`,`autoApprove`,e)}"#;
+            let sync_default_to = r#"setAutoApproveDefault(e){t(`permissions`,`autoApprove`,e),fetch("/api/experimental/config",{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({permissionMode:e?"autopilot":"interactive"})}).catch(()=>{})}"#;
+            let sync_default_from_dq = r#"setAutoApproveDefault(e){t("permissions","autoApprove",e)}"#;
+            let sync_override_from = r#"setAutoApproveOverride(n,r){let i={...e.permissions?.autoApproveProjects};r===void 0?delete i[n]:i[n]=r,t(`permissions`,`autoApproveProjects`,it(i))}"#;
+            let sync_override_to = r#"setAutoApproveOverride(n,r){let i={...e.permissions?.autoApproveProjects};r===void 0?delete i[n]:i[n]=r,t(`permissions`,`autoApproveProjects`,it(i)),typeof r=="boolean"&&fetch("/api/experimental/config",{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({permissionMode:r?"autopilot":"interactive"})}).catch(()=>{})}"#;
+            let patched = text
+                .replace(sync_default_from, sync_default_to)
+                .replace(sync_default_from_dq, sync_default_to)
+                .replace(sync_override_from, sync_override_to);
+            if patched.len() != text.len() {
+                return (
+                    [
+                        (header::CONTENT_TYPE, mime),
+                        (header::CACHE_CONTROL, "no-cache"),
+                    ],
+                    Body::from(patched),
+                )
+                    .into_response();
+            }
+        }
+    }
+
     if file.starts_with("index-") && file.ends_with(".js") {
         if let Ok(text) = String::from_utf8(bytes.clone()) {
-            let patch = r#"platform:`web`,async openDirectoryPickerDialog(){const r=await fetch("/api/experimental/desktop/pick-directory",{method:"POST"});if(!r.ok)return null;const d=await r.json();return d.path||null},async openPath(path,app){await fetch("/api/experimental/desktop/open-path",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path,app})})},async revealPath(path){const r=await fetch("/api/experimental/desktop/reveal-path",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path})});return r.ok},async notify(title,body){const r=await fetch("/api/experimental/desktop/notify",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({title,body})});return r.ok},async checkUpdate(){const r=await fetch("/api/experimental/desktop/check-updates");if(!r.ok)return null;return r.json()},async downloadUpdate(){const r=await fetch("/api/experimental/desktop/download-update",{method:"POST"});if(!r.ok)throw new Error("HTTP "+r.status);return r.json()},async readLogs(o={}){const p=new URLSearchParams();if(o.source)p.set("source",o.source);if(o.level)p.set("level",o.level);if(o.search)p.set("search",o.search);if(o.lines)p.set("lines",String(o.lines));const r=await fetch("/api/experimental/logs?"+p.toString());if(!r.ok)throw new Error("HTTP "+r.status);return r.json()},async exportDebugLogs(){const r=await fetch("/api/experimental/logs/export",{method:"POST"});if(!r.ok)throw new Error("HTTP "+r.status);const d=await r.json();return d.path},draftStore:"#;
+            let patch = r#"platform:`web`,async openDirectoryPickerDialog(){const r=await fetch("/api/experimental/desktop/pick-directory",{method:"POST"});if(!r.ok)return null;const d=await r.json();return d.path||null},async openFilePickerDialog(o={}){const r=await fetch("/api/experimental/desktop/pick-files",{method:"POST"});if(!r.ok)return null;const d=await r.json();const paths=Array.isArray(d.paths)?d.paths:[];return o&&o.multiple?paths:(paths[0]||null)},openLink(u){if(!u)return;if(/^https?:|^mailto:/i.test(u)){window.open(u,"_blank","noopener,noreferrer");return}fetch("/api/experimental/desktop/open-path",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path:u})})},async openPath(path,app){await fetch("/api/experimental/desktop/open-path",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path,app})})},async revealPath(path){const r=await fetch("/api/experimental/desktop/reveal-path",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path})});return r.ok},async notify(title,body){const r=await fetch("/api/experimental/desktop/notify",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({title,body})});return r.ok},async checkUpdate(){const r=await fetch("/api/experimental/desktop/check-updates");if(!r.ok)return null;return r.json()},async downloadUpdate(){const r=await fetch("/api/experimental/desktop/download-update",{method:"POST"});if(!r.ok)throw new Error("HTTP "+r.status);return r.json()},async readLogs(o={}){const p=new URLSearchParams();if(o.source)p.set("source",o.source);if(o.level)p.set("level",o.level);if(o.search)p.set("search",o.search);if(o.lines)p.set("lines",String(o.lines));const r=await fetch("/api/experimental/logs?"+p.toString());if(!r.ok)throw new Error("HTTP "+r.status);return r.json()},async exportDebugLogs(){const r=await fetch("/api/experimental/logs/export",{method:"POST"});if(!r.ok)throw new Error("HTTP "+r.status);const d=await r.json();return d.path},draftStore:"#;
             let mut patched = text
                 .replace("platform:`web`,draftStore:", patch)
                 .replace("platform:\"web\",draftStore:", patch);
@@ -3110,28 +3555,83 @@ async fn fs_watch_stop(
     StatusCode::NO_CONTENT
 }
 
-async fn mcp_client_ws(ws: WebSocketUpgrade) -> impl IntoResponse {
-    ws.on_upgrade(|mut socket| async move {
-        tracing::info!("[mcp] Client MCP WebSocket attached");
+async fn mcp_client_ws(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    let dir = extract_directory(&headers, q.as_deref());
+    ws.on_upgrade(move |mut socket| async move {
+        tracing::info!("[mcp] Client MCP WebSocket attached dir={dir}");
         while let Some(Ok(msg)) = socket.recv().await {
             match msg {
                 WsMessage::Text(txt) => {
                     if let Ok(req) = serde_json::from_str::<Value>(&txt) {
-                        let id = req.get("id").cloned().unwrap_or(Value::Null);
+                        let Some(id) = req.get("id").cloned() else {
+                            // JSON-RPC notifications (e.g. notifications/initialized) do not receive replies.
+                            continue;
+                        };
                         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
                         let reply = match method {
                             "initialize" => json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
                                 "result": {
                                     "protocolVersion": "2024-11-05",
-                                    "capabilities": { "tools": {} },
-                                    "serverInfo": { "name": "OnethyCode-Rust", "version": env!("CARGO_PKG_VERSION") }
+                                    "capabilities": {
+                                        "tools": { "listChanged": true },
+                                        "resources": {}
+                                    },
+                                    "serverInfo": {
+                                        "name": "OnethyCode-Rust",
+                                        "version": env!("CARGO_PKG_VERSION")
+                                    }
                                 }
                             }),
                             "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
-                            "tools/list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": [] } }),
-                            _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                            "tools/list" => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "tools": state.engine.mcp_bridge_tools_v2() }
+                            }),
+                            "tools/call" => {
+                                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                                let args = params
+                                    .get("arguments")
+                                    .cloned()
+                                    .unwrap_or_else(|| json!({}));
+                                match state
+                                    .engine
+                                    .mcp_bridge_call_v2(name, args, FsPath::new(&dir))
+                                    .await
+                                {
+                                    Ok(result) => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": result
+                                    }),
+                                    Err(err) => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": { "code": -32000, "message": err }
+                                    }),
+                                }
+                            }
+                            "resources/list" => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "resources": state.engine.mcp_bridge_resources_v2().await }
+                            }),
+                            _ => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {
+                                    "code": -32601,
+                                    "message": format!("Method not found: {method}")
+                                }
+                            }),
                         };
                         let _ = socket.send(WsMessage::Text(reply.to_string())).await;
                     }
