@@ -158,10 +158,20 @@ async fn handle_sse_event(
                 state.active_tool_note = None;
             }
         }
-        "session.execution.completed"
+        "session.execution.succeeded"
+        | "session.execution.completed"
         | "session.execution.failed"
         | "session.execution.interrupted" => {
             if evt_sid == active_id.as_deref() {
+                if evt.event_type == "session.execution.failed" {
+                    let msg = evt
+                        .data
+                        .get("error")
+                        .and_then(|e| e.get("message"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Execution failed");
+                    state.notify(ToastKind::Error, msg.to_string());
+                }
                 state.busy = false;
                 state.streaming_text.clear();
                 state.streaming_reasoning.clear();
@@ -176,6 +186,56 @@ async fn handle_sse_event(
                 state.sessions = backend.list_sessions().await.unwrap_or_default();
             }
         }
+        "session.step.started" => {
+            if evt_sid == active_id.as_deref() {
+                state.busy = true;
+                if let Some(model_val) = evt.data.get("model") {
+                    if let Ok(model) = serde_json::from_value::<ModelRef>(model_val.clone()) {
+                        state.model = model;
+                    }
+                }
+            }
+        }
+        "session.reasoning.started" => {
+            if evt_sid == active_id.as_deref() {
+                state.busy = true;
+                if !state.streaming_reasoning.is_empty() {
+                    state.streaming_reasoning.push('\n');
+                }
+            }
+        }
+        "session.reasoning.delta" => {
+            if evt_sid == active_id.as_deref() {
+                let delta = evt.data.get("delta").and_then(|v| v.as_str()).unwrap_or("");
+                state.streaming_reasoning.push_str(delta);
+            }
+        }
+        "session.reasoning.ended" => {
+            if evt_sid == active_id.as_deref() && state.streaming_reasoning.is_empty() {
+                let text = evt.data.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                state.streaming_reasoning.push_str(text);
+            }
+        }
+        "session.text.started" => {
+            if evt_sid == active_id.as_deref() {
+                state.busy = true;
+                if !state.streaming_text.is_empty() {
+                    state.streaming_text.push('\n');
+                }
+            }
+        }
+        "session.text.delta" => {
+            if evt_sid == active_id.as_deref() {
+                let delta = evt.data.get("delta").and_then(|v| v.as_str()).unwrap_or("");
+                state.streaming_text.push_str(delta);
+            }
+        }
+        "session.text.ended" => {
+            if evt_sid == active_id.as_deref() && state.streaming_text.is_empty() {
+                let text = evt.data.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                state.streaming_text.push_str(text);
+            }
+        }
         "session.delta" => {
             if evt_sid == active_id.as_deref() {
                 let kind = evt.data.get("kind").and_then(|v| v.as_str()).unwrap_or("text");
@@ -187,18 +247,26 @@ async fn handle_sse_event(
                 }
             }
         }
-        "session.tool.started" => {
+        "session.tool.input.started" | "session.tool.called" | "session.tool.started" => {
             if evt_sid == active_id.as_deref() {
-                let tool = evt.data.get("tool").and_then(|v| v.as_str()).unwrap_or("tool");
+                let tool = evt
+                    .data
+                    .get("name")
+                    .or_else(|| evt.data.get("tool"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("tool");
                 state.active_tool_note = Some(format!("Running {tool}..."));
             }
         }
-        "session.tool.completed" | "session.tool.error" => {
+        "session.tool.success"
+        | "session.tool.failed"
+        | "session.tool.completed"
+        | "session.tool.error" => {
             if evt_sid == active_id.as_deref() {
                 state.active_tool_note = None;
             }
         }
-        "permission.requested" => {
+        "permission.asked" | "permission.requested" => {
             if let Ok(req) =
                 serde_json::from_value::<onethy_protocol::v2::PermissionRequestV2>(evt.data.clone())
             {
@@ -206,9 +274,52 @@ async fn handle_sse_event(
                 state.perm_selected_btn = 0;
             }
         }
-        "form.requested" => {
-            state.pending_form = Some(evt.data);
+        "permission.replied" => {
+            let reply_id = evt
+                .data
+                .get("requestID")
+                .or_else(|| evt.data.get("id"))
+                .and_then(|v| v.as_str());
+            if let (Some(reply_id), Some(ref pending)) = (reply_id, &state.pending_perm) {
+                if pending.id == reply_id {
+                    state.pending_perm = None;
+                }
+            }
+        }
+        "form.created" | "form.requested" => {
+            let form = evt.data.get("form").cloned().unwrap_or(evt.data);
+            state.pending_form = Some(form);
             state.form_selected_idx = 0;
+        }
+        "form.replied" | "form.cancelled" => {
+            let form_id = evt.data.get("id").and_then(|v| v.as_str());
+            if let (Some(form_id), Some(ref pending)) = (form_id, &state.pending_form) {
+                if pending.get("id").and_then(|v| v.as_str()) == Some(form_id) {
+                    state.pending_form = None;
+                }
+            }
+        }
+        "session.model.selected" => {
+            if evt_sid == active_id.as_deref() {
+                if let Some(model_val) = evt.data.get("model") {
+                    if let Ok(model) = serde_json::from_value::<ModelRef>(model_val.clone()) {
+                        state.model = model;
+                    }
+                }
+            }
+        }
+        "session.agent.selected" => {
+            if evt_sid == active_id.as_deref() {
+                if let Some(agent) = evt.data.get("agent").and_then(|v| v.as_str()) {
+                    state.agent_id = agent.to_string();
+                }
+            }
+        }
+        "model.updated" | "provider.updated" => {
+            state.models = backend.list_models().await;
+        }
+        "mcp.updated" => {
+            state.mcp_servers = backend.list_mcp().await;
         }
         "session.created" | "session.updated" | "session.deleted" | "session.renamed" => {
             state.sessions = backend.list_sessions().await.unwrap_or_default();
@@ -1644,5 +1755,195 @@ mod tests {
         state.manual_effort = Some("max".to_string());
         let overridden = state.route_for_prompt("oi");
         assert_eq!(overridden.variant.as_deref(), Some("max"));
+    }
+
+    #[tokio::test]
+    async fn handle_sse_event_maps_v2_reasoning_tools_perms_forms_and_lifecycle() {
+        use onethy_protocol::v2::EventEnvelopeV2;
+
+        let backend = TuiBackend::Remote(client::RemoteClient::connect("http://127.0.0.1:0".to_string()));
+
+        let sid = "ses_sse_test".to_string();
+        let mut state = TuiState::new(
+            "local".to_string(),
+            "0.2.0".to_string(),
+            ".".to_string(),
+            None,
+            Vec::new(),
+            ModelRef {
+                id: "initial-model".to_string(),
+                provider_id: "opencode".to_string(),
+                variant: None,
+            },
+        );
+        state.active_session_id = Some(sid.clone());
+
+        let mut seq = 0u64;
+        let mut mk_evt = |event_type: &str, data: serde_json::Value| {
+            seq += 1;
+            EventEnvelopeV2 {
+                id: format!("evt_{seq}"),
+                event_type: event_type.to_string(),
+                location: None,
+                metadata: None,
+                created: Some(seq as i64),
+                data,
+            }
+        };
+
+        handle_sse_event(
+            &mut state,
+            &backend,
+            mk_evt("session.reasoning.started", json!({ "sessionID": sid })),
+        )
+        .await;
+        assert!(state.busy);
+
+        handle_sse_event(
+            &mut state,
+            &backend,
+            mk_evt(
+                "session.reasoning.delta",
+                json!({ "sessionID": sid, "delta": "thinking step 1" }),
+            ),
+        )
+        .await;
+        assert_eq!(state.streaming_reasoning, "thinking step 1");
+
+        handle_sse_event(
+            &mut state,
+            &backend,
+            mk_evt(
+                "session.text.delta",
+                json!({ "sessionID": sid, "delta": "hello world" }),
+            ),
+        )
+        .await;
+        assert_eq!(state.streaming_text, "hello world");
+
+        handle_sse_event(
+            &mut state,
+            &backend,
+            mk_evt(
+                "session.tool.called",
+                json!({ "sessionID": sid, "name": "read_file" }),
+            ),
+        )
+        .await;
+        assert_eq!(state.active_tool_note.as_deref(), Some("Running read_file..."));
+
+        handle_sse_event(
+            &mut state,
+            &backend,
+            mk_evt("session.tool.success", json!({ "sessionID": sid })),
+        )
+        .await;
+        assert!(state.active_tool_note.is_none());
+
+        handle_sse_event(
+            &mut state,
+            &backend,
+            mk_evt(
+                "session.model.selected",
+                json!({
+                    "sessionID": sid,
+                    "model": {
+                        "providerID": "github-copilot",
+                        "id": "claude-sonnet-5",
+                        "variant": "high"
+                    }
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(state.model.provider_id, "github-copilot");
+        assert_eq!(state.model.id, "claude-sonnet-5");
+        assert_eq!(state.model.variant.as_deref(), Some("high"));
+
+        handle_sse_event(
+            &mut state,
+            &backend,
+            mk_evt(
+                "permission.asked",
+                json!({
+                    "id": "perm_1",
+                    "sessionID": sid,
+                    "action": "bash",
+                    "resources": ["ls"]
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(
+            state.pending_perm.as_ref().map(|p| p.id.as_str()),
+            Some("perm_1")
+        );
+
+        handle_sse_event(
+            &mut state,
+            &backend,
+            mk_evt(
+                "permission.replied",
+                json!({ "requestID": "perm_1", "sessionID": sid }),
+            ),
+        )
+        .await;
+        assert!(state.pending_perm.is_none());
+
+        handle_sse_event(
+            &mut state,
+            &backend,
+            mk_evt(
+                "form.created",
+                json!({ "form": { "id": "form_1", "sessionID": sid, "title": "Confirm" } }),
+            ),
+        )
+        .await;
+        assert_eq!(
+            state
+                .pending_form
+                .as_ref()
+                .and_then(|f| f.get("id"))
+                .and_then(|v| v.as_str()),
+            Some("form_1")
+        );
+
+        handle_sse_event(
+            &mut state,
+            &backend,
+            mk_evt("form.replied", json!({ "id": "form_1", "sessionID": sid })),
+        )
+        .await;
+        assert!(state.pending_form.is_none());
+
+        handle_sse_event(
+            &mut state,
+            &backend,
+            mk_evt(
+                "session.execution.failed",
+                json!({ "sessionID": sid, "error": { "message": "provider boom" } }),
+            ),
+        )
+        .await;
+        assert!(!state.busy);
+        assert!(state.streaming_reasoning.is_empty());
+        assert!(state.streaming_text.is_empty());
+        assert_eq!(
+            state.toast.as_ref().map(|t| (t.kind, t.message.as_str())),
+            Some((ToastKind::Error, "provider boom"))
+        );
+
+        state.busy = true;
+        state.streaming_reasoning = "r".to_string();
+        state.streaming_text = "t".to_string();
+        handle_sse_event(
+            &mut state,
+            &backend,
+            mk_evt("session.execution.succeeded", json!({ "sessionID": sid })),
+        )
+        .await;
+        assert!(!state.busy);
+        assert!(state.streaming_reasoning.is_empty());
+        assert!(state.streaming_text.is_empty());
     }
 }

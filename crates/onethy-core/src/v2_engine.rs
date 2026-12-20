@@ -466,13 +466,18 @@ impl OnethyEngine {
         if let Some(existing) = self.store.get_session_v2(&id)? {
             return Ok(existing);
         }
+        let mut model = req.model.unwrap_or(default_model);
+        model.variant = model
+            .variant
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
         let info = PublicSessionInfo {
             id: id.clone(),
             parent_id: req.parent_id.clone(),
             fork: None,
             project_id: project.id.clone(),
             agent: Some(req.agent.unwrap_or_else(|| "omni".to_string())),
-            model: Some(req.model.unwrap_or(default_model)),
+            model: Some(model),
             cost: 0.0,
             tokens: TokenUsageInfo::default(),
             outcome: None,
@@ -617,8 +622,12 @@ impl OnethyEngine {
     pub fn switch_session_model_v2(
         &self,
         id: &str,
-        model: ModelRef,
+        mut model: ModelRef,
     ) -> Result<PublicSessionInfo, EngineError> {
+        model.variant = model
+            .variant
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
         let mut s = self
             .store
             .get_session_v2(id)?
@@ -880,11 +889,12 @@ impl OnethyEngine {
             json!({ "sessionID": session_id }),
         );
         tracing::info!(
-            "[session] Run started session={} agent={} model={}/{}",
+            "[session] Run started session={} agent={} model={}/{} variant={:?}",
             session_id,
             agent_id,
             model_ref.provider_id,
-            model_ref.id
+            model_ref.id,
+            model_ref.variant
         );
 
         let run_started = std::time::Instant::now();
@@ -1060,10 +1070,12 @@ impl OnethyEngine {
 
             let step_started = std::time::Instant::now();
             tracing::info!(
-                "[llm] step={} provider={} model={} messages={} tools={}",
+                "[llm] step={} provider={} model={} variant={:?} reasoning={} messages={} tools={}",
                 step,
                 model_ref.provider_id,
                 model_ref.id,
+                reasoning_effort,
+                enable_reasoning,
                 history.len(),
                 step_tools.len()
             );

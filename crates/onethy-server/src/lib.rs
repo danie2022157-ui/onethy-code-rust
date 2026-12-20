@@ -1413,6 +1413,76 @@ mod tests {
             .unwrap();
         assert_eq!(oauth_cancel.status(), reqwest::StatusCode::NO_CONTENT);
 
+        // V2 session model/agent/move 204 contract + variant persistence + 400 validation
+        let ses_create = client
+            .post(format!("{base}/api/session"))
+            .json(&json!({ "title": "Model Switch Test" }))
+            .send()
+            .await
+            .unwrap();
+        assert!(ses_create.status().is_success());
+        let ses_body: Value = ses_create.json().await.unwrap();
+        let ses_id = ses_body["data"]["id"].as_str().unwrap().to_string();
+
+        let switch_bad = client
+            .post(format!("{base}/api/session/{ses_id}/model"))
+            .json(&json!({ "model": { "bad": true } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(switch_bad.status(), reqwest::StatusCode::BAD_REQUEST);
+        let switch_bad_body: Value = switch_bad.json().await.unwrap();
+        assert_eq!(switch_bad_body["_tag"], "InvalidRequestError");
+
+        let switch_ok = client
+            .post(format!("{base}/api/session/{ses_id}/model"))
+            .json(&json!({
+                "model": {
+                    "providerID": "github-copilot",
+                    "id": "claude-sonnet-5",
+                    "variant": "  high  "
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(switch_ok.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let ses_get: Value = client
+            .get(format!("{base}/api/session/{ses_id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ses_get["data"]["model"]["providerID"], "github-copilot");
+        assert_eq!(ses_get["data"]["model"]["id"], "claude-sonnet-5");
+        assert_eq!(ses_get["data"]["model"]["variant"], "high");
+
+        let switch_agent = client
+            .post(format!("{base}/api/session/{ses_id}/agent"))
+            .json(&json!({ "agent": "architect" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(switch_agent.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let move_resp = client
+            .post(format!("{base}/api/session/{ses_id}/move"))
+            .json(&json!({ "directory": root.to_string_lossy() }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(move_resp.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let ses_del = client
+            .delete(format!("{base}/api/session/{ses_id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ses_del.status(), reqwest::StatusCode::NO_CONTENT);
+
         handle.abort();
         let _ = fs::remove_dir_all(root);
     }

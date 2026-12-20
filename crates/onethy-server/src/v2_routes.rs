@@ -1116,30 +1116,40 @@ async fn session_switch_agent(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(body): Json<Value>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<StatusCode, ApiError> {
     let agent = body
         .get("agent")
         .or_else(|| body.get("id"))
         .and_then(Value::as_str)
         .unwrap_or("omni")
         .to_string();
-    let s = state.engine.switch_session_agent_v2(&id, agent)?;
-    Ok(Json(DataEnvelope { data: s }))
+    let _ = state.engine.switch_session_agent_v2(&id, agent)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn session_switch_model(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(body): Json<Value>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
     let model_val = body.get("model").cloned().unwrap_or(body);
-    let model: ModelRef = serde_json::from_value(model_val).unwrap_or(ModelRef {
-        id: "big-pickle".to_string(),
-        provider_id: "opencode".to_string(),
-        variant: None,
-    });
-    let s = state.engine.switch_session_model_v2(&id, model)?;
-    Ok(Json(DataEnvelope { data: s }))
+    let mut model: ModelRef = match serde_json::from_value(model_val) {
+        Ok(m) => m,
+        Err(err) => {
+            return Ok(tagged_error(
+                StatusCode::BAD_REQUEST,
+                "InvalidRequestError",
+                &[],
+                format!("Invalid model payload: {err}"),
+            ));
+        }
+    };
+    model.variant = model
+        .variant
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let _ = state.engine.switch_session_model_v2(&id, model)?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 async fn session_prompt(
@@ -2095,14 +2105,14 @@ async fn session_move(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(body): Json<Value>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<StatusCode, ApiError> {
     let dir = body
         .get("directory")
         .and_then(Value::as_str)
         .unwrap_or(".")
         .to_string();
-    let moved = state.engine.move_session_v2(&id, dir)?;
-    Ok(Json(DataEnvelope { data: moved }))
+    let _ = state.engine.move_session_v2(&id, dir)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn session_shell(

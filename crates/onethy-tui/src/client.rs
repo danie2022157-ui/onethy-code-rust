@@ -48,10 +48,16 @@ impl RemoteClient {
             .timeout(Duration::from_secs(30))
             .build()
             .unwrap_or_default();
+        // Keep a dedicated client without a total request timeout so long-lived SSE
+        // streams are not disconnected every 30s mid-generation.
+        let sse_http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .http1_only()
+            .build()
+            .unwrap_or_default();
         let (tx, _) = broadcast::channel(512);
         let sse_url = format!("{}/api/event", base_url.trim_end_matches('/'));
         let sse_tx = tx.clone();
-        let sse_http = http.clone();
 
         tokio::spawn(async move {
             loop {
@@ -291,12 +297,15 @@ impl TuiBackend {
                 Ok(())
             }
             Self::Remote(remote) => {
-                let _ = remote
+                let resp = remote
                     .http
                     .post(remote.url(&format!("/api/session/{session_id}/agent")))
                     .json(&json!({ "agent": agent }))
                     .send()
                     .await?;
+                if !resp.status().is_success() {
+                    return Err(anyhow!("switch agent returned {}", resp.status()));
+                }
                 Ok(())
             }
         }
@@ -309,12 +318,15 @@ impl TuiBackend {
                 Ok(())
             }
             Self::Remote(remote) => {
-                let _ = remote
+                let resp = remote
                     .http
                     .post(remote.url(&format!("/api/session/{session_id}/model")))
                     .json(&json!({ "model": model }))
                     .send()
                     .await?;
+                if !resp.status().is_success() {
+                    return Err(anyhow!("switch model returned {}", resp.status()));
+                }
                 Ok(())
             }
         }
