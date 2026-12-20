@@ -56,10 +56,14 @@ pub struct ConfiguredProvider {
 
 impl ConfiguredProvider {
     pub fn new(config: ProviderConfig) -> Self {
-        Self {
-            config,
-            client: reqwest::Client::new(),
-        }
+        let client = reqwest::Client::builder()
+            .http1_only()
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .tcp_keepalive(std::time::Duration::from_secs(30))
+            .pool_idle_timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self { config, client }
     }
 
     fn resolve_api_key(&self) -> Result<Option<String>, ProviderError> {
@@ -797,6 +801,45 @@ pub fn parse_openai_sse_lines(lines: &[&str]) -> Vec<StreamDelta> {
     deltas
 }
 
+fn format_reqwest_error(err: &reqwest::Error) -> String {
+    use std::error::Error;
+    let mut parts = vec![err.to_string()];
+    let mut source = err.source();
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !text.is_empty() && !parts.iter().any(|p| p == &text) {
+            parts.push(text);
+        }
+        source = cause.source();
+    }
+    parts.join(": ")
+}
+
+async fn send_request_with_retry<F>(make_req: F) -> Result<reqwest::Response, ProviderError>
+where
+    F: Fn() -> reqwest::RequestBuilder,
+{
+    let delays_ms = [400u64, 900u64];
+    let mut last_err: Option<reqwest::Error> = None;
+    for attempt in 0..=delays_ms.len() {
+        match make_req().send().await {
+            Ok(resp) => return Ok(resp),
+            Err(err) => {
+                last_err = Some(err);
+                if let Some(delay) = delays_ms.get(attempt) {
+                    tokio::time::sleep(std::time::Duration::from_millis(*delay)).await;
+                }
+            }
+        }
+    }
+    Err(ProviderError::Http(
+        last_err
+            .as_ref()
+            .map(format_reqwest_error)
+            .unwrap_or_else(|| "request failed".to_string()),
+    ))
+}
+
 #[async_trait]
 impl LlmProvider for ConfiguredProvider {
     fn id(&self) -> &str {
@@ -813,30 +856,34 @@ impl LlmProvider for ConfiguredProvider {
         let extra_headers = provider_extra_headers(&self.config.id, base);
         let resp = match self.config.kind {
             ProviderKind::OpenAiCompatible => {
-                let mut builder = self
-                    .client
-                    .post(format!("{base}/chat/completions"))
-                    .json(&build_openai_payload(&request));
-                for (name, val) in &extra_headers {
-                    builder = builder.header(*name, *val);
-                }
-                if let Some(key) = api_key {
-                    builder = builder.bearer_auth(key);
-                }
-                builder.send().await.map_err(|e| ProviderError::Http(e.to_string()))?
+                let url = format!("{base}/chat/completions");
+                let payload = build_openai_payload(&request);
+                send_request_with_retry(|| {
+                    let mut builder = self.client.post(&url).json(&payload);
+                    for (name, val) in &extra_headers {
+                        builder = builder.header(*name, *val);
+                    }
+                    if let Some(key) = &api_key {
+                        builder = builder.bearer_auth(key);
+                    }
+                    builder
+                })
+                .await?
             }
             ProviderKind::OpenAiResponses => {
-                let mut builder = self
-                    .client
-                    .post(format!("{base}/responses"))
-                    .json(&build_openai_responses_payload(&request));
-                for (name, val) in &extra_headers {
-                    builder = builder.header(*name, *val);
-                }
-                if let Some(key) = api_key {
-                    builder = builder.bearer_auth(key);
-                }
-                builder.send().await.map_err(|e| ProviderError::Http(e.to_string()))?
+                let url = format!("{base}/responses");
+                let payload = build_openai_responses_payload(&request);
+                send_request_with_retry(|| {
+                    let mut builder = self.client.post(&url).json(&payload);
+                    for (name, val) in &extra_headers {
+                        builder = builder.header(*name, *val);
+                    }
+                    if let Some(key) = &api_key {
+                        builder = builder.bearer_auth(key);
+                    }
+                    builder
+                })
+                .await?
             }
             ProviderKind::Anthropic => {
                 let key = api_key.ok_or_else(|| ProviderError::MissingApiKey(self.config.id.clone()))?;
@@ -845,33 +892,36 @@ impl LlmProvider for ConfiguredProvider {
                 } else {
                     format!("{base}/v1/messages")
                 };
-                let mut builder = self
-                    .client
-                    .post(url)
-                    .header("x-api-key", key)
-                    .header("anthropic-version", "2023-06-01")
-                    .json(&build_anthropic_payload(&request));
-                for (name, val) in &extra_headers {
-                    builder = builder.header(*name, *val);
-                }
-                builder
-                    .send()
-                    .await
-                    .map_err(|e| ProviderError::Http(e.to_string()))?
+                let payload = build_anthropic_payload(&request);
+                send_request_with_retry(|| {
+                    let mut builder = self
+                        .client
+                        .post(&url)
+                        .header("x-api-key", &key)
+                        .header("anthropic-version", "2023-06-01")
+                        .json(&payload);
+                    for (name, val) in &extra_headers {
+                        builder = builder.header(*name, *val);
+                    }
+                    builder
+                })
+                .await?
             }
             ProviderKind::Gemini => {
                 let key = api_key.ok_or_else(|| ProviderError::MissingApiKey(self.config.id.clone()))?;
-                let mut builder = self
-                    .client
-                    .post(format!("{base}/models/{}:streamGenerateContent?alt=sse&key={key}", request.model))
-                    .json(&build_gemini_payload(&request));
-                for (name, val) in &extra_headers {
-                    builder = builder.header(*name, *val);
-                }
-                builder
-                    .send()
-                    .await
-                    .map_err(|e| ProviderError::Http(e.to_string()))?
+                let url = format!(
+                    "{base}/models/{}:streamGenerateContent?alt=sse&key={key}",
+                    request.model
+                );
+                let payload = build_gemini_payload(&request);
+                send_request_with_retry(|| {
+                    let mut builder = self.client.post(&url).json(&payload);
+                    for (name, val) in &extra_headers {
+                        builder = builder.header(*name, *val);
+                    }
+                    builder
+                })
+                .await?
             }
         };
 
@@ -1355,5 +1405,32 @@ mod tests {
             }
         );
         assert_eq!(parsed[3], StreamDelta::Done);
+    }
+
+    #[tokio::test]
+    async fn format_reqwest_error_includes_underlying_cause() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let provider = ConfiguredProvider::new(ProviderConfig {
+            id: "test".to_string(),
+            label: "Test".to_string(),
+            kind: ProviderKind::OpenAiCompatible,
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            api_key: None,
+            api_key_env: None,
+            default_model: "test-model".to_string(),
+            enabled: true,
+        });
+        let err = provider
+            .client
+            .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+            .send()
+            .await
+            .expect_err("expected connect refused");
+        let msg = format_reqwest_error(&err);
+        assert!(msg.contains(':'), "expected cause chain in formatted error: {msg}");
+        assert!(msg.len() > err.to_string().len(), "expected source details appended: {msg}");
     }
 }

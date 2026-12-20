@@ -793,8 +793,7 @@ mod tests {
             .json()
             .await
             .expect("usage limits json");
-        assert!(usage["data"]["tokens"].is_object());
-        assert!(usage["data"]["sessions"].is_number());
+        assert!(usage["data"].is_null(), "expected usage limits null when signed out of console: {usage}");
 
         let refs: Value = client
             .get(format!("{base}/api/reference"))
@@ -938,9 +937,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert!(usage_limits["data"]["tokens"].is_object(), "expected usage limits tokens object: {usage_limits}");
-        assert!(usage_limits["data"]["sessions"].as_u64().is_some_and(|n| n >= 1), "expected usage limits sessions >= 1: {usage_limits}");
-        assert!(usage_limits["data"]["limits"].is_array(), "expected usage limits array: {usage_limits}");
+        assert!(usage_limits["data"].is_null(), "expected usage limits null when signed out of console: {usage_limits}");
 
         let session_stats: Value = client
             .get(format!("{base}/api/experimental/session/stats"))

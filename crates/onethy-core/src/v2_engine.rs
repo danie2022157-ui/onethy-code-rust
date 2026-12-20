@@ -2806,6 +2806,12 @@ impl OnethyEngine {
     }
 
     pub fn usage_limits_v2(&self) -> Value {
+        // Matches OpenAPI UsageLimits.Info | null: returns null when not signed into OpenCode Console
+        // so the Web UI does not crash reading `budgets.flatMap(...)`.
+        Value::Null
+    }
+
+    pub fn usage_summary_v2(&self) -> Value {
         let sessions = self.store.list_sessions_v2().unwrap_or_default();
         let mut input: u64 = 0;
         let mut output: u64 = 0;
@@ -3246,10 +3252,11 @@ mod tests {
         )
         .unwrap();
 
-        let limits = engine.usage_limits_v2();
-        assert_eq!(limits["sessions"], 0);
-        assert_eq!(limits["tokens"]["total"], 0);
-        assert!(limits["limits"].is_array());
+        assert!(engine.usage_limits_v2().is_null());
+        let summary = engine.usage_summary_v2();
+        assert_eq!(summary["sessions"], 0);
+        assert_eq!(summary["tokens"]["total"], 0);
+        assert!(summary["limits"].is_array());
 
         let _ = fs::remove_dir_all(root);
     }
