@@ -104,6 +104,10 @@ onethy doctor              # Verifica ambiente, ferramentas e conectividade
 - **Conexão via API Key ou OAuth** (Device Flow para **OpenCode Console** e **GitHub Copilot**; PKCE loopback para **OpenRouter**, **OpenAI/ChatGPT**, **GitLab** e **Google** quando `GOOGLE_OAUTH_CLIENT_ID` estiver configurada).
 - Troca, ativação, renomeação e remoção de múltiplas credenciais por provedor com atualização instantânea via SSE (`integration.updated`).
 
+### AutoMode (Omni Fusion) — roteamento no engine
+
+O AutoMode vive no core (`crates/onethy-core/src/automode.rs`) e é aplicado pelo engine no início de cada turno, então TUI, Web UI, desktop e API roteiam igual. Configuração persistida em `automode: { enabled, tier }` (`auto` classifica por complexidade: simples → efficiency/low, complexo → intelligence/high; tiers forçados são respeitados). Desligado, o modelo manual é preservado exatamente. Subagentes herdam o modelo do turno pai e nunca re-roteiam. Ligar/trocar tier na Web UI grava via `PATCH /api/config`.
+
 ### Navegador — OpenCode Browse (MCP `browse`)
 - O navegador oficial do OnethyCode é o **OpenCode Browse** ([anomalyco/browse](https://github.com/anomalyco/browse)), o navegador do OpenCode: o agente usa seu Chrome/Edge/Brave de verdade, com suas abas e logins, através de uma extensão.
 - Integração via **MCP stdio**: quando o binário `browse` está instalado, o OnethyCode detecta e registra automaticamente o servidor MCP `browse` (comando `browse mcp`), sem configuração manual. Se você já configurou um servidor chamado `browse`, o seu é mantido.

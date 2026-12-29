@@ -232,6 +232,32 @@ pub struct OnethyConfig {
     pub hooks: Vec<HookConfig>,
     #[serde(default)]
     pub always_allowed_tools: Vec<String>,
+    #[serde(default)]
+    pub automode: AutoModeConfig,
+}
+
+/// AutoMode (Omni Fusion) persisted setting, shared by every client.
+/// The engine routes each prompt when `enabled` is set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoModeConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// "auto" | "efficiency" | "balanced" | "intelligence"
+    #[serde(default = "default_automode_tier")]
+    pub tier: String,
+}
+
+fn default_automode_tier() -> String {
+    "auto".to_string()
+}
+
+impl Default for AutoModeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            tier: default_automode_tier(),
+        }
+    }
 }
 
 fn default_max_steps() -> usize {
@@ -290,6 +316,7 @@ impl Default for OnethyConfig {
             mcp_servers: Vec::new(),
             hooks: Vec::new(),
             always_allowed_tools: Vec::new(),
+            automode: AutoModeConfig::default(),
         }
     }
 }

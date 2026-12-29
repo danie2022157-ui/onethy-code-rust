@@ -1,3 +1,4 @@
+pub mod automode;
 pub mod daemon;
 pub mod failover;
 pub mod formatter;

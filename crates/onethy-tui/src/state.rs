@@ -35,33 +35,7 @@ pub enum SidebarMode {
     Hidden,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AutoTier {
-    Auto,
-    Efficiency,
-    Balanced,
-    Intelligence,
-}
-
-impl AutoTier {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "Auto",
-            Self::Efficiency => "Efficiency",
-            Self::Balanced => "Balanced",
-            Self::Intelligence => "Intelligence",
-        }
-    }
-
-    pub fn next(self) -> Self {
-        match self {
-            Self::Auto => Self::Efficiency,
-            Self::Efficiency => Self::Balanced,
-            Self::Balanced => Self::Intelligence,
-            Self::Intelligence => Self::Auto,
-        }
-    }
-}
+pub use onethy_core::automode::AutoTier;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Dialog {
@@ -508,97 +482,14 @@ impl TuiState {
     }
 
     pub fn route_for_prompt(&self, prompt: &str) -> ModelRef {
-        // When AutoMode / Fusion is disabled, strictly preserve the user's selected model & effort.
-        if !self.fusion_enabled {
-            return ModelRef {
-                id: self.model.id.clone(),
-                provider_id: self.model.provider_id.clone(),
-                variant: self
-                    .manual_effort
-                    .clone()
-                    .or_else(|| self.model.variant.clone()),
-            };
-        }
-
-        let (target_tier, auto_effort) = match self.fusion_tier {
-            AutoTier::Efficiency => ("efficiency", "low"),
-            AutoTier::Balanced => ("balanced", "medium"),
-            AutoTier::Intelligence => ("intelligence", "high"),
-            AutoTier::Auto => {
-                let lower = prompt.trim().to_ascii_lowercase();
-                let complex_keywords = [
-                    "arquitetura",
-                    "refator",
-                    "migra",
-                    "debug",
-                    "corrija",
-                    "implement",
-                    "otimiz",
-                    "security",
-                    "plan",
-                    "design",
-                    "stack",
-                    "error",
-                    "crash",
-                    "bug",
-                    "test",
-                    "async",
-                    "sql",
-                    "rust",
-                ];
-                let is_complex = prompt.chars().count() >= 240
-                    || prompt.contains('\n')
-                    || complex_keywords.iter().any(|k| lower.contains(k));
-                if is_complex {
-                    ("intelligence", "high")
-                } else if prompt.chars().count() <= 64 {
-                    ("efficiency", "low")
-                } else {
-                    ("balanced", "medium")
-                }
-            }
-        };
-
-        let chosen = if self.fusion_enabled {
-            self.models
-                .iter()
-                .find(|m| {
-                    m.enabled
-                        && m.provider_id == self.model.provider_id
-                        && classify_model_tier(&m.id, &m.name) == target_tier
-                })
-                .or_else(|| {
-                    self.models
-                        .iter()
-                        .find(|m| m.enabled && classify_model_tier(&m.id, &m.name) == target_tier)
-                })
-                .or_else(|| {
-                    self.models
-                        .iter()
-                        .find(|m| m.provider_id == self.model.provider_id && m.id == self.model.id)
-                })
-        } else {
-            self.models
-                .iter()
-                .find(|m| m.provider_id == self.model.provider_id && m.id == self.model.id)
-        };
-
-        let (provider_id, id, variants) = match chosen {
-            Some(m) => (m.provider_id.clone(), m.id.clone(), m.variants.as_slice()),
-            None => (self.model.provider_id.clone(), self.model.id.clone(), &[][..]),
-        };
-
-        let variant = if let Some(ref manual) = self.manual_effort {
-            Some(manual.clone())
-        } else {
-            resolve_model_variant(variants, auto_effort)
-        };
-
-        ModelRef {
-            id,
-            provider_id,
-            variant,
-        }
+        onethy_core::automode::route_for_prompt(
+            &self.models,
+            &self.model,
+            self.manual_effort.as_deref(),
+            self.fusion_enabled,
+            self.fusion_tier,
+            prompt,
+        )
     }
 
     pub fn autocomplete_items(&self) -> Vec<AutocompleteItem> {
@@ -743,44 +634,5 @@ impl TuiState {
 }
 
 pub fn classify_model_tier(id: &str, name: &str) -> &'static str {
-    let t = format!("{id} {name}").to_ascii_lowercase();
-    if ["flash", "mini", "haiku", "nano", "lite", "small", "fast"]
-        .iter()
-        .any(|k| t.contains(k))
-    {
-        "efficiency"
-    } else if [
-        "opus", "gpt-5", "gpt-6", "o3", "o1", "pro", "sonnet-4", "sonnet-5", "r1", "max", "large",
-    ]
-    .iter()
-    .any(|k| t.contains(k))
-    {
-        "intelligence"
-    } else {
-        "balanced"
-    }
-}
-
-fn resolve_model_variant(
-    variants: &[onethy_protocol::v2::ModelVariant],
-    target: &str,
-) -> Option<String> {
-    if variants.is_empty() {
-        return None;
-    }
-    if variants.iter().any(|v| v.id == target) {
-        return Some(target.to_string());
-    }
-    let fallbacks: &[&str] = match target {
-        "high" => &["xhigh", "max", "medium"],
-        "low" => &["minimal", "medium"],
-        "medium" => &["low", "high"],
-        _ => &[],
-    };
-    for fb in fallbacks {
-        if variants.iter().any(|v| v.id == *fb) {
-            return Some((*fb).to_string());
-        }
-    }
-    Some(variants[0].id.clone())
+    onethy_core::automode::classify_model_tier(id, name)
 }

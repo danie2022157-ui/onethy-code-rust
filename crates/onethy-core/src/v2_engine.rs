@@ -1269,13 +1269,40 @@ impl OnethyEngine {
         let agent_id = session.agent.clone().unwrap_or_else(|| "omni".to_string());
         let keys = self.saved_keys_map();
         let local = self.v2.local_active.read().expect("local").clone();
-        let model_ref = session.model.clone().unwrap_or_else(|| {
+        let selected_ref = session.model.clone().unwrap_or_else(|| {
             self.v2
                 .catalog
                 .read()
                 .expect("catalog")
                 .default_model_ref(&keys, &local)
         });
+        // AutoMode lives in the engine so every client (TUI, Web UI,
+        // desktop, API) routes the same way. Subagent sessions never
+        // re-route: they inherit the parent turn's model.
+        let automode = self.config().automode;
+        let model_ref = if automode.enabled && session.parent_id.is_none() {
+            let prompt = self
+                .store
+                .list_messages_v2(session_id)
+                .ok()
+                .and_then(|msgs| {
+                    msgs.iter().rev().find_map(|m| match m {
+                        PublicSessionMessage::User { text, .. } => Some(text.clone()),
+                        _ => None,
+                    })
+                })
+                .unwrap_or_default();
+            crate::automode::route_for_prompt(
+                &self.models_v2(None),
+                &selected_ref,
+                None,
+                true,
+                crate::automode::AutoTier::parse(&automode.tier),
+                &prompt,
+            )
+        } else {
+            selected_ref
+        };
 
         session.time.busy = Some(now_ms());
         let _ = self.store.put_session_v2(&session);
@@ -3567,6 +3594,15 @@ impl OnethyEngine {
                 PermissionMode::Autopilot
             };
         }
+        if let Some(am) = patch.get("automode").or_else(|| patch.get("autoMode")) {
+            if let Some(enabled) = am.get("enabled").and_then(Value::as_bool) {
+                cfg.automode.enabled = enabled;
+            }
+            if let Some(tier) = am.get("tier").and_then(Value::as_str) {
+                cfg.automode.tier =
+                    crate::automode::AutoTier::parse(tier).as_str().to_string();
+            }
+        }
         if let Some(steps) = patch
             .get("max_steps")
             .or_else(|| patch.get("maxSteps"))
@@ -3668,6 +3704,7 @@ impl OnethyEngine {
                 "maxSteps": cfg.max_steps,
                 "defaultProvider": cfg.default_provider,
                 "defaultModel": cfg.default_model,
+                "automode": { "enabled": cfg.automode.enabled, "tier": cfg.automode.tier },
             }
         });
         if let Some(s) = shell {
