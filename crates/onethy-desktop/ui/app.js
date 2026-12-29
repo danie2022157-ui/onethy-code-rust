@@ -58,6 +58,13 @@
     browserClose: document.getElementById("browser-close"),
     browserBadge: document.getElementById("browser-badge"),
     browserOutput: document.getElementById("browser-output"),
+    browserBack: document.getElementById("browser-back"),
+    browserForward: document.getElementById("browser-forward"),
+    browserReload: document.getElementById("browser-reload"),
+    browserUrl: document.getElementById("browser-url"),
+    browserGo: document.getElementById("browser-go"),
+    browserStage: document.getElementById("browser-stage"),
+    browserEmpty: document.getElementById("browser-empty"),
     modal: document.getElementById("modal"),
     modalTitle: document.getElementById("modal-title"),
     modalBody: document.getElementById("modal-body"),
@@ -278,20 +285,113 @@
     };
   }
 
+  // --- Navegador nativo (WebView filho do Tauri) + status MCP do agente ---
+  const tauriInvoke = () => window.__TAURI__?.core?.invoke ?? null;
+  let nativeBrowserOpen = false;
+  let nativeBrowserUrl = "";
+
+  function normalizeBrowserUrl(raw) {
+    const value = String(raw ?? "").trim();
+    if (!value) return "";
+    if (value === "about:blank" || /^https?:\/\//i.test(value)) return value;
+    // Sem esquema: domínio vira https://; texto com espaço vira busca.
+    if (/\s/.test(value) || !value.includes(".")) {
+      return `https://www.google.com/search?q=${encodeURIComponent(value)}`;
+    }
+    return `https://${value}`;
+  }
+
+  function browserStageBounds() {
+    const r = els.browserStage.getBoundingClientRect();
+    return { x: r.left, y: r.top, width: r.width, height: r.height };
+  }
+
+  async function syncNativeBrowserBounds() {
+    if (!nativeBrowserOpen || els.browserDrawer.classList.contains("hidden")) return;
+    const invoke = tauriInvoke();
+    if (!invoke) return;
+    try { await invoke("browser_native_bounds", browserStageBounds()); } catch { /* webview fechado */ }
+  }
+
+  async function navigateNativeBrowser(rawUrl) {
+    const url = normalizeBrowserUrl(rawUrl);
+    if (!url) return;
+    const invoke = tauriInvoke();
+    if (!invoke) {
+      els.browserOutput.textContent =
+        "Navegador nativo só funciona dentro do app desktop (Tauri). No navegador comum, use o OpenCode Browse pelo agente.";
+      return;
+    }
+    try {
+      if (nativeBrowserOpen) {
+        const ok = await invoke("browser_native_navigate", { url });
+        if (!ok) throw new Error("webview nao encontrado");
+      } else {
+        await invoke("browser_native_open", { url, ...browserStageBounds() });
+        nativeBrowserOpen = true;
+      }
+      nativeBrowserUrl = url;
+      els.browserUrl.value = url;
+      els.browserEmpty.classList.add("hidden");
+      els.browserBadge.textContent = "Navegador nativo ativo";
+    } catch (err) {
+      // Webview pode ter sido destruido (fechar): recria do zero uma vez.
+      try {
+        await invoke("browser_native_open", { url, ...browserStageBounds() });
+        nativeBrowserOpen = true;
+        nativeBrowserUrl = url;
+        els.browserUrl.value = url;
+        els.browserEmpty.classList.add("hidden");
+      } catch (err2) {
+        els.browserOutput.textContent = `Erro no navegador nativo: ${err2.message || err2}`;
+      }
+    }
+  }
+
+  async function nativeBrowserEval(script) {
+    const invoke = tauriInvoke();
+    if (!invoke || !nativeBrowserOpen) return;
+    try { await invoke("browser_native_eval", { script }); } catch { /* pagina sem historico */ }
+  }
+
+  async function openBrowserDrawer() {
+    els.browserDrawer.classList.remove("hidden");
+    await refreshBrowserStatus();
+    if (!tauriInvoke()) {
+      els.browserOutput.textContent =
+        "Você está no navegador comum: o navegador nativo abre só no app desktop. O agente continua usando o OpenCode Browse via MCP.";
+      return;
+    }
+    // Reabre na ultima pagina; sem pagina ainda, mostra o estado vazio.
+    if (nativeBrowserUrl) {
+      requestAnimationFrame(() => void navigateNativeBrowser(nativeBrowserUrl));
+    } else {
+      els.browserUrl.focus();
+    }
+  }
+
+  async function closeBrowserDrawer() {
+    els.browserDrawer.classList.add("hidden");
+    const invoke = tauriInvoke();
+    if (invoke && nativeBrowserOpen) {
+      try { await invoke("browser_native_close"); } catch { /* ja fechado */ }
+      nativeBrowserOpen = false;
+    }
+  }
+
   async function refreshBrowserStatus() {
     try {
       const mcps = await api("/api/mcp");
       const list = Array.isArray(mcps) ? mcps : (mcps?.data ?? []);
       const browse = list.find((m) => m.name === "browse");
-      els.browserBadge.textContent = browse
-        ? `OpenCode Browse (${browse.status?.status ?? browse.status ?? "configurado"})`
-        : "OpenCode Browse não instalado";
+      if (!nativeBrowserOpen) {
+        els.browserBadge.textContent = browse ? "Nativo + OpenCode Browse" : "Navegador nativo";
+      }
       els.browserOutput.textContent = browse
-        ? "Navegador oficial: OpenCode Browse via MCP (browse mcp).\nO agente usa as ferramentas do servidor browse nas suas abas reais."
-        : "Instale o OpenCode Browse:\n  curl -fsSL https://opencode.ai/browse/install | bash\nDepois instale a extensão no Chrome/Edge e rode: browse install\nReinicie o OnethyCode e o servidor MCP browse é detectado automaticamente.";
+        ? "Agente: OpenCode Browse via MCP (browse mcp), nas suas abas reais. Você: navegador nativo aqui no drawer."
+        : "Agente: instale o OpenCode Browse (curl -fsSL https://opencode.ai/browse/install | bash, extensão no Chrome/Edge, browse install). O navegador nativo do drawer funciona independente disso.";
     } catch (err) {
-      els.browserBadge.textContent = "Status indisponível";
-      els.browserOutput.textContent = `Erro ao consultar MCP: ${err.message}`;
+      els.browserOutput.textContent = `Status MCP indisponível: ${err.message}`;
     }
   }
 
@@ -761,9 +861,30 @@
   });
 
   els.browserToggle.onclick = async () => {
-    els.browserDrawer.classList.toggle("hidden");
-    await refreshBrowserStatus();
+    if (els.browserDrawer.classList.contains("hidden")) await openBrowserDrawer();
+    else await closeBrowserDrawer();
   };
+  els.browserGo.onclick = () => void navigateNativeBrowser(els.browserUrl.value);
+  els.browserUrl.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); void navigateNativeBrowser(els.browserUrl.value); }
+  });
+  els.browserBack.onclick = () => void nativeBrowserEval("history.back()");
+  els.browserForward.onclick = () => void nativeBrowserEval("history.forward()");
+  els.browserReload.onclick = () => void nativeBrowserEval("location.reload()");
+  for (const btn of document.querySelectorAll("[data-browser-url]")) {
+    btn.onclick = () => void navigateNativeBrowser(btn.dataset.browserUrl);
+  }
+  new ResizeObserver(() => void syncNativeBrowserBounds()).observe(els.browserStage);
+  window.addEventListener("resize", () => void syncNativeBrowserBounds());
+  // WebView nativo fica sempre por cima: esconde enquanto o modal esta aberto.
+  els.modal.addEventListener("toggle", () => {
+    if (!nativeBrowserOpen) return;
+    if (els.modal.open) {
+      void tauriInvoke()?.("browser_native_bounds", { x: -10000, y: -10000, width: 200, height: 150 }).catch(() => {});
+    } else {
+      void syncNativeBrowserBounds();
+    }
+  });
   if (els.diffsToggle) els.diffsToggle.onclick = async () => { await loadDiffs(); };
   if (els.voiceToggle) els.voiceToggle.onclick = async () => { await createVoiceSession(); };
   if (els.voiceRecToggle) els.voiceRecToggle.onclick = async () => { await toggleVoiceDictation(); };
@@ -782,7 +903,7 @@
     };
   }
   if (els.permsToggle) els.permsToggle.onclick = async () => { await loadSavedPermissions(); };
-  els.browserClose.onclick = () => els.browserDrawer.classList.add("hidden");
+  els.browserClose.onclick = () => void closeBrowserDrawer();
   els.modalClose.onclick = () => els.modal.close();
 
   void boot();

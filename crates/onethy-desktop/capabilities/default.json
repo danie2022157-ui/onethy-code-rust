@@ -3,5 +3,8 @@
   "identifier": "default",
   "description": "Default OnethyCode Tauri v2 desktop capability",
   "windows": ["main"],
+  "remote": {
+    "urls": ["http://127.0.0.1:*", "http://localhost:*"]
+  },
   "permissions": ["core:default"]
 }

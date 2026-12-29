@@ -94,13 +94,35 @@
 
         <section id="browser-drawer" class="drawer hidden">
           <div class="drawer-head">
-            <strong>Navegador — OpenCode Browse</strong>
+            <strong>Navegador nativo</strong>
             <div class="controls">
               <span id="browser-badge" class="badge">Pronto</span>
               <button id="browser-close" class="btn ghost small">Fechar</button>
             </div>
           </div>
-          <pre id="browser-output" class="terminal-output"></pre>
+          <div class="browser-toolbar">
+            <button id="browser-back" class="btn ghost small" aria-label="Voltar" title="Voltar">←</button>
+            <button id="browser-forward" class="btn ghost small" aria-label="Avançar" title="Avançar">→</button>
+            <button id="browser-reload" class="btn ghost small" aria-label="Recarregar" title="Recarregar">↻</button>
+            <div class="browser-addr">
+              <span class="browser-lock" aria-hidden="true">🔒</span>
+              <input id="browser-url" type="text" placeholder="Digite um endereço — ex.: github.com — e pressione Enter" aria-label="Endereço" spellcheck="false" autocomplete="off" />
+              <button id="browser-go" class="btn primary small">Ir</button>
+            </div>
+          </div>
+          <div id="browser-stage" class="browser-stage">
+            <div id="browser-empty" class="browser-empty">
+              <div class="browser-empty-icon">🌐</div>
+              <strong>Navegador nativo do OnethyCode</strong>
+              <span>Digite um endereço acima ou escolha um atalho. A página abre aqui dentro, no WebView nativo do sistema.</span>
+              <div class="browser-shortcuts">
+                <button class="btn small" data-browser-url="https://github.com">GitHub</button>
+                <button class="btn small" data-browser-url="https://www.google.com">Google</button>
+                <button class="btn small" data-browser-url="https://opencode.ai">OpenCode</button>
+              </div>
+            </div>
+          </div>
+          <div id="browser-output" class="browser-status-line" aria-live="polite"></div>
         </section>
 
         <footer class="composer">

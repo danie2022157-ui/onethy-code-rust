@@ -332,3 +332,34 @@ dialog {
   font-family: ui-monospace, Consolas, monospace;
   font-size: 12px;
 }
+
+/* Navegador nativo (WebView filho do Tauri sobre #browser-stage) */
+.browser-toolbar { display: flex; align-items: center; gap: 6px; }
+.browser-toolbar .btn { flex: none; min-width: 30px; }
+.browser-addr {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 7px;
+  height: 34px; padding: 0 5px 0 12px; border-radius: 999px;
+  background: var(--bg); border: 1px solid var(--border);
+  transition: border-color 85ms ease;
+}
+.browser-addr:focus-within { border-color: var(--accent); }
+.browser-lock { flex: none; font-size: 11px; opacity: .75; }
+#browser-url {
+  flex: 1; min-width: 0; border: none; outline: none; background: transparent;
+  color: var(--text); font-size: 13px;
+}
+#browser-url::placeholder { color: var(--muted); }
+.browser-stage {
+  position: relative; height: 46vh; min-height: 300px;
+  border: 1px solid var(--border); border-radius: 10px;
+  background: var(--surface); overflow: hidden;
+}
+.browser-empty {
+  position: absolute; inset: 0; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 8px;
+  padding: 24px; text-align: center; color: var(--muted); font-size: 13px;
+}
+.browser-empty strong { color: var(--text); font-size: 15px; }
+.browser-empty-icon { font-size: 34px; }
+.browser-shortcuts { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; justify-content: center; }
+.browser-status-line { font-size: 11.5px; color: var(--muted); white-space: pre-wrap; }
