@@ -13,9 +13,9 @@ use axum::{Json, Router};
 use futures_util::stream::Stream;
 use onethy_core::{EngineError, OnethyEngine};
 use onethy_protocol::{
-    CreateAgentRequest, CreateSessionRequest, CreateTerminalRequest, HealthResponse,
-    HookTestRequest, McpServerConfig, OnethyConfig, PromptRequest, PutMemoryRequest,
-    ResolvePermissionRequest, TerminalWriteRequest,
+    CreateAgentRequest, CreateSessionRequest, CreateTerminalRequest, CustomizationBundle,
+    HealthResponse, HookTestRequest, McpServerConfig, OnethyConfig, PromptRequest,
+    PutMemoryRequest, ResolvePermissionRequest, TerminalWriteRequest,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -162,6 +162,15 @@ pub fn build_router(engine: Arc<OnethyEngine>) -> Router {
         .route("/api/instructions", get(list_instructions))
         .route("/api/hooks", get(list_hooks))
         .route("/api/hooks/test", post(test_hook))
+        .route("/api/customizations/errors", get(customization_errors))
+        .route("/api/customizations/templates", get(list_templates))
+        .route(
+            "/api/customizations/templates/:id/install",
+            post(install_template),
+        )
+        .route("/api/customizations/export", get(export_customizations))
+        .route("/api/customizations/import", post(import_customizations))
+        .route("/api/mcp/:name/test", post(test_mcp))
         .route("/api/permissions/pending", get(list_pending_permissions))
         .route("/api/permissions/:id/resolve", post(resolve_permission))
         .route("/api/mcp/:name/connect", post(connect_mcp))
@@ -471,8 +480,67 @@ pub(crate) async fn put_config(
     Ok(Json(state.engine.update_config(cfg)?))
 }
 
-async fn list_agents(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
-    Ok(Json(state.engine.list_agents()?))
+async fn list_agents(
+    State(state): State<AppState>,
+    Query(query): Query<DirQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let ws = query.directory.map(PathBuf::from);
+    Ok(Json(state.engine.list_agents_in(ws.as_deref())))
+}
+
+async fn customization_errors(
+    State(state): State<AppState>,
+    Query(query): Query<DirQuery>,
+) -> Json<impl serde::Serialize> {
+    let ws = query.directory.map(PathBuf::from);
+    Json(json!({ "errors": state.engine.customization_errors(ws.as_deref()) }))
+}
+
+async fn list_templates(State(state): State<AppState>) -> Json<impl serde::Serialize> {
+    Json(state.engine.list_templates())
+}
+
+#[derive(Deserialize, Default)]
+struct InstallTemplateRequest {
+    #[serde(default)]
+    overwrite: bool,
+}
+
+async fn install_template(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<InstallTemplateRequest>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let overwrite = body.map(|Json(b)| b.overwrite).unwrap_or(false);
+    let path = state.engine.install_template(&id, overwrite)?;
+    Ok(Json(json!({ "installed": id, "path": path.display().to_string() })))
+}
+
+async fn export_customizations(State(state): State<AppState>) -> Json<impl serde::Serialize> {
+    Json(state.engine.export_customizations())
+}
+
+#[derive(Deserialize)]
+struct ImportCustomizationsRequest {
+    bundle: CustomizationBundle,
+    #[serde(default)]
+    overwrite: bool,
+}
+
+async fn import_customizations(
+    State(state): State<AppState>,
+    Json(req): Json<ImportCustomizationsRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(
+        state.engine.import_customizations(&req.bundle, req.overwrite)?,
+    ))
+}
+
+async fn test_mcp(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Json<impl serde::Serialize> {
+    Json(state.engine.test_mcp(&name).await)
 }
 
 async fn create_agent(
@@ -517,9 +585,12 @@ async fn list_hooks(State(state): State<AppState>) -> Json<impl serde::Serialize
 async fn test_hook(
     State(state): State<AppState>,
     Json(req): Json<HookTestRequest>,
-) -> Json<impl serde::Serialize> {
+) -> Result<impl IntoResponse, ApiError> {
     let dir = req.directory.map(PathBuf::from);
-    Json(state.engine.test_hook(&req.command, dir.as_deref()).await)
+    if let Some(name) = req.name.as_deref().filter(|n| !n.trim().is_empty()) {
+        return Ok(Json(state.engine.test_hook_by_name(name, dir.as_deref()).await?));
+    }
+    Ok(Json(state.engine.test_hook(&req.command, dir.as_deref()).await))
 }
 
 async fn list_pending_permissions(State(state): State<AppState>) -> Json<impl serde::Serialize> {

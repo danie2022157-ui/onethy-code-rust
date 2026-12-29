@@ -3,8 +3,9 @@ pub mod v2_store;
 
 use chrono::{DateTime, Utc};
 use onethy_protocol::{
-    AgentProfile, CreateAgentRequest, EffortLevel, InstructionDoc, MemoryDocument, MemorySummary,
-    Message, OnethyConfig, Session, SkillSummary,
+    AgentProfile, CreateAgentRequest, CustomizationBundle, CustomizationBundleFile,
+    CustomizationError, CustomizationImportReport, CustomizationTemplate, EffortLevel, HookConfig,
+    InstructionDoc, MemoryDocument, MemorySummary, Message, OnethyConfig, Session, SkillSummary,
 };
 use redb::{Database, ReadableTable, TableDefinition};
 use std::fs;
@@ -454,6 +455,7 @@ impl CustomizationsStore {
                 effort: EffortLevel::Medium,
                 builtin: true,
                 allowed_tools: None,
+                source: "builtin".to_string(),
             },
             AgentProfile {
                 id: "planner".to_string(),
@@ -473,6 +475,7 @@ impl CustomizationsStore {
                     "memory_list".to_string(),
                     "memory_read".to_string(),
                 ]),
+                source: "builtin".to_string(),
             },
             AgentProfile {
                 id: "coder".to_string(),
@@ -483,6 +486,7 @@ impl CustomizationsStore {
                 effort: EffortLevel::High,
                 builtin: true,
                 allowed_tools: None,
+                source: "builtin".to_string(),
             },
             AgentProfile {
                 id: "browser".to_string(),
@@ -493,6 +497,7 @@ impl CustomizationsStore {
                 effort: EffortLevel::Medium,
                 builtin: true,
                 allowed_tools: None,
+                source: "builtin".to_string(),
             },
             AgentProfile {
                 id: "reviewer".to_string(),
@@ -510,39 +515,78 @@ impl CustomizationsStore {
                     "git_status".to_string(),
                     "git_diff".to_string(),
                 ]),
+                source: "builtin".to_string(),
             },
         ]
     }
 
     pub fn list_agents(&self) -> Result<Vec<AgentProfile>> {
-        let mut agents = Self::builtin_agents();
-        let dir = self.root.join("agents");
-        if !dir.exists() {
-            return Ok(agents);
-        }
+        Ok(self.list_agents_with_errors(None).0)
+    }
 
-        let mut custom = Vec::new();
-        for entry in fs::read_dir(&dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if !path.is_file() || path.extension().and_then(|s| s.to_str()) != Some("md") {
-                continue;
+    /// Builtins + global (`<config>/agents`) + workspace
+    /// (`.onethy/agents`); workspace wins on id conflict, then global.
+    /// Parse/read failures come back as errors instead of vanishing.
+    pub fn list_agents_with_errors(
+        &self,
+        workspace_dir: Option<&Path>,
+    ) -> (Vec<AgentProfile>, Vec<CustomizationError>) {
+        let mut agents = Self::builtin_agents();
+        let mut errors = Vec::new();
+        let apply = |dir: &Path, source: &str, agents: &mut Vec<AgentProfile>, errors: &mut Vec<CustomizationError>| {
+            if !dir.is_dir() {
+                return;
             }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
+            let entries = match fs::read_dir(dir) {
+                Ok(e) => e,
+                Err(err) => {
+                    errors.push(CustomizationError {
+                        kind: "agent".to_string(),
+                        path: dir.display().to_string(),
+                        message: err.to_string(),
+                    });
+                    return;
+                }
             };
-            let raw = fs::read_to_string(&path)?;
-            custom.push(parse_agent_markdown(stem, &raw));
-        }
-        custom.sort_by(|a, b| a.id.cmp(&b.id));
-        for agent in custom {
-            if let Some(existing) = agents.iter_mut().find(|a| a.id == agent.id) {
-                *existing = agent;
-            } else {
-                agents.push(agent);
+            let mut custom = Vec::new();
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() || path.extension().and_then(|s| s.to_str()) != Some("md") {
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                match fs::read_to_string(&path) {
+                    Ok(raw) => match parse_agent_markdown_checked(stem, &raw, source) {
+                        Ok(agent) => custom.push(agent),
+                        Err(message) => errors.push(CustomizationError {
+                            kind: "agent".to_string(),
+                            path: path.display().to_string(),
+                            message,
+                        }),
+                    },
+                    Err(err) => errors.push(CustomizationError {
+                        kind: "agent".to_string(),
+                        path: path.display().to_string(),
+                        message: err.to_string(),
+                    }),
+                }
             }
+            custom.sort_by(|a, b| a.id.cmp(&b.id));
+            for agent in custom {
+                if let Some(existing) = agents.iter_mut().find(|a| a.id == agent.id) {
+                    *existing = agent;
+                } else {
+                    agents.push(agent);
+                }
+            }
+        };
+        apply(&self.root.join("agents"), "global", &mut agents, &mut errors);
+        if let Some(ws) = workspace_dir {
+            apply(&ws.join(".onethy").join("agents"), "workspace", &mut agents, &mut errors);
         }
-        Ok(agents)
+        (agents, errors)
     }
 
     pub fn save_agent(&self, req: &CreateAgentRequest) -> Result<AgentProfile> {
@@ -579,6 +623,7 @@ impl CustomizationsStore {
             effort,
             builtin: false,
             allowed_tools: req.allowed_tools.clone(),
+            source: "global".to_string(),
         })
     }
 
@@ -595,48 +640,507 @@ impl CustomizationsStore {
     }
 
     pub fn list_skills(&self, workspace_dir: Option<&Path>) -> Result<Vec<SkillSummary>> {
+        Ok(self.list_skills_with_errors(workspace_dir).0)
+    }
+
+    pub fn list_skills_with_errors(
+        &self,
+        workspace_dir: Option<&Path>,
+    ) -> (Vec<SkillSummary>, Vec<CustomizationError>) {
         let mut results = Vec::new();
-        collect_skills_from(&self.root.join("skills"), "global", &mut results)?;
+        let mut errors = Vec::new();
+        collect_skills_from(&self.root.join("skills"), "global", &mut results, &mut errors);
         if let Some(ws) = workspace_dir {
-            collect_skills_from(&ws.join(".onethy").join("skills"), "workspace", &mut results)?;
+            collect_skills_from(
+                &ws.join(".onethy").join("skills"),
+                "workspace",
+                &mut results,
+                &mut errors,
+            );
         }
-        results.sort_by(|a, b| a.name.cmp(&b.name).then(a.source.cmp(&b.source)));
-        Ok(results)
+        // Workspace skill wins over a global skill with the same name.
+        let mut deduped: Vec<SkillSummary> = Vec::new();
+        for skill in results {
+            if let Some(existing) = deduped.iter_mut().find(|s| s.name == skill.name) {
+                if skill.source == "workspace" {
+                    *existing = skill;
+                }
+            } else {
+                deduped.push(skill);
+            }
+        }
+        deduped.sort_by(|a, b| a.name.cmp(&b.name).then(a.source.cmp(&b.source)));
+        (deduped, errors)
+    }
+
+    /// Body of a SKILL.md (frontmatter stripped), capped at `max_chars`.
+    pub fn load_skill_content(skill: &SkillSummary, max_chars: usize) -> Option<String> {
+        let raw = fs::read_to_string(&skill.path).ok()?;
+        let (_, body) = parse_frontmatter(&raw);
+        let body = if body.trim().is_empty() { raw.trim().to_string() } else { body };
+        Some(truncate_chars(&body, max_chars))
     }
 
     pub fn list_instructions(&self, workspace_dir: Option<&Path>) -> Result<Vec<InstructionDoc>> {
+        Ok(self.list_instructions_with_errors(workspace_dir).0)
+    }
+
+    pub fn list_instructions_with_errors(
+        &self,
+        workspace_dir: Option<&Path>,
+    ) -> (Vec<InstructionDoc>, Vec<CustomizationError>) {
         let mut docs = Vec::new();
+        let mut errors = Vec::new();
         let global_dir = self.root.join("instructions");
-        if global_dir.exists() {
-            for entry in fs::read_dir(&global_dir)? {
-                let entry = entry?;
-                let path = entry.path();
-                if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("md") {
-                    docs.push(InstructionDoc {
-                        name: entry.file_name().to_string_lossy().to_string(),
-                        path: path.display().to_string(),
-                        content: fs::read_to_string(&path)?,
-                        scope: "global".to_string(),
-                    });
+        if global_dir.is_dir() {
+            match fs::read_dir(&global_dir) {
+                Ok(entries) => {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("md") {
+                            match fs::read_to_string(&path) {
+                                Ok(content) => docs.push(InstructionDoc {
+                                    name: entry.file_name().to_string_lossy().to_string(),
+                                    path: path.display().to_string(),
+                                    content,
+                                    scope: "global".to_string(),
+                                }),
+                                Err(err) => errors.push(CustomizationError {
+                                    kind: "instruction".to_string(),
+                                    path: path.display().to_string(),
+                                    message: err.to_string(),
+                                }),
+                            }
+                        }
+                    }
                 }
+                Err(err) => errors.push(CustomizationError {
+                    kind: "instruction".to_string(),
+                    path: global_dir.display().to_string(),
+                    message: err.to_string(),
+                }),
             }
         }
         if let Some(ws) = workspace_dir {
             for candidate in ["ONETHY.md", "AGENTS.md"] {
                 let path = ws.join(candidate);
                 if path.is_file() {
-                    docs.push(InstructionDoc {
-                        name: candidate.to_string(),
-                        path: path.display().to_string(),
-                        content: fs::read_to_string(&path)?,
-                        scope: "workspace".to_string(),
-                    });
+                    match fs::read_to_string(&path) {
+                        Ok(content) => docs.push(InstructionDoc {
+                            name: candidate.to_string(),
+                            path: path.display().to_string(),
+                            content,
+                            scope: "workspace".to_string(),
+                        }),
+                        Err(err) => errors.push(CustomizationError {
+                            kind: "instruction".to_string(),
+                            path: path.display().to_string(),
+                            message: err.to_string(),
+                        }),
+                    }
                 }
             }
         }
         docs.sort_by(|a, b| a.scope.cmp(&b.scope).then(a.name.cmp(&b.name)));
-        Ok(docs)
+        (docs, errors)
     }
+
+    /// All customization parse/read errors for the UI (agents+skills+instructions).
+    pub fn customization_errors(&self, workspace_dir: Option<&Path>) -> Vec<CustomizationError> {
+        let mut errors = self.list_agents_with_errors(workspace_dir).1;
+        errors.extend(self.list_skills_with_errors(workspace_dir).1);
+        errors.extend(self.list_instructions_with_errors(workspace_dir).1);
+        errors
+    }
+
+    pub fn list_templates(&self) -> Vec<CustomizationTemplate> {
+        TEMPLATES
+            .iter()
+            .map(|t| CustomizationTemplate {
+                id: t.id.to_string(),
+                kind: t.kind.to_string(),
+                name: t.name.to_string(),
+                description: t.description.to_string(),
+                installed: self.template_target(t).exists(),
+            })
+            .collect()
+    }
+
+    fn template_target(&self, t: &TemplateDef) -> PathBuf {
+        match t.kind {
+            "agent" => self.root.join("agents").join(format!("{}.md", t.id)),
+            _ => self.root.join("skills").join(t.id).join("SKILL.md"),
+        }
+    }
+
+    pub fn install_template(&self, id: &str, overwrite: bool) -> Result<PathBuf> {
+        let Some(t) = TEMPLATES.iter().find(|t| t.id == id) else {
+            return Err(StorageError::InvalidMemoryName(format!("template `{id}` nao existe")));
+        };
+        let target = self.template_target(t);
+        if target.exists() && !overwrite {
+            return Err(StorageError::InvalidMemoryName(format!(
+                "template `{id}` ja instalado em {} (use overwrite para substituir)",
+                target.display()
+            )));
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&target, t.content)?;
+        Ok(target)
+    }
+
+    /// Export global customizations as a portable JSON bundle. Provider
+    /// credentials are never included; hook commands are redacted.
+    pub fn export_bundle(&self, hooks: &[HookConfig]) -> CustomizationBundle {
+        let read_dir_files = |dir: &Path, prefix: &str| -> Vec<CustomizationBundleFile> {
+            let mut out = Vec::new();
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("md") {
+                        if let Ok(content) = fs::read_to_string(&path) {
+                            out.push(CustomizationBundleFile {
+                                path: format!("{prefix}/{}", entry.file_name().to_string_lossy()),
+                                content,
+                            });
+                        }
+                    }
+                }
+            }
+            out.sort_by(|a, b| a.path.cmp(&b.path));
+            out
+        };
+        let mut skills = Vec::new();
+        let skills_dir = self.root.join("skills");
+        if let Ok(entries) = fs::read_dir(&skills_dir) {
+            for entry in entries.flatten() {
+                let dir = entry.path();
+                if !dir.is_dir() {
+                    continue;
+                }
+                let id = entry.file_name().to_string_lossy().to_string();
+                if let Ok(files) = fs::read_dir(&dir) {
+                    for file in files.flatten() {
+                        let path = file.path();
+                        let ext_ok = path
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|e| matches!(e, "md" | "txt" | "json" | "yaml" | "yml" | "toml"));
+                        if path.is_file() && ext_ok {
+                            if let Ok(content) = fs::read_to_string(&path) {
+                                if content.len() <= 256 * 1024 {
+                                    skills.push(CustomizationBundleFile {
+                                        path: format!("skills/{id}/{}", file.file_name().to_string_lossy()),
+                                        content,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        skills.sort_by(|a, b| a.path.cmp(&b.path));
+        CustomizationBundle {
+            version: 1,
+            agents: read_dir_files(&self.root.join("agents"), "agents"),
+            skills,
+            instructions: read_dir_files(&self.root.join("instructions"), "instructions"),
+            hooks: hooks.iter().map(redact_hook).collect(),
+        }
+    }
+
+    /// Import a bundle into the global customizations root. Paths are
+    /// strictly validated (no traversal/absolute/backslash); invalid or
+    /// oversized files are reported and skipped. Returns the hooks from
+    /// the bundle for the caller to merge into config.
+    pub fn import_bundle(
+        &self,
+        bundle: &CustomizationBundle,
+        overwrite: bool,
+    ) -> (CustomizationImportReport, Vec<HookConfig>) {
+        let mut report = CustomizationImportReport::default();
+        if bundle.version != 1 {
+            report.errors.push(format!("versao de bundle nao suportada: {}", bundle.version));
+            return (report, Vec::new());
+        }
+        let total = bundle.agents.len() + bundle.skills.len() + bundle.instructions.len();
+        if total > 200 {
+            report.errors.push(format!("bundle com arquivos demais: {total} (max 200)"));
+            return (report, Vec::new());
+        }
+        let write_one = |file: &CustomizationBundleFile,
+                             kind: &str,
+                             report: &mut CustomizationImportReport|
+         -> bool {
+            let Some(rel) = validate_bundle_path(&file.path, kind) else {
+                report.errors.push(format!("caminho invalido no bundle: {}", file.path));
+                return false;
+            };
+            if file.content.len() > 256 * 1024 {
+                report.errors.push(format!("arquivo grande demais: {}", file.path));
+                return false;
+            }
+            let target = self.root.join(&rel);
+            if target.exists() && !overwrite {
+                report.skipped.push(file.path.clone());
+                return false;
+            }
+            if let Some(parent) = target.parent() {
+                if let Err(err) = fs::create_dir_all(parent) {
+                    report.errors.push(format!("{}: {err}", file.path));
+                    return false;
+                }
+            }
+            match fs::write(&target, &file.content) {
+                Ok(()) => true,
+                Err(err) => {
+                    report.errors.push(format!("{}: {err}", file.path));
+                    false
+                }
+            }
+        };
+        for file in &bundle.agents {
+            if write_one(file, "agents", &mut report) {
+                report.agents += 1;
+            }
+        }
+        for file in &bundle.skills {
+            if write_one(file, "skills", &mut report) {
+                report.skills += 1;
+            }
+        }
+        for file in &bundle.instructions {
+            if write_one(file, "instructions", &mut report) {
+                report.instructions += 1;
+            }
+        }
+        (report, bundle.hooks.clone())
+    }
+}
+
+struct TemplateDef {
+    id: &'static str,
+    kind: &'static str,
+    name: &'static str,
+    description: &'static str,
+    content: &'static str,
+}
+
+const TEMPLATES: &[TemplateDef] = &[
+    TemplateDef {
+        id: "revisor-ptbr",
+        kind: "agent",
+        name: "Revisor PT-BR",
+        description: "Revisao de codigo rigorosa em portugues, focada em bugs e regressao.",
+        content: "---\nname: Revisor PT-BR\ndescription: Revisao de codigo rigorosa em portugues\neffort: high\n---\nVoce e um revisor de codigo senior. Responda em portugues brasileiro. Aponte bugs, regressoes, riscos de seguranca e testes faltando, sempre com arquivo e linha. Nao elogie sem evidencia; se estiver bom, diga o que foi verificado.\n",
+    },
+    TemplateDef {
+        id: "arquiteto",
+        kind: "agent",
+        name: "Arquiteto",
+        description: "Desenha arquitetura e planos passo a passo antes de editar.",
+        content: "---\nname: Arquiteto\ndescription: Arquitetura e planejamento passo a passo\neffort: high\n---\nVoce e um arquiteto de software. Antes de qualquer edicao, leia o codigo relevante, apresente o desenho em passos ordenados, riscos e alternativas descartadas. So implemente depois que o plano estiver claro.\n",
+    },
+    TemplateDef {
+        id: "documentador",
+        kind: "agent",
+        name: "Documentador",
+        description: "Escreve README e docs claros a partir do codigo real.",
+        content: "---\nname: Documentador\ndescription: Documentacao clara a partir do codigo real\neffort: medium\n---\nVoce escreve documentacao tecnica em portugues brasileiro, sempre a partir do codigo e comandos reais do projeto. Nunca invente flags, endpoints ou numeros; verifique antes de escrever.\n",
+    },
+    TemplateDef {
+        id: "revisao-de-codigo",
+        kind: "skill",
+        name: "Revisao de Codigo",
+        description: "Checklist de code review: bugs, seguranca, testes e regressao.",
+        content: "---\nname: revisao-de-codigo\ndescription: Checklist de code review para revisar diffs e pull requests\nkeywords: code review, revisao de codigo, revisar diff, pull request\n---\n# Revisao de Codigo\n\n1. Leia o diff inteiro antes de comentar.\n2. Procure: bug de logica, regressao, vazamento de segredo, erro sem tratamento, teste faltando.\n3. Cada achado precisa de arquivo, linha e impacto concreto.\n4. Separe bloqueante de sugestao. Nao invente problema para parecer util.\n",
+    },
+    TemplateDef {
+        id: "testes-que-protegam",
+        kind: "skill",
+        name: "Testes que Protegem",
+        description: "Escrever testes que pegam regressao de verdade, nao so cobertura.",
+        content: "---\nname: testes-que-protegam\ndescription: Escrever e corrigir testes automatizados e cobertura\nkeywords: testes, teste automatizado, cobertura, coverage, regressao\n---\n# Testes que Protegem\n\n1. Reproduza a falha antes de corrigir.\n2. Teste comportamento observavel, nao detalhe interno.\n3. Cubra borda: vazio, invalido, limite e erro de IO.\n4. Rode a suite inteira e reporte o placar real (passou/falhou).\n",
+    },
+    TemplateDef {
+        id: "git-seguro",
+        kind: "skill",
+        name: "Git Seguro",
+        description: "Commits limpos, sem segredo no diff e sem reescrever historia alheia.",
+        content: "---\nname: git-seguro\ndescription: Fluxo git seguro para commit, branch e push\nkeywords: git, commit, push, branch, merge\n---\n# Git Seguro\n\n1. `git status` e `git diff` antes de qualquer commit.\n2. Nunca commite segredo, .env ou binario gerado.\n3. Mensagem de commit curta dizendo o que mudou e por que.\n4. Nada de force-push em branch compartilhada sem pedido explicito.\n",
+    },
+];
+
+fn redact_hook(hook: &HookConfig) -> HookConfig {
+    let mut out = hook.clone();
+    out.command = hook
+        .command
+        .split_whitespace()
+        .map(|token| {
+            let lower = token.to_ascii_lowercase();
+            let sensitive = ["key=", "token=", "secret=", "password=", "passwd=", "api_key"]
+                .iter()
+                .any(|marker| lower.contains(marker));
+            if sensitive {
+                match token.split_once('=') {
+                    Some((k, _)) => format!("{k}=REDACTED"),
+                    None => "REDACTED".to_string(),
+                }
+            } else {
+                token.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    out
+}
+
+fn valid_id_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 80
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Validate a bundle path for `kind` and return the safe relative path.
+/// Rejects absolute paths, `..`, backslashes and unexpected shapes.
+fn validate_bundle_path(path: &str, kind: &str) -> Option<PathBuf> {
+    if path.contains('\\') || path.contains('\0') || path.starts_with('/') {
+        return None;
+    }
+    let parts: Vec<&str> = path.split('/').collect();
+    if parts.iter().any(|p| p.is_empty() || *p == "." || *p == "..") {
+        return None;
+    }
+    match (kind, parts.as_slice()) {
+        ("agents", ["agents", file]) => {
+            let stem = file.strip_suffix(".md")?;
+            valid_id_segment(stem).then(|| PathBuf::from(format!("agents/{file}")))
+        }
+        ("instructions", ["instructions", file]) => {
+            let stem = file.strip_suffix(".md")?;
+            valid_id_segment(stem).then(|| PathBuf::from(format!("instructions/{file}")))
+        }
+        ("skills", ["skills", id, file]) => {
+            let ext_ok = [".md", ".txt", ".json", ".yaml", ".yml", ".toml"]
+                .iter()
+                .any(|e| file.ends_with(e));
+            let stem_ok = file
+                .rsplit_once('.')
+                .is_some_and(|(stem, _)| valid_id_segment(stem));
+            (valid_id_segment(id) && ext_ok && stem_ok)
+                .then(|| PathBuf::from(format!("skills/{id}/{file}")))
+        }
+        _ => None,
+    }
+}
+
+pub fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars).collect();
+    out.push_str("\n[... truncado ...]");
+    out
+}
+
+fn normalize_text(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            let lower = c.to_lowercase().next().unwrap_or(c);
+            match lower {
+                'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',
+                'é' | 'è' | 'ê' | 'ë' => 'e',
+                'í' | 'ì' | 'î' | 'ï' => 'i',
+                'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+                'ú' | 'ù' | 'û' | 'ü' => 'u',
+                'ç' => 'c',
+                'ñ' => 'n',
+                other => other,
+            }
+        })
+        .collect()
+}
+
+fn word_tokens(text: &str) -> Vec<String> {
+    normalize_text(text)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn contains_phrase(haystack_tokens: &[String], phrase: &str) -> bool {
+    let needle = word_tokens(phrase);
+    if needle.is_empty() || needle.len() > haystack_tokens.len() {
+        return false;
+    }
+    haystack_tokens
+        .windows(needle.len())
+        .any(|window| window == needle.as_slice())
+}
+
+const MATCH_STOPWORDS: &[&str] = &[
+    "para", "com", "sem", "uma", "uns", "das", "dos", "que", "por", "pelo", "pela", "como",
+    "quando", "onde", "isso", "esse", "essa", "este", "esta", "the", "and", "for", "with",
+    "from", "that", "this", "your", "you", "use", "using", "used", "into", "sobre", "entre",
+    "mais", "muito", "tambem", "deve", "devem", "ser", "sao", "foi", "era", "ter", "tem",
+];
+
+/// Skills whose name, trigger keywords, or description clearly match the
+/// user prompt. Word-boundary matching on normalized text (accents/case
+/// ignored): name phrase, any keyword phrase, or >=2 significant
+/// description words. Returns (skill, matched terms), best first.
+pub fn match_skills_for_prompt(
+    prompt: &str,
+    skills: &[SkillSummary],
+) -> Vec<(SkillSummary, Vec<String>)> {
+    let prompt_tokens = word_tokens(prompt);
+    if prompt_tokens.is_empty() {
+        return Vec::new();
+    }
+    let prompt_set: std::collections::HashSet<&str> =
+        prompt_tokens.iter().map(String::as_str).collect();
+    let mut scored: Vec<(usize, SkillSummary, Vec<String>)> = Vec::new();
+    for skill in skills {
+        let mut matched: Vec<String> = Vec::new();
+        let mut score = 0usize;
+        if contains_phrase(&prompt_tokens, &skill.name) {
+            matched.push(skill.name.clone());
+            score += 4;
+        }
+        for keyword in &skill.keywords {
+            if contains_phrase(&prompt_tokens, keyword) {
+                matched.push(keyword.clone());
+                score += 3;
+            }
+        }
+        let desc_words: Vec<String> = word_tokens(&skill.description)
+            .into_iter()
+            .filter(|w| w.chars().count() >= 4 && !MATCH_STOPWORDS.contains(&w.as_str()))
+            .collect();
+        let mut desc_hits: Vec<String> = Vec::new();
+        for word in desc_words {
+            if prompt_set.contains(word.as_str()) && !desc_hits.contains(&word) {
+                desc_hits.push(word);
+            }
+        }
+        if desc_hits.len() >= 2 {
+            // Two significant description words are a clear signal on
+            // their own (same weight class as a keyword phrase).
+            score += 2 + desc_hits.len();
+            matched.extend(desc_hits);
+        }
+        if score >= 3 && !matched.is_empty() {
+            matched.sort();
+            matched.dedup();
+            scored.push((score, skill.clone(), matched));
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.name.cmp(&b.1.name)));
+    scored.into_iter().map(|(_, skill, matched)| (skill, matched)).collect()
 }
 
 fn effort_str(effort: EffortLevel) -> &'static str {
@@ -648,36 +1152,53 @@ fn effort_str(effort: EffortLevel) -> &'static str {
     }
 }
 
-fn parse_frontmatter(raw: &str) -> (Vec<(String, String)>, String) {
+/// Frontmatter parse that reports malformed blocks instead of guessing.
+fn parse_frontmatter_checked(raw: &str) -> std::result::Result<(Vec<(String, String)>, String), String> {
     let normalized = raw.replace("\r\n", "\n");
     let Some(rest) = normalized.strip_prefix("---\n") else {
-        return (Vec::new(), normalized);
+        return Ok((Vec::new(), normalized));
     };
-    let Some(end) = rest.find("\n---\n") else {
-        return (Vec::new(), normalized);
+    let Some(end) = rest.find("\n---\n").or_else(|| rest.strip_suffix("\n---").map(|_| rest.len() - 4)) else {
+        return Err("frontmatter nao fechado (falta o segundo ---)".to_string());
     };
     let fm = &rest[..end];
-    let body = rest[end + 5..].trim().to_string();
-    let pairs = fm
-        .lines()
-        .filter_map(|line| {
-            let (k, v) = line.split_once(':')?;
-            Some((k.trim().to_lowercase(), v.trim().trim_matches('"').to_string()))
-        })
-        .collect();
-    (pairs, body)
+    let body = rest[end..].trim_start_matches(['\n', '-']).trim().to_string();
+    let mut pairs = Vec::new();
+    for line in fm.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('-') || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            return Err(format!("linha de frontmatter invalida (sem ':'): {line}"));
+        };
+        pairs.push((k.trim().to_lowercase(), v.trim().trim_matches('"').to_string()));
+    }
+    Ok((pairs, body))
 }
 
-fn parse_agent_markdown(id: &str, raw: &str) -> AgentProfile {
-    let (meta, body) = parse_frontmatter(raw);
+fn parse_frontmatter(raw: &str) -> (Vec<(String, String)>, String) {
+    parse_frontmatter_checked(raw).unwrap_or_else(|_| (Vec::new(), raw.replace("\r\n", "\n")))
+}
+
+fn parse_agent_markdown_checked(
+    id: &str,
+    raw: &str,
+    source: &str,
+) -> std::result::Result<AgentProfile, String> {
+    let (meta, body) = parse_frontmatter_checked(raw)?;
     let find = |key: &str| meta.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
     let effort = match find("effort").as_deref() {
+        None | Some("medium") => EffortLevel::Medium,
         Some("low") => EffortLevel::Low,
         Some("high") => EffortLevel::High,
         Some("max") => EffortLevel::Max,
-        _ => EffortLevel::Medium,
+        Some(other) => return Err(format!("effort invalido: `{other}` (use low|medium|high|max)")),
     };
-    AgentProfile {
+    if body.trim().is_empty() {
+        return Err("agente sem system prompt (corpo do .md vazio)".to_string());
+    }
+    Ok(AgentProfile {
         id: id.to_string(),
         name: find("name").unwrap_or_else(|| id.to_string()),
         description: find("description").unwrap_or_else(|| "Custom markdown agent".to_string()),
@@ -685,50 +1206,119 @@ fn parse_agent_markdown(id: &str, raw: &str) -> AgentProfile {
         default_model: find("model"),
         effort,
         builtin: false,
-        allowed_tools: None,
-    }
+        allowed_tools: find("tools").map(|tools| {
+            tools
+                .split(',')
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect()
+        }),
+        source: source.to_string(),
+    })
 }
 
-fn collect_skills_from(dir: &Path, source: &str, out: &mut Vec<SkillSummary>) -> Result<()> {
-    if !dir.exists() {
-        return Ok(());
+fn collect_skills_from(
+    dir: &Path,
+    source: &str,
+    out: &mut Vec<SkillSummary>,
+    errors: &mut Vec<CustomizationError>,
+) {
+    if !dir.is_dir() {
+        return;
     }
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(err) => {
+            errors.push(CustomizationError {
+                kind: "skill".to_string(),
+                path: dir.display().to_string(),
+                message: err.to_string(),
+            });
+            return;
+        }
+    };
+    for entry in entries.flatten() {
         let path = entry.path();
         if !path.is_dir() {
             continue;
         }
         let skill_file = path.join("SKILL.md");
         if !skill_file.is_file() {
+            // A folder with markdown but no SKILL.md is a broken skill;
+            // empty/grouping folders stay silent.
+            let has_md = fs::read_dir(&path).is_ok_and(|it| {
+                it.flatten().any(|f| {
+                    f.path().extension().and_then(|s| s.to_str()) == Some("md")
+                })
+            });
+            if has_md {
+                errors.push(CustomizationError {
+                    kind: "skill".to_string(),
+                    path: path.display().to_string(),
+                    message: "pasta de skill sem SKILL.md".to_string(),
+                });
+            }
             continue;
         }
-        let raw = fs::read_to_string(&skill_file)?;
-        let (meta, _) = parse_frontmatter(&raw);
+        let raw = match fs::read_to_string(&skill_file) {
+            Ok(raw) => raw,
+            Err(err) => {
+                errors.push(CustomizationError {
+                    kind: "skill".to_string(),
+                    path: skill_file.display().to_string(),
+                    message: err.to_string(),
+                });
+                continue;
+            }
+        };
         let dir_name = entry.file_name().to_string_lossy().to_string();
-        let name = meta
+        let (meta, _body) = match parse_frontmatter_checked(&raw) {
+            Ok(parsed) => parsed,
+            Err(message) => {
+                errors.push(CustomizationError {
+                    kind: "skill".to_string(),
+                    path: skill_file.display().to_string(),
+                    message,
+                });
+                (Vec::new(), String::new())
+            }
+        };
+        let find = |key: &str| meta.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+        let name = find("name").unwrap_or_else(|| dir_name.clone());
+        let description = find("description").unwrap_or_default();
+        if description.trim().is_empty() {
+            errors.push(CustomizationError {
+                kind: "skill".to_string(),
+                path: skill_file.display().to_string(),
+                message: "skill sem description no frontmatter (nunca casa com o prompt)".to_string(),
+            });
+        }
+        let keywords = ["keywords", "triggers", "tags"]
             .iter()
-            .find(|(k, _)| k == "name")
-            .map(|(_, v)| v.clone())
-            .unwrap_or(dir_name);
-        let description = meta
-            .iter()
-            .find(|(k, _)| k == "description")
-            .map(|(_, v)| v.clone())
-            .unwrap_or_default();
+            .filter_map(|key| find(key))
+            .flat_map(|value| {
+                value
+                    .trim_matches(['[', ']'])
+                    .split(',')
+                    .map(|k| k.trim().trim_matches('"').to_string())
+                    .filter(|k| !k.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
         out.push(SkillSummary {
             name,
             description,
             path: skill_file.display().to_string(),
             source: source.to_string(),
+            keywords,
         });
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onethy_protocol::HookEvent;
     use onethy_protocol::{ContentPart, MessageRole, PermissionMode};
 
     fn temp_root(name: &str) -> PathBuf {
@@ -858,5 +1448,99 @@ mod tests {
 
         assert!(store.delete_agent("sec_auditor").expect("delete agent"));
         let _ = fs::remove_dir_all(root);
+    }
+    #[test]
+    fn skill_matcher_word_boundary_and_keywords() {
+        let skill = SkillSummary {
+            name: "revisao-de-codigo".to_string(),
+            description: "Checklist de code review para revisar diffs".to_string(),
+            path: "/tmp/SKILL.md".to_string(),
+            source: "global".to_string(),
+            keywords: vec!["code review".to_string(), "pull request".to_string()],
+        };
+        let hit = match_skills_for_prompt("faz um code review nesse diff", std::slice::from_ref(&skill));
+        assert_eq!(hit.len(), 1);
+        // Accents/case ignored, description words count.
+        let hit2 = match_skills_for_prompt("REVISAR os DIFFS por favor", std::slice::from_ref(&skill));
+        assert_eq!(hit2.len(), 1);
+        // No false positive from a substring inside another word.
+        let miss = match_skills_for_prompt("o testamento foi revisado ontem", &[skill]);
+        assert!(miss.is_empty(), "substring nao pode disparar skill: {miss:?}");
+    }
+
+    #[test]
+    fn workspace_agent_wins_and_errors_are_visible() {
+        let root = temp_root("ws-agent");
+        let cfg_dir = root.join("cfg");
+        let ws_dir = root.join("ws");
+        fs::create_dir_all(cfg_dir.join("agents")).expect("global agents");
+        fs::create_dir_all(ws_dir.join(".onethy").join("agents")).expect("ws agents");
+        fs::write(
+            cfg_dir.join("agents").join("site.md"),
+            "---\nname: Site Global\ndescription: global\n---\nPrompt global.",
+        )
+        .expect("global agent");
+        fs::write(
+            ws_dir.join(".onethy").join("agents").join("site.md"),
+            "---\nname: Site do Projeto\ndescription: projeto\n---\nPrompt do projeto.",
+        )
+        .expect("ws agent");
+        fs::write(
+            ws_dir.join(".onethy").join("agents").join("quebrado.md"),
+            "---\nname: Quebrado\neffort: turbo\n---\nPrompt.",
+        )
+        .expect("broken agent");
+        let store = CustomizationsStore::new(&cfg_dir);
+        let (agents, errors) = store.list_agents_with_errors(Some(&ws_dir));
+        let site = agents.iter().find(|a| a.id == "site").expect("site agent");
+        assert_eq!(site.source, "workspace");
+        assert!(site.system_prompt.contains("projeto"));
+        assert!(
+            errors.iter().any(|e| e.kind == "agent" && e.path.contains("quebrado")),
+            "erro do agente quebrado precisa aparecer: {errors:?}"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn templates_install_and_bundle_roundtrip_without_secrets() {
+        let root = temp_root("bundle");
+        let cfg_dir = root.join("cfg");
+        let store = CustomizationsStore::new(&cfg_dir);
+        let templates = store.list_templates();
+        assert!(templates.iter().filter(|t| t.kind == "agent").count() >= 2);
+        assert!(templates.iter().filter(|t| t.kind == "skill").count() >= 2);
+        store.install_template("revisor-ptbr", false).expect("install agent template");
+        store.install_template("git-seguro", false).expect("install skill template");
+        assert!(store.install_template("git-seguro", false).is_err(), "sem overwrite nao reinstala");
+
+        let hooks = vec![HookConfig {
+            name: "fmt".to_string(),
+            event: HookEvent::PostToolUse,
+            command: "cargo fmt API_KEY=segredo123".to_string(),
+            enabled: true,
+        }];
+        let bundle = store.export_bundle(&hooks);
+        let json = serde_json::to_string(&bundle).expect("bundle json");
+        assert!(!json.contains("segredo123"), "export nao pode vazar segredo");
+        assert!(bundle.agents.iter().any(|f| f.path == "agents/revisor-ptbr.md"));
+        assert!(bundle.skills.iter().any(|f| f.path == "skills/git-seguro/SKILL.md"));
+
+        // Import into a fresh root, plus a traversal attempt that must fail.
+        let root2 = temp_root("bundle2");
+        let store2 = CustomizationsStore::new(root2.join("cfg"));
+        let mut evil = bundle.clone();
+        evil.agents.push(CustomizationBundleFile {
+            path: "agents/../../evil.md".to_string(),
+            content: "x".to_string(),
+        });
+        let (report, imported_hooks) = store2.import_bundle(&evil, false);
+        assert_eq!(report.agents, 1);
+        assert!(report.skills >= 1);
+        assert!(report.errors.iter().any(|e| e.contains("evil")), "{report:?}");
+        assert_eq!(imported_hooks.len(), 1);
+        assert!(!root2.join("evil.md").exists());
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(root2);
     }
 }

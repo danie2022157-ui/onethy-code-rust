@@ -77,6 +77,8 @@ pub struct McpServerConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum McpConnectionStatus {
+    /// Configured and enabled, but not connected/tested yet.
+    Configured,
     Connected,
     Disabled,
     Error,
@@ -106,6 +108,13 @@ pub struct AgentProfile {
     pub builtin: bool,
     #[serde(default)]
     pub allowed_tools: Option<Vec<String>>,
+    /// "builtin" | "global" | "workspace"
+    #[serde(default = "default_agent_source")]
+    pub source: String,
+}
+
+fn default_agent_source() -> String {
+    "builtin".to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +137,66 @@ pub struct SkillSummary {
     pub description: String,
     pub path: String,
     pub source: String,
+    /// Trigger phrases from frontmatter (`keywords:`/`triggers:`/`tags:`).
+    #[serde(default)]
+    pub keywords: Vec<String>,
+}
+
+/// A customization file that failed to parse/load. Surfaced in listings
+/// (additional `errors` field) instead of silently disappearing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomizationError {
+    /// "agent" | "skill" | "instruction"
+    pub kind: String,
+    pub path: String,
+    pub message: String,
+}
+
+/// One file inside a customizations export bundle. `path` is relative and
+/// restricted to `agents/<id>.md`, `skills/<id>/...` or
+/// `instructions/<name>.md` on import.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomizationBundleFile {
+    pub path: String,
+    pub content: String,
+}
+
+/// Portable customizations package (JSON). Never contains provider
+/// credentials/API keys; hook commands are redacted on export.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomizationBundle {
+    pub version: u32,
+    #[serde(default)]
+    pub agents: Vec<CustomizationBundleFile>,
+    #[serde(default)]
+    pub skills: Vec<CustomizationBundleFile>,
+    #[serde(default)]
+    pub instructions: Vec<CustomizationBundleFile>,
+    #[serde(default)]
+    pub hooks: Vec<HookConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CustomizationImportReport {
+    pub agents: usize,
+    pub skills: usize,
+    pub instructions: usize,
+    pub hooks: usize,
+    #[serde(default)]
+    pub skipped: Vec<String>,
+    #[serde(default)]
+    pub errors: Vec<String>,
+}
+
+/// Built-in gallery template (agent or skill) installable in one click.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomizationTemplate {
+    pub id: String,
+    /// "agent" | "skill"
+    pub kind: String,
+    pub name: String,
+    pub description: String,
+    pub installed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +231,11 @@ fn default_true() -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HookTestRequest {
+    /// Preferred: name of a hook already configured by the user; the
+    /// server runs that hook's configured command.
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
     pub command: String,
     #[serde(default)]
     pub directory: Option<String>,

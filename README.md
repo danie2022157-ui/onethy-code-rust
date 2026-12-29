@@ -152,6 +152,14 @@ Limites honestos: páginas com CSP muito restritiva podem bloquear o retorno do 
 - Baseado no **WebView2 nativo do Windows** (zero Electron, binário leve e rápido).
 - Ícone na bandeja do sistema (*tray*), notificações nativas, protocolo de deep link `onethycode://`, seletores nativos de pasta/arquivos, abertura no Explorer/VS Code/Cursor/Windows Terminal, suporte a SSH e verificador/downloader de atualizações via GitHub Releases.
 
+### Customizações (agentes, skills, MCPs, hooks)
+- **Skill carrega sozinha:** quando o prompt combina com o nome, as `keywords:` do frontmatter ou a descrição de uma skill (match por palavra inteira, sem acento/caixa), o conteúdo do `SKILL.md` entra no contexto do turno (top 3, com limite de tamanho e nota de qual skill carregou) — vale na TUI, Web UI e desktop, via engine. Sem match, a skill continua só listada.
+- **Agente por projeto:** `.onethy/agents/*.md` do workspace entra junto dos globais e vence em conflito de id; o conhecimento viaja com o repo.
+- **Erro visível:** agente/skill/instrução com parse quebrado aparece na tela de Customizações com arquivo e motivo (`GET /api/customizations/errors`), em vez de sumir.
+- **MCP com saúde:** status honesto por servidor (`configured` até testar, `connected` com nº de tools, `error` com o motivo) e botão **Testar** com timeout de 10s (`POST /api/mcp/:name/test`).
+- **Galeria + export/import:** templates PT-BR embutidos (agentes Revisor/Arquiteto/Documentador, skills Revisão/Testes/Git Seguro) instaláveis num clique; exportar customizações em JSON **sem segredos** (sem API keys, comandos de hook redigidos) e importar com validação de caminho (sem path traversal).
+- **Hook rodar agora:** botão na tela de Hooks executa o hook configurado com payload de exemplo e mostra stdout/stderr/exit code (`POST /api/hooks/test` com `name`).
+
 ### Agentes, Ferramentas e Persistência
 - **Loop de agente multi-step** com modos **Autopilot** (execução automática) e **Interativo** (aprovação de permissões).
 - **Ferramentas de workspace:** `read_file`, `write_file`, `edit_file`, `list_dir`, `glob`, `grep`, `shell`, `git_status`, `git_diff`, `memory_*` e suporte a servidores MCP externos (stdio/HTTP) e cliente WebSocket.

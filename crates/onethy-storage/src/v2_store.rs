@@ -664,7 +664,9 @@ impl WindowsCustomizations {
             map.insert(builtin.id.clone(), builtin);
         }
 
-        for root in Self::discovery_roots(custom_root, workspace) {
+        // Workspace roots come first in discovery_roots; iterate reversed
+        // so workspace agents are inserted last and win id conflicts.
+        for root in Self::discovery_roots(custom_root, workspace).into_iter().rev() {
             for folder in ["agent", "agents", "mode", "modes"] {
                 let dir = root.join(folder);
                 if !dir.is_dir() {

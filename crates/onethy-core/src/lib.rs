@@ -23,6 +23,7 @@ use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use onethy_protocol::{
     AgentProfile, ContentPart, CreateAgentRequest, CreateSessionRequest, EffortLevel, HookConfig,
+    CustomizationBundle, CustomizationError, CustomizationImportReport, CustomizationTemplate,
     HookEvent, HookTestResult, InstructionDoc, McpConnectionStatus, McpServerConfig,
     McpServerStatus, McpTransportConfig, MemoryDocument, MemorySummary, Message, MessageRole,
     OnethyConfig, PendingPermission, PermissionDecision, PromptRequest, ServerEvent, Session,
@@ -110,13 +111,13 @@ impl McpManager {
         for srv in servers {
             let entry = existing
                 .get(&srv.name)
-                .filter(|prev| srv.enabled && prev.status == McpConnectionStatus::Connected)
+                .filter(|prev| srv.enabled && prev.status != McpConnectionStatus::Disabled)
                 .cloned()
                 .unwrap_or_else(|| McpServerStatus {
                     name: srv.name.clone(),
                     enabled: srv.enabled,
                     status: if srv.enabled {
-                        McpConnectionStatus::Connected
+                        McpConnectionStatus::Configured
                     } else {
                         McpConnectionStatus::Disabled
                     },
@@ -230,6 +231,13 @@ impl McpManager {
             entry.tool_count = 0;
             entry.error = None;
         }
+    }
+
+    pub fn record_status(&self, status: McpServerStatus) {
+        self.statuses
+            .write()
+            .expect("mcp status lock")
+            .insert(status.name.clone(), status);
     }
 
     pub async fn list_resources(
@@ -980,6 +988,102 @@ impl OnethyEngine {
         run_hook_command(command, &cwd, json!({ "event": "test", "source": "onethy-rust" })).await
     }
 
+    /// Run a hook already configured by the user, by name, with a sample
+    /// payload. Returns stdout/stderr/exit code for the UI.
+    pub async fn test_hook_by_name(
+        &self,
+        name: &str,
+        directory: Option<&Path>,
+    ) -> Result<HookTestResult, EngineError> {
+        let hook = self
+            .config()
+            .hooks
+            .into_iter()
+            .find(|h| h.name == name)
+            .ok_or_else(|| EngineError::Mcp(format!("hook `{name}` nao configurado")))?;
+        let cwd = directory
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        Ok(run_hook_command(
+            &hook.command,
+            &cwd,
+            json!({ "event": "test", "source": "onethy-rust", "hook": hook.name }),
+        )
+        .await)
+    }
+
+    pub fn list_agents_in(&self, workspace_dir: Option<&Path>) -> Vec<AgentProfile> {
+        self.customizations.list_agents_with_errors(workspace_dir).0
+    }
+
+    pub fn customization_errors(&self, workspace_dir: Option<&Path>) -> Vec<CustomizationError> {
+        self.customizations.customization_errors(workspace_dir)
+    }
+
+    pub fn list_templates(&self) -> Vec<CustomizationTemplate> {
+        self.customizations.list_templates()
+    }
+
+    pub fn install_template(&self, id: &str, overwrite: bool) -> Result<PathBuf, EngineError> {
+        Ok(self.customizations.install_template(id, overwrite)?)
+    }
+
+    /// Export customizations without secrets (no provider keys; hook
+    /// commands redacted by the store).
+    pub fn export_customizations(&self) -> CustomizationBundle {
+        self.customizations.export_bundle(&self.config().hooks)
+    }
+
+    pub fn import_customizations(
+        &self,
+        bundle: &CustomizationBundle,
+        overwrite: bool,
+    ) -> Result<CustomizationImportReport, EngineError> {
+        let (mut report, hooks) = self.customizations.import_bundle(bundle, overwrite);
+        if !hooks.is_empty() {
+            let mut cfg = self.config();
+            for hook in hooks {
+                // Never import a redacted command over a real one.
+                if hook.command.contains("REDACTED") {
+                    report.skipped.push(format!("hook:{}", hook.name));
+                    continue;
+                }
+                cfg.hooks.retain(|h| h.name != hook.name);
+                cfg.hooks.push(hook);
+                report.hooks += 1;
+            }
+            self.update_config(cfg)?;
+        }
+        Ok(report)
+    }
+
+    /// Section with the full content of skills matching the user prompt
+    /// (top 3, capped), or empty when nothing matches.
+    pub fn matched_skills_section(&self, workspace_dir: &Path, user_prompt: &str) -> String {
+        let skills = self.customizations.list_skills(Some(workspace_dir)).unwrap_or_default();
+        let matched = onethy_storage::match_skills_for_prompt(user_prompt, &skills);
+        if matched.is_empty() {
+            return String::new();
+        }
+        let mut out = String::from(
+            "# Skills carregadas automaticamente (combinam com a tarefa)\n\
+             Siga estas skills neste turno:\n",
+        );
+        for (skill, terms) in matched.into_iter().take(3) {
+            if let Some(content) =
+                CustomizationsStore::load_skill_content(&skill, 6_000)
+            {
+                out.push_str(&format!(
+                    "\n## Skill: {} ({}) — combinou por: {}\n{content}\n",
+                    skill.name,
+                    skill.source,
+                    terms.join(", ")
+                ));
+            }
+        }
+        out
+    }
+
     pub fn memory_list(&self) -> Result<Vec<MemorySummary>, EngineError> {
         Ok(self.memory_bank.list()?)
     }
@@ -1019,7 +1123,40 @@ impl OnethyEngine {
             .into_iter()
             .find(|s| s.name == name)
             .ok_or_else(|| EngineError::Mcp(format!("MCP server `{name}` not configured")))?;
-        self.mcp.connect(&srv).await
+        match tokio::time::timeout(Duration::from_secs(10), self.mcp.connect(&srv)).await {
+            Ok(result) => result,
+            Err(_) => {
+                let status = McpServerStatus {
+                    name: srv.name.clone(),
+                    enabled: srv.enabled,
+                    status: McpConnectionStatus::Error,
+                    tool_count: 0,
+                    error: Some("timeout de 10s ao testar/conectar MCP".to_string()),
+                };
+                self.mcp.record_status(status.clone());
+                Err(EngineError::Mcp(status.error.clone().unwrap_or_default()))
+            }
+        }
+    }
+
+    /// Test one MCP server: connect with a short timeout and report the
+    /// resulting status (connected + tool count, or the error) instead of
+    /// failing the request.
+    pub async fn test_mcp(&self, name: &str) -> McpServerStatus {
+        match self.connect_mcp(name).await {
+            Ok(status) => status,
+            Err(err) => self
+                .mcp_statuses()
+                .into_iter()
+                .find(|s| s.name == name)
+                .unwrap_or(McpServerStatus {
+                    name: name.to_string(),
+                    enabled: false,
+                    status: McpConnectionStatus::Error,
+                    tool_count: 0,
+                    error: Some(err.to_string()),
+                }),
+        }
     }
 
     pub fn disconnect_mcp(&self, name: &str) {
@@ -1084,6 +1221,16 @@ impl OnethyEngine {
         agent: &AgentProfile,
         effort: EffortLevel,
     ) -> String {
+        self.assemble_system_prompt_for(workspace_dir, agent, effort, "")
+    }
+
+    pub fn assemble_system_prompt_for(
+        &self,
+        workspace_dir: &Path,
+        agent: &AgentProfile,
+        effort: EffortLevel,
+        user_prompt: &str,
+    ) -> String {
         let mut sections = vec![
             agent.system_prompt.clone(),
             format!(
@@ -1115,6 +1262,11 @@ impl OnethyEngine {
                     .join("\n");
                 sections.push(format!("# Available Skills\n{summary}"));
             }
+        }
+
+        let matched = self.matched_skills_section(workspace_dir, user_prompt);
+        if !matched.is_empty() {
+            sections.push(matched);
         }
 
         sections.join("\n\n")
@@ -1155,9 +1307,11 @@ impl OnethyEngine {
             .or(session.effort)
             .unwrap_or(EffortLevel::Medium);
 
+        let workspace_for_agent = PathBuf::from(&session.directory);
         let agent = self
             .customizations
-            .list_agents()?
+            .list_agents_with_errors(Some(&workspace_for_agent))
+            .0
             .into_iter()
             .find(|a| a.id == agent_id)
             .unwrap_or_else(|| CustomizationsStore::builtin_agents().remove(0));
@@ -1169,6 +1323,7 @@ impl OnethyEngine {
             }
         }
 
+        let user_prompt_text = req.prompt.clone();
         let user_msg = Message {
             id: format!("msg_{}", uuid::Uuid::new_v4().simple()),
             session_id: session_id.to_string(),
@@ -1226,7 +1381,7 @@ impl OnethyEngine {
 
         let mut available_tools = self.tools.definitions_filtered(agent.allowed_tools.as_deref());
         available_tools.extend(self.mcp.active_tool_definitions());
-        let system_prompt = self.assemble_system_prompt(&workspace_dir, &agent, effort);
+        let system_prompt = self.assemble_system_prompt_for(&workspace_dir, &agent, effort, &user_prompt_text);
 
         let mut appended = vec![user_msg];
         let mut steps = 0usize;

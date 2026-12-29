@@ -232,50 +232,175 @@
     els.modal.showModal();
   }
 
+  const escHtml = (v) =>
+    String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+  async function customizationErrorsHtml() {
+    try {
+      const res = await api("/api/customizations/errors");
+      const errors = res?.errors ?? [];
+      if (!errors.length) return "";
+      return `<div class="custom-errors"><strong>⚠ ${errors.length} customização(ões) com erro:</strong><pre>${escHtml(
+        errors.map((e) => `[${e.kind}] ${e.path}\n  ${e.message}`).join("\n")
+      )}</pre></div>`;
+    } catch {
+      return "";
+    }
+  }
+
+  function galleryHtml(templates) {
+    const rows = templates
+      .map(
+        (t) =>
+          `<div class="custom-row"><span><strong>${escHtml(t.name)}</strong> (${t.kind === "agent" ? "agente" : "skill"}) — ${escHtml(t.description)}</span>` +
+          `<button class="btn ghost small" data-install-template="${escHtml(t.id)}">${t.installed ? "Reinstalar" : "Instalar"}</button></div>`
+      )
+      .join("");
+    return `<div class="custom-gallery"><strong>Galeria de templates</strong>${rows}
+      <div class="custom-row"><span>Levar customizações pra outra máquina (sem segredos)</span>
+      <span><button class="btn ghost small" data-export-custom>Exportar</button>
+      <button class="btn ghost small" data-import-custom>Importar</button></span></div>
+      <div class="custom-status" data-custom-status></div></div>`;
+  }
+
+  function wireCustomizationActions(kind) {
+    const status = els.modalBody.querySelector("[data-custom-status]");
+    const say = (msg) => { if (status) status.textContent = msg; };
+    els.modalBody.querySelectorAll("[data-install-template]").forEach((btn) => {
+      btn.onclick = async () => {
+        btn.disabled = true;
+        try {
+          const r = await api(`/api/customizations/templates/${btn.dataset.installTemplate}/install`, {
+            method: "POST",
+            body: JSON.stringify({ overwrite: true }),
+          });
+          say(`Template instalado: ${r.path}`);
+          await loadAgents();
+        } catch (e) {
+          say(`Erro ao instalar: ${e.message}`);
+        }
+        btn.disabled = false;
+      };
+    });
+    const exportBtn = els.modalBody.querySelector("[data-export-custom]");
+    if (exportBtn) exportBtn.onclick = async () => {
+      const bundle = await api("/api/customizations/export");
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "onethy-customizacoes.json";
+      a.click();
+      URL.revokeObjectURL(a.href);
+      say("Exportado sem segredos (sem API keys; comandos de hook redigidos).");
+    };
+    const importBtn = els.modalBody.querySelector("[data-import-custom]");
+    if (importBtn) importBtn.onclick = () => {
+      const input = document.createElement("input");
+      input.type = "file";
+      input.accept = "application/json,.json";
+      input.onchange = async () => {
+        const file = input.files?.[0];
+        if (!file) return;
+        try {
+          const bundle = JSON.parse(await file.text());
+          const report = await api("/api/customizations/import", {
+            method: "POST",
+            body: JSON.stringify({ bundle, overwrite: false }),
+          });
+          say(`Importado: ${report.agents} agentes, ${report.skills} skills, ${report.instructions} instruções, ${report.hooks} hooks. Pulados: ${report.skipped.length}. Erros: ${report.errors.join("; ") || "nenhum"}`);
+          await loadAgents();
+        } catch (e) {
+          say(`Erro ao importar: ${e.message}`);
+        }
+      };
+      input.click();
+    };
+    els.modalBody.querySelectorAll("[data-test-mcp]").forEach((btn) => {
+      btn.onclick = async () => {
+        btn.disabled = true;
+        btn.textContent = "Testando…";
+        try {
+          const r = await api(`/api/mcp/${encodeURIComponent(btn.dataset.testMcp)}/test`, { method: "POST", body: "{}" });
+          btn.textContent = r.status === "connected" ? `✓ ${r.tool_count} tools` : `✗ ${r.error || r.status}`;
+        } catch (e) {
+          btn.textContent = `✗ ${e.message}`;
+        }
+        btn.disabled = false;
+      };
+    });
+    els.modalBody.querySelectorAll("[data-run-hook]").forEach((btn) => {
+      btn.onclick = async () => {
+        btn.disabled = true;
+        const out = els.modalBody.querySelector(`[data-hook-out="${CSS.escape(btn.dataset.runHook)}"]`);
+        try {
+          const r = await api("/api/hooks/test", {
+            method: "POST",
+            body: JSON.stringify({ name: btn.dataset.runHook }),
+          });
+          if (out) out.textContent = `exit ${r.exit_code}${r.stdout ? `\n${r.stdout}` : ""}${r.stderr ? `\n[stderr] ${r.stderr}` : ""}`;
+        } catch (e) {
+          if (out) out.textContent = `Erro: ${e.message}`;
+        }
+        btn.disabled = false;
+      };
+    });
+  }
+
   async function openCustomizations(kind) {
-    if (kind === "agents") {
-      const agents = await api("/api/agents");
-      els.modalTitle.textContent = `Agentes (${agents.length})`;
-      els.modalBody.innerHTML = `<pre>${agents
-        .map((a) => `${a.name} [${a.id}] — effort: ${a.effort}\n  ${a.description}`)
-        .join("\n\n")}</pre>`;
-    } else if (kind === "skills") {
-      const skills = await api("/api/skills");
-      els.modalTitle.textContent = `Skills (${skills.length})`;
-      els.modalBody.innerHTML = `<pre>${
-        skills.length
-          ? skills.map((s) => `${s.name} (${s.source})\n  ${s.description}\n  ${s.path}`).join("\n\n")
-          : "Nenhuma SKILL.md encontrada em %APPDATA%\\onethycode\\skills ou .onethy\\skills."
-      }</pre>`;
+    const errorsHtml = await customizationErrorsHtml();
+    if (kind === "agents" || kind === "skills") {
+      const [items, templates] = await Promise.all([
+        api(kind === "agents" ? "/api/agents" : "/api/skills"),
+        api("/api/customizations/templates").catch(() => []),
+      ]);
+      els.modalTitle.textContent = kind === "agents" ? `Agentes (${items.length})` : `Skills (${items.length})`;
+      const list =
+        kind === "agents"
+          ? items.map((a) => `${a.name} [${a.id}] (${a.source || "builtin"}) — effort: ${a.effort}\n  ${a.description}`).join("\n\n")
+          : items.length
+            ? items.map((s) => `${s.name} (${s.source})${s.keywords?.length ? ` [gatilhos: ${s.keywords.join(", ")}]` : ""}\n  ${s.description}\n  ${s.path}`).join("\n\n")
+            : "Nenhuma SKILL.md encontrada. Instale um template abaixo ou crie em .onethy/skills/<nome>/SKILL.md.";
+      els.modalBody.innerHTML = `${errorsHtml}<pre>${escHtml(list)}</pre>${galleryHtml(templates.filter((t) => t.kind === (kind === "agents" ? "agent" : "skill")))}`;
     } else if (kind === "instructions") {
       const docs = await api("/api/instructions");
       els.modalTitle.textContent = `Instruções (${docs.length})`;
-      els.modalBody.innerHTML = `<pre>${
+      els.modalBody.innerHTML = `${errorsHtml}<pre>${escHtml(
         docs.length
           ? docs.map((d) => `[${d.scope}] ${d.name} (${d.path})\n${d.content}`).join("\n---\n")
           : "Nenhuma instrução encontrada."
-      }</pre>`;
+      )}</pre>`;
     } else if (kind === "mcp") {
       const mcps = await api("/api/mcp");
       els.modalTitle.textContent = "Servidores MCP";
-      const nativeLine =
-        "navegador nativo embutido — o agente controla pelas tools browser_* (sem MCP externo)";
-      const externalLines = mcps.map((m) => `${m.name} [${m.status}] — ${m.tool_count} ferramentas`);
-      els.modalBody.innerHTML = `<pre>${[nativeLine, ...externalLines].join("\n\n")}</pre>`;
+      const rows = mcps.length
+        ? mcps
+            .map(
+              (m) =>
+                `<div class="custom-row"><span><strong>${escHtml(m.name)}</strong> [${escHtml(m.status)}] — ${m.tool_count} ferramentas${m.error ? `<br><small>${escHtml(m.error)}</small>` : ""}</span>` +
+                `<button class="btn ghost small" data-test-mcp="${escHtml(m.name)}">Testar</button></div>`
+            )
+            .join("")
+        : "<p>Nenhum MCP externo configurado. O navegador nativo funciona sem MCP.</p>";
+      els.modalBody.innerHTML = `${errorsHtml}<p>Navegador nativo embutido — o agente controla pelas tools browser_* (sem MCP externo).</p>${rows}`;
     } else if (kind === "hooks") {
       const hooks = await api("/api/hooks");
       els.modalTitle.textContent = `Hooks (${hooks.length})`;
-      els.modalBody.innerHTML = `<pre>${
-        hooks.length
-          ? hooks.map((h) => `${h.name} (${h.event}) -> ${h.command}`).join("\n")
-          : "Nenhum hook configurado em config.toml."
-      }</pre>`;
+      els.modalBody.innerHTML = hooks.length
+        ? hooks
+            .map(
+              (h) =>
+                `<div class="custom-row"><span><strong>${escHtml(h.name)}</strong> (${escHtml(h.event)})${h.enabled ? "" : " [desativado]"}<br><small>${escHtml(h.command)}</small><pre data-hook-out="${escHtml(h.name)}"></pre></span>` +
+                `<button class="btn ghost small" data-run-hook="${escHtml(h.name)}">Rodar agora</button></div>`
+            )
+            .join("")
+        : "<p>Nenhum hook configurado em config.toml.</p>";
     } else if (kind === "tools") {
       const res = await api("/api/tools");
       const tools = Array.isArray(res) ? res : (res?.data ?? []);
       els.modalTitle.textContent = `Ferramentas Nativas Rust (${tools.length})`;
-      els.modalBody.innerHTML = `<pre>${tools.map((t) => `${t.name} — ${t.description}`).join("\n")}</pre>`;
+      els.modalBody.innerHTML = `<pre>${escHtml(tools.map((t) => `${t.name} — ${t.description}`).join("\n"))}</pre>`;
     }
+    wireCustomizationActions(kind);
     els.modal.showModal();
   }
 

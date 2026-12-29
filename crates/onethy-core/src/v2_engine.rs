@@ -664,6 +664,9 @@ impl OnethyEngine {
             .map(|mut info| {
                 if let Some(status) = live.iter().find(|s| s.name == info.name) {
                     info.status = match status.status {
+                        onethy_protocol::McpConnectionStatus::Configured => {
+                            onethy_protocol::v2::McpStatusV2::Standby
+                        }
                         onethy_protocol::McpConnectionStatus::Connected => {
                             onethy_protocol::v2::McpStatusV2::Connected
                         }
@@ -685,6 +688,9 @@ impl OnethyEngine {
                 out.push(McpServerV2 {
                     name: s.name,
                     status: match s.status {
+                        onethy_protocol::McpConnectionStatus::Configured => {
+                            onethy_protocol::v2::McpStatusV2::Standby
+                        }
                         onethy_protocol::McpConnectionStatus::Connected => {
                             onethy_protocol::v2::McpStatusV2::Connected
                         }
@@ -1453,10 +1459,26 @@ impl OnethyEngine {
             .find(|a| a.id == agent_id)
             .unwrap_or_else(|| self.agents_v2(Some(ws_path)).remove(0));
 
-        let system_prompt = agent
+        let mut system_prompt = agent
             .system
             .clone()
             .unwrap_or_else(|| "You are OnethyCode.".to_string());
+        // Skill auto-load: content of skills matching the latest user
+        // prompt enters this turn's context (same engine path as TUI).
+        if let Ok(history) = self.store.list_messages_v2(session_id) {
+            if let Some(prompt) = history.iter().rev().find_map(|m| match m {
+                PublicSessionMessage::User { text, .. } => {
+                    Some(text.clone())
+                }
+                _ => None,
+            }) {
+                let matched = self.matched_skills_section(ws_path, &prompt);
+                if !matched.is_empty() {
+                    system_prompt.push_str("\n\n");
+                    system_prompt.push_str(&matched);
+                }
+            }
+        }
         let dir = ws_path.to_string_lossy().to_string();
         let supports_tools = self
             .v2

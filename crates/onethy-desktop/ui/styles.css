@@ -395,3 +395,8 @@ dialog {
 .browser-bookmarks .bm img { width: 13px; height: 13px; border-radius: 3px; }
 .browser-bookmarks .bm .bm-del { opacity: .55; padding: 0 2px; }
 .browser-bookmarks .bm .bm-del:hover { opacity: 1; }
+
+.custom-row{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;padding:8px 0;border-bottom:1px solid var(--border,#333)}
+.custom-errors{border:1px solid #b45309;border-radius:8px;padding:10px;margin-bottom:12px}
+.custom-gallery{margin-top:16px}
+.custom-status{margin-top:10px;font-size:13px;opacity:.9}
