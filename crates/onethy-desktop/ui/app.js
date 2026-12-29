@@ -43,7 +43,6 @@
     terminalOutput: document.getElementById("terminal-output"),
     terminalCmd: document.getElementById("terminal-cmd"),
     browserToggle: document.getElementById("browser-toggle"),
-    browserToggleSidebar: document.getElementById("browser-toggle-sidebar"),
     diffsToggle: document.getElementById("diffs-toggle"),
     voiceToggle: document.getElementById("voice-toggle"),
     voiceRecToggle: document.getElementById("voice-rec-toggle"),
@@ -1281,7 +1280,6 @@
     else await closeBrowserDrawer();
   };
   els.browserToggle.onclick = toggleBrowserDrawer;
-  if (els.browserToggleSidebar) els.browserToggleSidebar.onclick = toggleBrowserDrawer;
   els.browserGo.onclick = () => void navigateNativeBrowser(els.browserUrl.value);
   els.browserUrl.addEventListener("keydown", (e) => {
     if (e.key === "Enter") { e.preventDefault(); void navigateNativeBrowser(els.browserUrl.value); }
