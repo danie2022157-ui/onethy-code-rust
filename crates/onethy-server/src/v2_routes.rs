@@ -1667,6 +1667,18 @@ mod path_security_tests {
         fs::remove_dir_all(temp).unwrap();
     }
 
+    #[test]
+    fn subagent_renderer_patch_is_registered() {
+        let src = include_str!("v2_routes.rs");
+        for marker in [
+            "pd.register({name:`subagent`",
+            "m().agentName||i().agent",
+            "m().title||i().description",
+        ] {
+            assert!(src.contains(marker), "missing patch marker {marker}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn safe_join_rejects_symlink_escape() {
@@ -4256,7 +4268,7 @@ pub async fn serve_web_asset(Path(file): Path<String>) -> Response {
                     )
                     .replace(
                         "pd.register({name:`generate_image`,render(e){return M(O,{get when(){return!(e.status===`completed`&&(e.images?.length??0)>0)},get children(){return M(no,h(e,{icon:`glasses`,get trigger(){return{title:`Image generation`,subtitle:Fu(e.input).prompt}},hideDetails:!0}))}})}})",
-                        "pd.register({name:`generate_image`,render(e){return M(O,{get when(){return!(e.status===`completed`&&(e.images?.length??0)>0)},get children(){return M(no,h(e,{icon:`glasses`,get trigger(){return{title:`Image generation`,subtitle:Fu(e.input).prompt}},hideDetails:!0}))}})}}),[`edit_file`,`write_file`,`delete_file`,`apply_patch`].forEach(n=>{let fn=pd.render(`patch`);fn&&pd.register({name:n,render:fn})})",
+                        "pd.register({name:`generate_image`,render(e){return M(O,{get when(){return!(e.status===`completed`&&(e.images?.length??0)>0)},get children(){return M(no,h(e,{icon:`glasses`,get trigger(){return{title:`Image generation`,subtitle:Fu(e.input).prompt}},hideDetails:!0}))}})}}),pd.register({name:`subagent`,render(e){let m=()=>e.metadata||e.state?.metadata||{},i=()=>Fu(e.input)||{};return M(no,h(e,{icon:`status`,get trigger(){let t=m().title||i().description||String(i().prompt||``).split(/\\s+/).slice(0,8).join(` `)||`Subagente`,a=m().agentName||i().agent||``;return{title:a?`${a} · ${t}`:t,subtitle:e.status===`running`?`rodando…`:e.status===`error`?`falhou`:e.status===`completed`?`concluído`:a}},hideDetails:!1}))}}),[`edit_file`,`write_file`,`delete_file`,`apply_patch`].forEach(n=>{let fn=pd.render(`patch`);fn&&pd.register({name:n,render:fn})})",
                     );
             }
             if patched.len() != text.len() {

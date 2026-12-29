@@ -2150,7 +2150,7 @@ impl OnethyEngine {
                 for idx in &subagent_indices {
                     let idx = *idx;
                     let (call_id, name, arguments) = &pending_calls[idx];
-                    let subagent_session = Arc::new(std::sync::Mutex::new(None::<String>));
+                    let subagent_session = Arc::new(std::sync::Mutex::new(None::<Value>));
                     let tool_ctx = ToolContext {
                         workspace_dir: ws_path.to_path_buf(),
                         permission_mode: self.config().permission_mode,
@@ -2167,17 +2167,21 @@ impl OnethyEngine {
                     let call_id = call_id.clone();
                     let name = name.clone();
                     let arguments = arguments.clone();
+                    let meta_slot = Arc::clone(&subagent_session);
                     join_set.spawn(async move {
                         let result = registry.call(&name, arguments.clone(), &tool_ctx).await;
-                        (idx, call_id, name, arguments, result)
+                        let meta = meta_slot.lock().ok().and_then(|g| g.clone());
+                        (idx, call_id, name, arguments, result, meta)
                     });
                 }
                 // Collect results into a map keyed by original index.
-                let mut parallel_results: std::collections::HashMap<usize, (String, String, Value, _)> =
-                    std::collections::HashMap::new();
+                let mut parallel_results: std::collections::HashMap<
+                    usize,
+                    (String, String, Value, _, Option<Value>),
+                > = std::collections::HashMap::new();
                 while let Some(res) = join_set.join_next().await {
-                    if let Ok((idx, call_id, name, arguments, result)) = res {
-                        parallel_results.insert(idx, (call_id, name, arguments, result));
+                    if let Ok((idx, call_id, name, arguments, result, meta)) = res {
+                        parallel_results.insert(idx, (call_id, name, arguments, result, meta));
                     }
                 }
                 // Replace the subagent entries in pending_calls with a sentinel so the
@@ -2187,12 +2191,21 @@ impl OnethyEngine {
                 }
                 // Process each parallel result through the normal result-handling path.
                 for idx in &subagent_indices {
-                    if let Some((call_id, name, arguments, result)) = parallel_results.remove(idx) {
+                    if let Some((call_id, name, arguments, result, meta)) = parallel_results.remove(idx) {
                         let (output, is_error) = match result {
                             Ok(res) => (res.output, res.is_error),
                             Err(e) => (e.to_string(), true),
                         };
                         // Emit tool result events and append to parts (same as sequential path).
+                        let mut meta_obj = match meta {
+                            Some(Value::Object(m)) => m,
+                            _ => serde_json::Map::new(),
+                        };
+                        meta_obj.insert(
+                            "status".to_string(),
+                            json!(if is_error { "failed" } else { "completed" }),
+                        );
+                        let meta_value = Value::Object(meta_obj);
                         self.emit_v2(
                             "session.tool.result",
                             Some(&dir),
@@ -2202,6 +2215,19 @@ impl OnethyEngine {
                                 "id": call_id,
                                 "output": output,
                                 "isError": is_error,
+                                "metadata": meta_value,
+                                "executed": true
+                            }),
+                        );
+                        self.emit_v2(
+                            if is_error { "session.tool.failed" } else { "session.tool.success" },
+                            Some(&dir),
+                            json!({
+                                "sessionID": session_id,
+                                "assistantMessageID": assistant_id,
+                                "id": call_id,
+                                "content": [{ "type": "text", "text": output }],
+                                "metadata": meta_value,
                                 "executed": true
                             }),
                         );
@@ -2224,13 +2250,13 @@ impl OnethyEngine {
                                         retry_after_ms: None,
                                     },
                                     content: None,
-                                    metadata: None,
+                                    metadata: Some(meta_value.clone()),
                                 }
                             } else {
                                 AssistantToolState::Completed {
                                     input: arguments.clone(),
                                     content: vec![ToolContentV2::Text { text: output.clone() }],
-                                    metadata: None,
+                                    metadata: Some(meta_value.clone()),
                                 }
                             },
                         });
@@ -2309,7 +2335,7 @@ impl OnethyEngine {
                         "executed": true
                     }),
                 );
-                let subagent_session = Arc::new(std::sync::Mutex::new(None::<String>));
+                let subagent_session = Arc::new(std::sync::Mutex::new(None::<Value>));
                 let tool_ctx = ToolContext {
                     workspace_dir: ws_path.to_path_buf(),
                     permission_mode: current_mode,
@@ -2348,8 +2374,14 @@ impl OnethyEngine {
                 };
                 let mut tool_meta = serde_json::Map::new();
                 if let Ok(child) = subagent_session.lock() {
-                    if let Some(id) = child.as_ref() {
-                        tool_meta.insert("sessionID".to_string(), json!(id));
+                    if let Some(Value::Object(meta)) = child.as_ref() {
+                        for (k, v) in meta {
+                            tool_meta.insert(k.clone(), v.clone());
+                        }
+                        tool_meta.insert(
+                            "status".to_string(),
+                            json!(if is_error { "failed" } else { "completed" }),
+                        );
                     }
                 }
                 if !is_error && !pre_edit_files.is_empty() {
@@ -4196,7 +4228,53 @@ impl OnethyEngine {
 }
 
 /// (assistant message id, tool call id, child session slot) for progress events.
-pub type SubagentProgressSlot = (String, String, Arc<std::sync::Mutex<Option<String>>>);
+pub type SubagentProgressSlot = (String, String, Arc<std::sync::Mutex<Option<Value>>>);
+
+/// Short card title for a delegated task: explicit description wins,
+/// otherwise the first ~8 words of the prompt.
+pub fn subagent_title(description: Option<&str>, prompt: &str) -> String {
+    if let Some(d) = description.map(str::trim).filter(|d| !d.is_empty()) {
+        return d.chars().take(80).collect();
+    }
+    let words: Vec<&str> = prompt.split_whitespace().take(8).collect();
+    if words.is_empty() {
+        "tarefa delegada".to_string()
+    } else {
+        words.join(" ")
+    }
+}
+
+/// Display name for an agent id via the agent list; fallback capitalizes id.
+pub fn agent_display_name(agents: &[onethy_protocol::AgentProfile], agent_id: &str) -> String {
+    if let Some(a) = agents.iter().find(|a| a.id == agent_id) {
+        if !a.name.trim().is_empty() {
+            return a.name.clone();
+        }
+    }
+    let mut chars = agent_id.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => "Agente".to_string(),
+    }
+}
+
+/// Metadata carried by progress/success/failed events and the persisted
+/// tool part, so the chat card can show "{agentName} · {title}".
+pub fn subagent_metadata(
+    child_session_id: &str,
+    agent_id: &str,
+    agent_name: &str,
+    title: &str,
+    status: &str,
+) -> Value {
+    json!({
+        "sessionID": child_session_id,
+        "agent": agent_id,
+        "agentName": agent_name,
+        "title": title,
+        "status": status,
+    })
+}
 
 pub struct EngineBridge(pub Arc<OnethyEngine>, Option<SubagentProgressSlot>);
 
@@ -4207,6 +4285,7 @@ impl EngineToolBridge for EngineBridge {
         parent_session_id: Option<&str>,
         agent: &str,
         prompt: &str,
+        description: Option<&str>,
         cwd: &Path,
         active_model: Option<&ModelRef>,
     ) -> Result<String, String> {
@@ -4237,13 +4316,27 @@ impl EngineToolBridge for EngineBridge {
                 .and_then(|pid| self.0.store.get_session_v2(pid).ok().flatten())
                 .and_then(|s| s.model)
         });
+        // Empty agent inherits the parent session agent, else Omni.
+        let agent_owned;
+        let agent = if agent.trim().is_empty() {
+            agent_owned = parent_session_id
+                .and_then(|pid| self.0.store.get_session_v2(pid).ok().flatten())
+                .and_then(|s| s.agent)
+                .filter(|a| !a.trim().is_empty())
+                .unwrap_or_else(|| "omni".to_string());
+            agent_owned.as_str()
+        } else {
+            agent
+        };
+        let title = subagent_title(description, prompt);
+        let agent_name = agent_display_name(&self.0.list_agents_in(Some(cwd)), agent);
         let child = self
             .0
             .create_session_v2(
                 &dir,
                 CreateSessionRequestV2 {
                     parent_id: parent_session_id.map(ToString::to_string),
-                    title: Some(format!("Subagent: {agent}")),
+                    title: Some(format!("{agent_name} · {title}")),
                     agent: Some(agent.to_string()),
                     model: inherited_model.clone(),
                     ..Default::default()
@@ -4252,7 +4345,7 @@ impl EngineToolBridge for EngineBridge {
             .map_err(|e| e.to_string())?;
         if let (Some(parent), Some((assistant_id, call_id, child_slot))) = (parent_session_id, &self.1) {
             if let Ok(mut slot) = child_slot.lock() {
-                *slot = Some(child.id.clone());
+                *slot = Some(subagent_metadata(&child.id, agent, &agent_name, &title, "running"));
             }
             self.0.emit_v2(
                 "session.tool.progress",
@@ -4261,7 +4354,7 @@ impl EngineToolBridge for EngineBridge {
                     "sessionID": parent,
                     "assistantMessageID": assistant_id,
                     "id": call_id,
-                    "metadata": { "sessionID": child.id, "status": "running" }
+                    "metadata": subagent_metadata(&child.id, agent, &agent_name, &title, "running")
                 }),
             );
         }
@@ -6531,6 +6624,41 @@ mod tests {
         assert_eq!(msgs[0]["message"], "status ok");
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn subagent_card_metadata_carries_name_and_title() {
+        // Title: description wins; prompt fallback takes first ~8 words.
+        assert_eq!(subagent_title(Some("revisar o login"), "prompt longo aqui"), "revisar o login");
+        assert_eq!(
+            subagent_title(None, "um dois tres quatro cinco seis sete oito nove dez"),
+            "um dois tres quatro cinco seis sete oito"
+        );
+        assert_eq!(subagent_title(Some("  "), ""), "tarefa delegada");
+        // Display name: list lookup, capitalized fallback.
+        let agents = vec![onethy_protocol::AgentProfile {
+            id: "omni".to_string(),
+            name: "Omni".to_string(),
+            description: String::new(),
+            system_prompt: String::new(),
+            default_model: None,
+            effort: Default::default(),
+            builtin: true,
+            allowed_tools: None,
+            source: "builtin".to_string(),
+        }];
+        assert_eq!(agent_display_name(&agents, "omni"), "Omni");
+        assert_eq!(agent_display_name(&agents, "browser"), "Browser");
+        // Metadata payload used by progress/success/failed + persisted part
+        // in both sequential and parallel paths.
+        for status in ["running", "completed", "failed"] {
+            let meta = subagent_metadata("ses_child", "omni", "Omni", "revisar o login", status);
+            assert_eq!(meta["sessionID"], "ses_child");
+            assert_eq!(meta["agent"], "omni");
+            assert_eq!(meta["agentName"], "Omni");
+            assert_eq!(meta["title"], "revisar o login");
+            assert_eq!(meta["status"], status);
+        }
     }
 
     #[test]

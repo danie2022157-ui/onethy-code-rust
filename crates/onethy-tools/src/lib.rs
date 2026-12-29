@@ -46,6 +46,7 @@ pub trait EngineToolBridge: Send + Sync {
         parent_session_id: Option<&str>,
         agent: &str,
         prompt: &str,
+        description: Option<&str>,
         cwd: &Path,
         active_model: Option<&onethy_protocol::v2::ModelRef>,
     ) -> Result<String, String>;

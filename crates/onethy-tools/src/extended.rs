@@ -546,29 +546,38 @@ impl Tool for SubagentTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "subagent".to_string(),
-            description: "Spawn and execute a child agent session in the workspace and return its result.".to_string(),
+            description: "Spawn and execute a child agent session in the workspace and return its result. Always set `description` to a short 3-5 word title of the delegated task; it is shown as the subagent card title in chat.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "agent": { "type": "string" },
-                    "prompt": { "type": "string" },
-                    "description": { "type": "string" }
+                    "agent": { "type": "string", "description": "Agent id to delegate to (e.g. omni, planner, browser). Omit to inherit the parent session agent." },
+                    "prompt": { "type": "string", "description": "Full instructions for the child agent." },
+                    "description": { "type": "string", "description": "Short 3-5 word title of the delegated task, shown in chat (e.g. 'revisar o login')." }
                 },
-                "required": ["prompt"]
+                "required": ["prompt", "description"]
             }),
             requires_approval: false,
         }
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
-        let agent = args.get("agent").and_then(Value::as_str).unwrap_or("coder");
+        // Empty agent = inherit the parent session agent (resolved in engine).
+        let agent = args.get("agent").and_then(Value::as_str).unwrap_or("");
+        // `description` is the short card title, never the prompt when a
+        // prompt exists; only legacy calls without prompt fall back to it.
         let prompt = first_str(&args, &["prompt", "description"])?;
+        let description = args
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|d| !d.is_empty() && *d != prompt);
         let bridge = require_bridge(ctx, "subagent")?;
         let output = bridge
             .run_subagent(
                 ctx.session_id.as_deref(),
                 agent,
                 prompt,
+                description,
                 &ctx.workspace_dir,
                 ctx.active_model.as_ref(),
             )
