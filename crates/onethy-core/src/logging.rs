@@ -69,11 +69,11 @@ pub fn init_logging(default_source: &str) {
         .unwrap_or(false)
     {
         EnvFilter::new(
-            "onethy_cli=debug,onethy_server=debug,onethy_core=debug,onethy_providers=debug,onethy_tools=debug,onethy_storage=debug,onethy_browser=debug,onethy_tui=debug,tower_http=debug,warn",
+            "onethy_cli=debug,onethy_server=debug,onethy_core=debug,onethy_providers=debug,onethy_tools=debug,onethy_storage=debug,onethy_tui=debug,tower_http=debug,warn",
         )
     } else {
         EnvFilter::new(
-            "onethy_cli=info,onethy_server=info,onethy_core=info,onethy_providers=info,onethy_tools=info,onethy_storage=info,onethy_browser=info,onethy_tui=info,warn",
+            "onethy_cli=info,onethy_server=info,onethy_core=info,onethy_providers=info,onethy_tools=info,onethy_storage=info,onethy_tui=info,warn",
         )
     };
 

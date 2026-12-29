@@ -20,7 +20,6 @@ pub mod watcher;
 
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
-use onethy_browser::BrowserManager;
 use onethy_protocol::{
     AgentProfile, ContentPart, CreateAgentRequest, CreateSessionRequest, EffortLevel, HookConfig,
     HookEvent, HookTestResult, InstructionDoc, McpConnectionStatus, McpServerConfig,
@@ -810,12 +809,57 @@ pub async fn run_hook_command(command: &str, cwd: &Path, payload: Value) -> Hook
     }
 }
 
+
+/// Locate the OpenCode Browse binary (`browse`) on PATH, also checking the
+/// installer's default location (`~/.local/bin`).
+pub fn find_browse_binary() -> Option<std::path::PathBuf> {
+    let exe = if cfg!(windows) { "browse.exe" } else { "browse" };
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(exe);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        let candidate = home.join(".local").join("bin").join(exe);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Default MCP server for OpenCode Browse: `browse mcp` over stdio.
+pub fn browse_mcp_server() -> McpServerConfig {
+    McpServerConfig {
+        name: "browse".to_string(),
+        transport: McpTransportConfig::Stdio {
+            command: "browse".to_string(),
+            args: vec!["mcp".to_string()],
+            env: BTreeMap::new(),
+        },
+        enabled: true,
+    }
+}
+
+/// Inject the default `browse` MCP server when the binary is installed and
+/// the user has not already configured a server with that name.
+pub fn inject_default_browse_mcp(config: &mut OnethyConfig) {
+    if config.mcp_servers.iter().any(|s| s.name == "browse") {
+        return;
+    }
+    if find_browse_binary().is_some() {
+        config.mcp_servers.push(browse_mcp_server());
+    }
+}
+
 pub struct OnethyEngine {
     pub store: Arc<OnethyStore>,
     memory_bank: Arc<GlobalMemoryBank>,
     config_store: Arc<ConfigStore>,
     customizations: Arc<CustomizationsStore>,
-    browser: Arc<BrowserManager>,
     mcp: Arc<McpManager>,
     permissions: Arc<PermissionBroker>,
     terminals: Arc<TerminalHub>,
@@ -866,14 +910,11 @@ impl OnethyEngine {
         customizations: Arc<CustomizationsStore>,
         provider_factory: ProviderFactory,
     ) -> Result<Arc<Self>, EngineError> {
-        let config = config_store.load_or_default()?;
+        let mut config = config_store.load_or_default()?;
+        inject_default_browse_mcp(&mut config);
         let (events, _) = broadcast::channel(512);
         let mcp = Arc::new(McpManager::new());
         mcp.sync_config(&config.mcp_servers);
-        let browser = Arc::new(BrowserManager::new_default());
-        if let Ok(cwd) = std::env::current_dir() {
-            browser.set_allowed_file_roots(vec![cwd]);
-        }
         let data_dir = store
             .path()
             .parent()
@@ -888,7 +929,6 @@ impl OnethyEngine {
             memory_bank,
             config_store,
             customizations,
-            browser,
             mcp,
             permissions: Arc::new(PermissionBroker::new(events.clone())),
             terminals: Arc::new(TerminalHub::new()),
@@ -924,8 +964,24 @@ impl OnethyEngine {
         Ok(next)
     }
 
-    pub fn browser(&self) -> Arc<BrowserManager> {
-        Arc::clone(&self.browser)
+    /// Status of the official browser integration: OpenCode Browse
+    /// (anomalyco/browse), exposed to the agent as the `browse` MCP server.
+    pub fn browse_status(&self) -> Value {
+        let binary = find_browse_binary();
+        let configured = self
+            .config()
+            .mcp_servers
+            .iter()
+            .any(|s| s.name == "browse" && s.enabled);
+        json!({
+            "engine": "opencode-browse",
+            "installed": binary.is_some(),
+            "binary": binary.map(|p| p.display().to_string()),
+            "mcp_server": "browse",
+            "mcp_configured": configured,
+            "install": "curl -fsSL https://opencode.ai/browse/install | bash",
+            "repository": "https://github.com/anomalyco/browse",
+        })
     }
 
     pub fn permissions(&self) -> Arc<PermissionBroker> {
@@ -1210,7 +1266,6 @@ impl OnethyEngine {
             workspace_dir: workspace_dir.clone(),
             permission_mode,
             memory_bank: Arc::clone(&self.memory_bank),
-            browser: Arc::clone(&self.browser),
             always_allowed,
             approval: Some(broker_approval),
             session_id: Some(session_id.to_string()),

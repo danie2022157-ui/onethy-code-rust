@@ -702,17 +702,20 @@ impl OnethyEngine {
                 });
             }
         }
-        // Built-in native browser MCP (`onethy-playwright`) is always active.
-        out.retain(|o| o.name != "onethy-playwright");
-        out.insert(
-            0,
-            McpServerV2 {
-                name: "onethy-playwright".to_string(),
-                status: onethy_protocol::v2::McpStatusV2::Connected,
-                title: Some("OnethyCode Native Browser · Always Active (22 tools)".to_string()),
-                integration_id: None,
-            },
-        );
+        // Official browser: OpenCode Browse via the `browse` MCP server.
+        // Shown when the binary is installed; live status above covers the
+        // configured/connected case.
+        if !out.iter().any(|o| o.name == "browse") && crate::find_browse_binary().is_some() {
+            out.insert(
+                0,
+                McpServerV2 {
+                    name: "browse".to_string(),
+                    status: onethy_protocol::v2::McpStatusV2::Standby,
+                    title: Some("OpenCode Browse".to_string()),
+                    integration_id: None,
+                },
+            );
+        }
         out
     }
 
@@ -1442,7 +1445,6 @@ impl OnethyEngine {
             .clone()
             .unwrap_or_else(|| "You are OnethyCode.".to_string());
         let dir = ws_path.to_string_lossy().to_string();
-        self.browser.add_allowed_file_root(ws_path.to_path_buf());
         let supports_tools = self
             .v2
             .catalog
@@ -1987,7 +1989,6 @@ impl OnethyEngine {
                         workspace_dir: ws_path.to_path_buf(),
                         permission_mode: self.config().permission_mode,
                         memory_bank: Arc::clone(&self.memory_bank),
-                        browser: Arc::clone(&self.browser),
                         always_allowed: Arc::clone(&always_allowed),
                         approval: None,
                         session_id: Some(session_id.to_string()),
@@ -2147,7 +2148,6 @@ impl OnethyEngine {
                     workspace_dir: ws_path.to_path_buf(),
                     permission_mode: current_mode,
                     memory_bank: Arc::clone(&self.memory_bank),
-                    browser: Arc::clone(&self.browser),
                     always_allowed: Arc::clone(&always_allowed),
                     approval: None,
                     session_id: Some(session_id.to_string()),
@@ -3503,10 +3503,6 @@ impl OnethyEngine {
     }
 
     pub fn remove_mcp_v2(&self, name: &str) -> Result<bool, EngineError> {
-        if name == "onethy-playwright" {
-            tracing::info!("[mcp] Refusing to remove built-in always-active onethy-playwright");
-            return Ok(false);
-        }
         let mut cfg = self.config();
         let before = cfg.mcp_servers.len();
         cfg.mcp_servers.retain(|s| s.name != name);
@@ -3519,11 +3515,6 @@ impl OnethyEngine {
     }
 
     pub async fn set_mcp_connected_v2(&self, name: &str, connect: bool) -> Result<bool, EngineError> {
-        if name == "onethy-playwright" {
-            tracing::info!("[mcp] onethy-playwright is built-in and always active");
-            self.emit_v2("mcp.updated", None, json!({ "server": name }));
-            return Ok(true);
-        }
         let mut cfg = self.config();
         let Some(pos) = cfg.mcp_servers.iter().position(|s| s.name == name) else {
             return Ok(false);
@@ -3741,7 +3732,6 @@ impl OnethyEngine {
                 workspace_dir: directory.to_path_buf(),
                 permission_mode: cfg.permission_mode,
                 memory_bank: Arc::clone(&self.memory_bank),
-                browser: Arc::clone(&self.browser),
                 always_allowed,
                 approval: None,
                 session_id: None,
@@ -4609,7 +4599,6 @@ impl OnethyEngine {
             workspace_dir: cwd.to_path_buf(),
             permission_mode: self.config().permission_mode,
             memory_bank: Arc::clone(&self.memory_bank),
-            browser: Arc::clone(&self.browser),
             always_allowed: Arc::new(RwLock::new(BTreeSet::new())),
             approval: None,
             session_id: None,

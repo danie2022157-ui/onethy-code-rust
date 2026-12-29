@@ -1,6 +1,5 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use onethy_browser::BrowserManager;
 use onethy_core::{summarize_assistant_text, OnethyEngine};
 use onethy_protocol::{CreateSessionRequest, EffortLevel, PermissionMode, PromptRequest};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -57,7 +56,7 @@ enum Commands {
         #[command(subcommand)]
         action: SkillAction,
     },
-    /// Inspect native CDP browser integration status
+    /// Inspect OpenCode Browse (browse MCP) integration status
     Browser {
         #[command(subcommand)]
         action: BrowserAction,
@@ -151,6 +150,46 @@ enum ServiceAction {
 enum ConfigAction {
     Show,
     Path,
+}
+
+/// Find an installed Chromium-based browser to host the desktop app window
+/// (`--app=` mode). This is only a window host; the agent's browser is
+/// OpenCode Browse via the `browse` MCP server.
+fn discover_chromium_executable() -> Option<PathBuf> {
+    let names: &[&str] = if cfg!(windows) {
+        &["msedge.exe", "chrome.exe", "brave.exe"]
+    } else if cfg!(target_os = "macos") {
+        &["Microsoft Edge", "Google Chrome", "Brave Browser"]
+    } else {
+        &["microsoft-edge", "google-chrome", "chromium", "chromium-browser", "brave-browser"]
+    };
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            for name in names {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    let fixed: &[&str] = if cfg!(windows) {
+        &[
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        ]
+    } else if cfg!(target_os = "macos") {
+        &[
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        ]
+    } else {
+        &["/usr/bin/microsoft-edge", "/usr/bin/google-chrome", "/usr/bin/chromium"]
+    };
+    fixed.iter().map(PathBuf::from).find(|p| p.is_file())
 }
 
 #[tokio::main]
@@ -292,7 +331,7 @@ async fn main() -> Result<()> {
             let url = format!("http://{bound}/");
             eprintln!("OnethyCode Desktop running at {url}");
 
-            if let Some(browser_bin) = BrowserManager::discover_executable() {
+            if let Some(browser_bin) = discover_chromium_executable() {
                 let mut child = Command::new(browser_bin)
                     .arg(format!("--app={url}"))
                     .arg("--window-size=1320,840")
@@ -344,7 +383,7 @@ async fn main() -> Result<()> {
         }
         Some(Commands::Doctor) => {
             let cfg = engine.config();
-            let browser = engine.browser().status().await;
+            let browser = engine.browse_status();
             let report = serde_json::json!({
                 "status": "ok",
                 "runtime": "rust",
@@ -379,7 +418,7 @@ async fn main() -> Result<()> {
         },
         Some(Commands::Browser { action }) => match action {
             BrowserAction::Status => {
-                let status = engine.browser().status().await;
+                let status = engine.browse_status();
                 println!("{}", serde_json::to_string_pretty(&status)?);
             }
         },

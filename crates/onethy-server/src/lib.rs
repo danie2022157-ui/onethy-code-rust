@@ -1,4 +1,3 @@
-pub mod browser_routes;
 pub mod platform_routes;
 pub mod preview;
 pub mod v2_routes;
@@ -170,7 +169,6 @@ pub fn build_router(engine: Arc<OnethyEngine>) -> Router {
         .route("/api/terminals/:id", delete(close_terminal))
         .route("/api/terminals/:id/write", post(write_terminal))
         .route("/api/terminals/:id/ws", get(terminal_ws))
-        .merge(browser_routes::browser_router())
         .merge(platform_routes::platform_router())
         .merge(v2_routes::v2_router());
 
@@ -637,14 +635,14 @@ async fn handle_terminal_socket(
 mod tests {
     use super::*;
     use onethy_core::default_provider_factory;
-    use onethy_protocol::{AgentProfile, BrowserStatus, MemoryDocument, PendingPermission, Session, TerminalInfo};
+    use onethy_protocol::{AgentProfile, MemoryDocument, PendingPermission, Session, TerminalInfo};
     use onethy_storage::{ConfigStore, CustomizationsStore, GlobalMemoryBank, OnethyStore};
     use serde_json::Value;
     use std::fs;
     use std::net::{IpAddr, Ipv4Addr};
 
     #[tokio::test]
-    async fn server_exposes_health_sessions_memory_agents_browser_and_terminals_api() {
+    async fn server_exposes_health_sessions_memory_agents_and_terminals_api() {
         let root = std::env::temp_dir().join(format!("onethy-srv-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).expect("root");
         let store = Arc::new(OnethyStore::open(root.join("db.redb")).expect("db"));
@@ -741,28 +739,6 @@ mod tests {
             .expect("agents json");
         assert!(agents.len() >= 5);
 
-        let browser: BrowserStatus = client
-            .get(format!("{base}/api/browser/status"))
-            .send()
-            .await
-            .expect("browser status")
-            .json()
-            .await
-            .expect("browser json");
-        assert!(!browser.running);
-
-        let ui_resp = client.get(format!("{base}/api/browser/ui")).send().await.expect("browser ui");
-        assert_eq!(ui_resp.status(), reqwest::StatusCode::OK);
-        let ui_html = ui_resp.text().await.expect("ui html");
-        assert!(ui_html.contains("OnethyCode Native Browser"));
-        assert!(ui_html.contains("btnMenu"));
-        assert!(ui_html.contains("<svg"));
-        assert!(!ui_html.contains('📷') && !ui_html.contains('📄') && !ui_html.contains('🛠'));
-
-        let bstate: Value = client.get(format!("{base}/api/browser/state")).send().await.expect("bstate").json().await.expect("bstate json");
-        assert_eq!(bstate["mcp"]["name"], "onethy-browser");
-        assert_eq!(bstate["mcp"]["status"], "connected");
-
         let exported: Value = client
             .get(format!("{base}/api/experimental/session/{v2_id}/export?format=json"))
             .send()
@@ -787,42 +763,8 @@ mod tests {
         let imported_id = imported["data"]["id"].as_str().unwrap_or("");
         assert!(!imported_id.is_empty());
         assert_ne!(imported_id, created.id);
-        let test_bm_url = "http://127.0.0.1:39999/test-bm";
-        let bm: Value = client
-            .post(format!("{base}/api/browser/bookmarks/toggle"))
-            .json(&json!({ "url": test_bm_url, "title": "Test BM" }))
-            .send()
-            .await
-            .expect("bm")
-            .json()
-            .await
-            .expect("bm json");
-        assert!(bm["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|i| i["url"] == test_bm_url));
-        let bm_removed: Value = client
-            .post(format!("{base}/api/browser/bookmarks/toggle"))
-            .json(&json!({ "url": test_bm_url, "title": "Test BM" }))
-            .send()
-            .await
-            .expect("bm remove")
-            .json()
-            .await
-            .expect("bm remove json");
-        assert!(!bm_removed["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|i| i["url"] == test_bm_url));
-
         let mcp_list: Value = client.get(format!("{base}/api/mcp")).send().await.expect("mcp").json().await.expect("mcp json");
-        assert!(mcp_list["data"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|m| m["name"] == "onethy-playwright" && m["status"]["status"] == "connected"));
+        assert!(mcp_list["data"].is_array());
 
         let pending: Vec<PendingPermission> = client
             .get(format!("{base}/api/permissions/pending"))
@@ -945,7 +887,7 @@ mod tests {
         assert!(agents_v2["data"].as_array().unwrap().iter().any(|a| a["id"] == "omni"));
 
         let mcp_v2: Value = client.get(format!("{base}/api/mcp")).send().await.unwrap().json().await.unwrap();
-        assert!(mcp_v2["data"].as_array().unwrap().iter().any(|m| m["name"] == "onethy-playwright"));
+        assert!(mcp_v2["data"].is_array());
 
         let ses_v2: Value = client
             .post(format!("{base}/api/session"))

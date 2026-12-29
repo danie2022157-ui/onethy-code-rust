@@ -51,7 +51,7 @@
           <div class="status">
             <span id="health-badge" class="badge">Conectando...</span>
             <button id="terminal-toggle" class="btn ghost">Terminal</button>
-            <button id="browser-toggle" class="btn ghost">Navegador CDP</button>
+            <button id="browser-toggle" class="btn ghost">Navegador</button>
             <button id="diffs-toggle" class="btn ghost">Diffs</button>
             <button id="voice-toggle" class="btn ghost">Voice</button>
             <button id="voice-rec-toggle" class="btn ghost">Dictate</button>
@@ -94,17 +94,11 @@
 
         <section id="browser-drawer" class="drawer hidden">
           <div class="drawer-head">
-            <strong>Navegador Nativo CDP (Zero Electron)</strong>
+            <strong>Navegador — OpenCode Browse</strong>
             <div class="controls">
               <span id="browser-badge" class="badge">Pronto</span>
-              <button id="browser-snap" class="btn small">Snapshot</button>
-              <button id="browser-shot" class="btn small">Screenshot</button>
               <button id="browser-close" class="btn ghost small">Fechar</button>
             </div>
-          </div>
-          <div class="terminal-input-row">
-            <input id="browser-url" type="url" value="https://example.com" placeholder="https://..." />
-            <button id="browser-go" class="btn primary small">Ir</button>
           </div>
           <pre id="browser-output" class="terminal-output"></pre>
         </section>

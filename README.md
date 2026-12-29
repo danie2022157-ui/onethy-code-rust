@@ -104,15 +104,15 @@ onethy doctor              # Verifica ambiente, ferramentas e conectividade
 - **Conexão via API Key ou OAuth** (Device Flow para **OpenCode Console** e **GitHub Copilot**; PKCE loopback para **OpenRouter**, **OpenAI/ChatGPT**, **GitLab** e **Google** quando `GOOGLE_OAUTH_CLIENT_ID` estiver configurada).
 - Troca, ativação, renomeação e remoção de múltiplas credenciais por provedor com atualização instantânea via SSE (`integration.updated`).
 
-### Navegador Nativo Rust (CDP) + MCP `onethy-playwright`
-- Navegador Chromium controlado diretamente via **Chrome DevTools Protocol (CDP) em Rust** com streaming ao vivo por WebSocket.
-- **MCP `onethy-playwright` sempre ativo** (22 ferramentas integradas para navegação, clique, digitação, captura, avaliação JS e inspeção).
-- **Interface minimalista com menu hambúrguer** (100% ícones SVG inline):
-  - Barra de abas compacta com criação e fechamento rápido.
-  - Omnibox unificada em pílula com indicador HTTPS/globo e estrela de favorito embutida.
-  - Barra de favoritos oculta por padrão (alternável no menu).
-  - Menu hambúrguer com status ao vivo do MCP, seletor segmentado de viewport (`1280` / `1024` / `Tablet` / `Mobile`), **Screenshot (PNG)**, **Exportar PDF**, **DevTools** (Console, Network, Storage, Snapshot & Eval) com badge de erros, limpeza de cookies/storage e abertura no navegador externo.
-  - Inspetor de elementos para enviar seletores diretamente para o chat e banner de intervenção manual (*handoff*).
+### Navegador — OpenCode Browse (MCP `browse`)
+- O navegador oficial do OnethyCode é o **OpenCode Browse** ([anomalyco/browse](https://github.com/anomalyco/browse)), o navegador do OpenCode: o agente usa seu Chrome/Edge/Brave de verdade, com suas abas e logins, através de uma extensão.
+- Integração via **MCP stdio**: quando o binário `browse` está instalado, o OnethyCode detecta e registra automaticamente o servidor MCP `browse` (comando `browse mcp`), sem configuração manual. Se você já configurou um servidor chamado `browse`, o seu é mantido.
+- **Instalação:**
+  ```bash
+  curl -fsSL https://opencode.ai/browse/install | bash
+  ```
+  Depois instale a extensão do OpenCode Browse no seu navegador e rode `browse install` para conectar. Reinicie o OnethyCode e confira com `onethy browser status` (ou no `doctor`).
+- Não há motor de navegador embutido no projeto: sem o `browse` instalado, as ferramentas de navegador simplesmente não aparecem e o resto funciona normalmente.
 
 ### TUI Nativa em Rust (`onethy-tui`)
 - Construída com `ratatui` + `crossterm` seguindo o visual clássico do OnethyCode.
@@ -140,11 +140,10 @@ onethy doctor              # Verifica ambiente, ferramentas e conectividade
 | :--- | :--- |
 | `crates/onethy-protocol` | Modelos de domínio compartilhados, eventos SSE, schemas v2 de provedores, integrações, sessões e MCP |
 | `crates/onethy-storage` | Banco local ACID (`redb`), `config.toml`, Memory Bank, descoberta de customizações e importação SQLite legada |
-| `crates/onethy-browser` | Motor CDP nativo em Rust, gerenciamento de abas/viewport, captura PNG/PDF, bookmarks e ferramentas `onethy-playwright` |
 | `crates/onethy-tools` | Ferramentas de arquivo, busca, shell, Git, memória, missões/cura e guard de permissões |
 | `crates/onethy-providers` | Catálogo de modelos e clientes streaming SSE (OpenAI Chat/Responses, Anthropic, Gemini, OpenRouter) |
 | `crates/onethy-core` | Engine de sessão v2, loop de agente, OAuth (Device Flow + PKCE), snapshots, watcher, PTY, SSH, logs, scheduler e updater |
-| `crates/onethy-server` | Servidor HTTP/SSE/WebSocket (`axum` + `tokio`), API v2 completa e UI do Navegador Nativo (`browser_ui.html`) |
+| `crates/onethy-server` | Servidor HTTP/SSE/WebSocket (`axum` + `tokio`), API v2 completa |
 | `crates/onethy-tui` | Interface de terminal nativa (`ratatui` + `crossterm`) |
 | `crates/onethy-cli` | Binário standalone `onethy.exe` (CLI, servidor, TUI e diagnóstico) |
 | `crates/onethy-desktop` | Shell Desktop nativo Tauri v2 (`OnethyCode.exe`, WebView2, tray, notificações, deep link) |

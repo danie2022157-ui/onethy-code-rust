@@ -218,31 +218,6 @@ pub struct TerminalWriteRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BrowserStatus {
-    pub available: bool,
-    pub running: bool,
-    #[serde(default)]
-    pub executable: Option<String>,
-    #[serde(default)]
-    pub cdp_url: Option<String>,
-    pub tab_count: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BrowserTab {
-    pub id: String,
-    pub title: String,
-    pub url: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BrowserNavigateRequest {
-    pub url: String,
-    #[serde(default)]
-    pub tab_id: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OnethyConfig {
     pub default_provider: String,
     pub default_model: String,

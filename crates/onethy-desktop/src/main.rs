@@ -187,8 +187,7 @@ async fn check_updates() -> Value {
 
 #[tauri::command]
 async fn browser_status(state: tauri::State<'_, DesktopState>) -> Result<Value, String> {
-    let status = state.engine.browser().status().await;
-    serde_json::to_value(status).map_err(|e| e.to_string())
+    Ok(state.engine.browse_status())
 }
 
 #[tauri::command]
@@ -293,7 +292,7 @@ async fn open_browser_webview(
     let parsed: tauri::Url = trimmed.parse().map_err(|e| format!("URL invalida: {e}"))?;
     let win_label = label
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "onethy-browser-window".to_string());
+        .unwrap_or_else(|| "onethy-window".to_string());
     if let Some(existing) = app.get_webview_window(&win_label) {
         let _ = existing.navigate(parsed);
         let _ = existing.show();
@@ -315,7 +314,7 @@ async fn open_browser_webview(
 fn close_browser_webview(app: tauri::AppHandle, label: Option<String>) -> bool {
     let win_label = label
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "onethy-browser-window".to_string());
+        .unwrap_or_else(|| "onethy-window".to_string());
     if let Some(win) = app.get_webview_window(&win_label) {
         return win.close().is_ok();
     }

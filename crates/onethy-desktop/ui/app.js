@@ -57,10 +57,6 @@
     browserDrawer: document.getElementById("browser-drawer"),
     browserClose: document.getElementById("browser-close"),
     browserBadge: document.getElementById("browser-badge"),
-    browserUrl: document.getElementById("browser-url"),
-    browserGo: document.getElementById("browser-go"),
-    browserSnap: document.getElementById("browser-snap"),
-    browserShot: document.getElementById("browser-shot"),
     browserOutput: document.getElementById("browser-output"),
     modal: document.getElementById("modal"),
     modalTitle: document.getElementById("modal-title"),
@@ -247,7 +243,7 @@
       const mcps = await api("/api/mcp");
       els.modalTitle.textContent = "Servidores MCP";
       const nativeLine =
-        "onethy-browser [Nativo · Sempre ativo] — CDP direto em Rust (6 ferramentas browser_*, zero Electron)";
+        "browse [OpenCode Browse] — navegador oficial via MCP (browse mcp), usa seu Chrome/Edge com seus logins";
       const externalLines = mcps.map((m) => `${m.name} [${m.status}] — ${m.tool_count} ferramentas`);
       els.modalBody.innerHTML = `<pre>${[nativeLine, ...externalLines].join("\n\n")}</pre>`;
     } else if (kind === "hooks") {
@@ -283,12 +279,20 @@
   }
 
   async function refreshBrowserStatus() {
-    const status = await api("/api/browser/status");
-    els.browserBadge.textContent = status.running
-      ? `CDP ativo (${status.tab_count} aba(s))`
-      : status.available
-        ? "CDP pronto"
-        : "Browser não encontrado";
+    try {
+      const mcps = await api("/api/mcp");
+      const list = Array.isArray(mcps) ? mcps : (mcps?.data ?? []);
+      const browse = list.find((m) => m.name === "browse");
+      els.browserBadge.textContent = browse
+        ? `OpenCode Browse (${browse.status?.status ?? browse.status ?? "configurado"})`
+        : "OpenCode Browse não instalado";
+      els.browserOutput.textContent = browse
+        ? "Navegador oficial: OpenCode Browse via MCP (browse mcp).\nO agente usa as ferramentas do servidor browse nas suas abas reais."
+        : "Instale o OpenCode Browse:\n  curl -fsSL https://opencode.ai/browse/install | bash\nDepois instale a extensão no Chrome/Edge e rode: browse install\nReinicie o OnethyCode e o servidor MCP browse é detectado automaticamente.";
+    } catch (err) {
+      els.browserBadge.textContent = "Status indisponível";
+      els.browserOutput.textContent = `Erro ao consultar MCP: ${err.message}`;
+    }
   }
 
   async function doSearch() {
@@ -779,26 +783,6 @@
   }
   if (els.permsToggle) els.permsToggle.onclick = async () => { await loadSavedPermissions(); };
   els.browserClose.onclick = () => els.browserDrawer.classList.add("hidden");
-  els.browserGo.onclick = async () => {
-    try {
-      const tab = await api("/api/browser/navigate", {
-        method: "POST",
-        body: JSON.stringify({ url: els.browserUrl.value.trim() }),
-      });
-      els.browserOutput.textContent = JSON.stringify(tab, null, 2);
-      await refreshBrowserStatus();
-    } catch (err) {
-      els.browserOutput.textContent = `Erro CDP: ${err.message}`;
-    }
-  };
-  els.browserSnap.onclick = async () => {
-    const res = await api("/api/browser/snapshot", { method: "POST" });
-    els.browserOutput.textContent = res.snapshot;
-  };
-  els.browserShot.onclick = async () => {
-    const res = await api("/api/browser/screenshot", { method: "POST" });
-    els.browserOutput.textContent = `Screenshot salvo em: ${res.path}`;
-  };
   els.modalClose.onclick = () => els.modal.close();
 
   void boot();

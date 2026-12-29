@@ -1,12 +1,10 @@
 pub mod advanced_tools;
-pub mod browser_tools;
 pub mod extended;
 
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
 use globset::GlobBuilder;
 use ignore::WalkBuilder;
-use onethy_browser::BrowserManager;
 use onethy_protocol::{PermissionDecision, PermissionMode, ToolDefinition};
 use onethy_storage::GlobalMemoryBank;
 use regex::RegexBuilder;
@@ -93,7 +91,6 @@ pub struct ToolContext {
     pub workspace_dir: PathBuf,
     pub permission_mode: PermissionMode,
     pub memory_bank: Arc<GlobalMemoryBank>,
-    pub browser: Arc<BrowserManager>,
     pub always_allowed: Arc<RwLock<BTreeSet<String>>>,
     pub approval: Option<ApprovalCallback>,
     pub session_id: Option<String>,
@@ -141,7 +138,6 @@ impl ToolRegistry {
         registry.register(Arc::new(MemoryListTool));
         registry.register(Arc::new(MemoryReadTool));
         registry.register(Arc::new(MemoryWriteTool));
-        browser_tools::register_browser_tools(&mut registry);
         extended::register_extended_tools(&mut registry);
         advanced_tools::register_advanced_tools(&mut registry);
         registry
@@ -827,7 +823,6 @@ mod tests {
             workspace_dir: workspace,
             permission_mode: mode,
             memory_bank: Arc::new(GlobalMemoryBank::new(memory).expect("mem")),
-            browser: Arc::new(BrowserManager::new_default()),
             always_allowed: Arc::new(RwLock::new(BTreeSet::new())),
             approval: None,
             session_id: None,
@@ -837,99 +832,11 @@ mod tests {
         (root, ctx)
     }
 
-    #[cfg(windows)]
-    #[tokio::test]
-    #[ignore = "requires ONETHY_NATIVE_BROWSER_ENGINE pointing to the official engine"]
-    async fn native_accessibility_tool_uses_active_tab() {
-        let (root, ctx) = test_ctx(PermissionMode::Autopilot);
-        let executable = PathBuf::from(std::env::var_os("ONETHY_NATIVE_BROWSER_ENGINE").expect("engine path"));
-        let socket_dir = std::env::temp_dir().join("onethy-native");
-        ctx.browser.start_native_experimental(executable, root.join("native-profile"), socket_dir).await.unwrap();
-        ctx.browser.native_experimental_open("about:blank").await.unwrap();
-        let registry = ToolRegistry::new();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            while let Ok((mut stream, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 2048];
-                    let _ = stream.read(&mut buf).await;
-                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
-                });
-            }
-        });
-        ctx.browser.navigate(&format!("http://{address}/"), None).await.unwrap();
-        ctx.browser.evaluate("document.cookie='tool_cookie=tool_value; path=/'", None).await.unwrap();
-        assert!(registry.call("browser_storage_set", json!({"kind":"cookies", "name":"tool_cookie", "value":"changed"}), &ctx).await.is_err());
-        let cookies = registry.call("browser_storage_get", json!({"kind":"cookies"}), &ctx).await.unwrap();
-        let cookies: Value = serde_json::from_str(&cookies.output).unwrap();
-        assert!(cookies["items"].as_array().unwrap().iter().any(|cookie| cookie["name"] == "tool_cookie" && cookie["value"] == "tool_value"));
-        server.abort();
-        let output = registry.call("browser_snapshot", json!({"accessibility":true}), &ctx).await.unwrap();
-        assert!(!output.is_error);
-        let value: Value = serde_json::from_str(&output.output).unwrap();
-        assert!(!value["nodes"].as_array().unwrap().is_empty());
-        registry.call("browser_evaluate", json!({"expression":"document.body.innerHTML = `<input id=\"name\"><button id=\"submit\" onclick=\"document.title=document.querySelector('#name').value\">Submit</button>`"}), &ctx).await.unwrap();
-        let typed = registry.call("browser_type", json!({"selector":"#name", "text":"tool integration"}), &ctx).await.unwrap();
-        assert_eq!(typed.output, "typed");
-        let clicked = registry.call("browser_click", json!({"selector":"#submit"}), &ctx).await.unwrap();
-        assert_eq!(clicked.output, "clicked");
-        let title = registry.call("browser_evaluate", json!({"expression":"document.title"}), &ctx).await.unwrap();
-        let title: Value = serde_json::from_str(&title.output).unwrap();
-        assert_eq!(title["result"]["value"], "tool integration");
-        registry.call("browser_evaluate", json!({"expression":"document.body.innerHTML += '<input id=\"upload\" type=\"file\">'"}), &ctx).await.unwrap();
-        let upload_path = root.join("tool-upload.txt");
-        fs::write(&upload_path, b"upload via agent tool").unwrap();
-        let upload = registry.call("browser_file_upload", json!({"selector":"#upload", "paths":[upload_path]}), &ctx).await.unwrap();
-        assert_eq!(upload.output, "uploaded");
-        let contents = registry.call("browser_evaluate", json!({"expression":"document.querySelector('#upload').files[0].text()"}), &ctx).await.unwrap();
-        let contents: Value = serde_json::from_str(&contents.output).unwrap();
-        assert_eq!(contents["result"]["value"], "upload via agent tool");
-        registry.call("browser_evaluate", json!({"expression":"document.body.innerHTML += '<div id=dropzone style=\"position:fixed;left:10px;top:10px;width:200px;height:100px;background:red;z-index:999\"></div>'; window.dropName=''; document.querySelector('#dropzone').ondragover=e=>e.preventDefault(); document.querySelector('#dropzone').ondrop=e=>{e.preventDefault(); window.dropName=e.dataTransfer.files[0]?.name || ''}"}), &ctx).await.unwrap();
-        let drop = registry.call("browser_files_drop", json!({"selector":"#dropzone", "paths":[upload_path]}), &ctx).await.unwrap();
-        let drop: Value = serde_json::from_str(&drop.output).unwrap();
-        assert_eq!(drop["status"], "dropped");
-        let name = registry.call("browser_evaluate", json!({"expression":"window.dropName"}), &ctx).await.unwrap();
-        let name: Value = serde_json::from_str(&name.output).unwrap();
-        assert_eq!(name["result"]["value"], "tool-upload.txt");
-        let original = ctx.browser.native_experimental_active().await.unwrap();
-        let background = registry.call("browser_tabs_open", json!({"url":"about:blank", "focus":false}), &ctx).await.unwrap();
-        let background: Value = serde_json::from_str(&background.output).unwrap();
-        assert_eq!(ctx.browser.native_experimental_active().await, Some(original));
-        registry.call("browser_tabs_close", json!({"tabID":background["id"]}), &ctx).await.unwrap();
-        let created = registry.call("browser_tabs", json!({"action":"new", "url":"about:blank"}), &ctx).await.unwrap();
-        let created: Value = serde_json::from_str(&created.output).unwrap();
-        let id = created["id"].as_str().unwrap();
-        assert!(id.starts_with("native-"));
-        let focused = registry.call("browser_tabs_list", json!({}), &ctx).await.unwrap();
-        let focused: Value = serde_json::from_str(&focused.output).unwrap();
-        assert_eq!(focused["focusedTabID"], id);
-        let listed = registry.call("browser_tabs", json!({"action":"list"}), &ctx).await.unwrap();
-        let listed: Value = serde_json::from_str(&listed.output).unwrap();
-        assert!(listed.as_array().unwrap().iter().any(|tab| tab["id"] == id));
-        let first_id = listed.as_array().unwrap().iter().find_map(|tab| tab["id"].as_str().filter(|other| *other != id)).unwrap();
-        ctx.browser.set_control_mode("paused");
-        assert!(registry.call("browser_tabs_focus", json!({"tabID":first_id}), &ctx).await.is_err());
-        assert_eq!(ctx.browser.native_experimental_active().await, Some(id.strip_prefix("native-").unwrap().parse().unwrap()));
-        ctx.browser.set_control_mode("resume");
-        let revision = ctx.browser.native_foreground_revision();
-        registry.call("browser_tabs", json!({"action":"select", "tabID":first_id}), &ctx).await.unwrap();
-        assert_eq!(ctx.browser.native_foreground_revision(), revision + 1);
-        registry.call("browser_tabs", json!({"action":"select", "tabID":id}), &ctx).await.unwrap();
-        let closed = registry.call("browser_tabs_close", json!({}), &ctx).await.unwrap();
-        let closed: Value = serde_json::from_str(&closed.output).unwrap();
-        assert!(!closed["tabs"].as_array().unwrap().iter().any(|tab| tab["id"] == id));
-        assert_eq!(closed["focusedTabID"], first_id);
-        ctx.browser.stop_native_experimental().await;
-        fs::remove_dir_all(root).unwrap();
-    }
-
     #[tokio::test]
     async fn file_glob_grep_and_permissions_work() {
         let (root, ctx) = test_ctx(PermissionMode::Autopilot);
         let registry = ToolRegistry::new();
-        assert!(registry.definitions().len() >= 45);
+        assert!(registry.definitions().len() >= 30);
 
         let write_res = registry
             .call(
