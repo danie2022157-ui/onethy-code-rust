@@ -102,7 +102,7 @@ impl OnethyStore {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let db = Database::create(&path)?;
+        let db = open_redb_with_retry(&path)?;
         let txn = db.begin_write()?;
         {
             txn.open_table(SESSIONS_TABLE)?;
@@ -122,6 +122,23 @@ impl OnethyStore {
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+fn open_redb_with_retry(path: &Path) -> std::result::Result<Database, redb::DatabaseError> {
+    let mut attempt = 0u32;
+    loop {
+        match Database::create(path) {
+            Ok(db) => return Ok(db),
+            Err(redb::DatabaseError::DatabaseAlreadyOpen) if attempt < 24 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(125));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+impl OnethyStore {
 
     pub fn create_session(&self, session: &Session) -> Result<()> {
         let encoded = serde_json::to_vec(session).map_err(|e| StorageError::Serialization(e.to_string()))?;
@@ -432,7 +449,7 @@ impl CustomizationsStore {
                 id: "omni".to_string(),
                 name: "Omni".to_string(),
                 description: "Agente principal completo para codigo, terminal, navegador e memoria.".to_string(),
-                system_prompt: "You are Omni inside OnethyCode (100% pure Rust). Inspect files accurately, execute changes carefully, and verify outputs with tests.".to_string(),
+                system_prompt: "You are Omni inside OnethyCode. Inspect files accurately, execute changes carefully, and verify outputs with tests.".to_string(),
                 default_model: None,
                 effort: EffortLevel::Medium,
                 builtin: true,
@@ -471,7 +488,7 @@ impl CustomizationsStore {
                 id: "browser".to_string(),
                 name: "Browser".to_string(),
                 description: "Automacao e inspecao do navegador nativo via CDP sem Electron.".to_string(),
-                system_prompt: "You are Browser inside OnethyCode. Operate the native Rust CDP browser tools (`browser_navigate`, `browser_tabs`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_screenshot`) accurately and verify page state after actions.".to_string(),
+                system_prompt: "You are Browser inside OnethyCode. Operate the native CDP browser tools (`browser_navigate`, `browser_tabs`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_screenshot`) accurately and verify page state after actions.".to_string(),
                 default_model: None,
                 effort: EffortLevel::Medium,
                 builtin: true,

@@ -192,6 +192,145 @@ async fn browser_status(state: tauri::State<'_, DesktopState>) -> Result<Value, 
 }
 
 #[tauri::command]
+fn browser_native_open(
+    app: tauri::AppHandle,
+    url: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<bool, String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed == "about:blank") {
+        return Err("URL nao permitida no navegador nativo".to_string());
+    }
+    let parsed: tauri::Url = trimmed.parse().map_err(|e| format!("URL invalida: {e}"))?;
+    let w = width.max(200.0);
+    let h = height.max(150.0);
+    if let Some(existing) = app.get_webview("native-browser") {
+        let _ = existing.navigate(parsed);
+        let _ = existing.set_position(tauri::LogicalPosition::new(x, y));
+        let _ = existing.set_size(tauri::LogicalSize::new(w, h));
+        let _ = existing.show();
+        return Ok(true);
+    }
+    let win = app
+        .get_window("main")
+        .ok_or_else(|| "main window not found".to_string())?;
+    let builder = tauri::webview::WebviewBuilder::new(
+        "native-browser",
+        tauri::WebviewUrl::External(parsed),
+    );
+    win.add_child(
+        builder,
+        tauri::LogicalPosition::new(x, y),
+        tauri::LogicalSize::new(w, h),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+#[tauri::command]
+fn browser_native_bounds(
+    app: tauri::AppHandle,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> bool {
+    if let Some(view) = app.get_webview("native-browser") {
+        let _ = view.set_position(tauri::LogicalPosition::new(x, y));
+        let _ = view.set_size(tauri::LogicalSize::new(width.max(200.0), height.max(150.0)));
+        return true;
+    }
+    false
+}
+
+#[tauri::command]
+fn browser_native_navigate(app: tauri::AppHandle, url: String) -> Result<bool, String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed == "about:blank") {
+        return Err("URL nao permitida no navegador nativo".to_string());
+    }
+    let parsed: tauri::Url = trimmed.parse().map_err(|e| format!("URL invalida: {e}"))?;
+    if let Some(view) = app.get_webview("native-browser") {
+        view.navigate(parsed).map_err(|e| e.to_string())?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[tauri::command]
+fn browser_native_close(app: tauri::AppHandle) -> bool {
+    if let Some(view) = app.get_webview("native-browser") {
+        return view.close().is_ok();
+    }
+    false
+}
+
+#[tauri::command]
+fn browser_native_eval(app: tauri::AppHandle, script: String) -> Result<bool, String> {
+    if let Some(view) = app.get_webview("native-browser") {
+        view.eval(&script).map_err(|e| e.to_string())?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[tauri::command]
+async fn open_browser_webview(
+    app: tauri::AppHandle,
+    url: String,
+    label: Option<String>,
+    title: Option<String>,
+    width: Option<f64>,
+    height: Option<f64>,
+) -> Result<String, String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err("URL nao permitida no WebView nativo".to_string());
+    }
+    let parsed: tauri::Url = trimmed.parse().map_err(|e| format!("URL invalida: {e}"))?;
+    let win_label = label
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "onethy-browser-window".to_string());
+    if let Some(existing) = app.get_webview_window(&win_label) {
+        let _ = existing.navigate(parsed);
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(win_label);
+    }
+    let w = width.unwrap_or(1180.0).max(400.0);
+    let h = height.unwrap_or(780.0).max(320.0);
+    let win_title = title.unwrap_or_else(|| "OnethyCode Browser".to_string());
+    tauri::WebviewWindowBuilder::new(&app, &win_label, tauri::WebviewUrl::External(parsed))
+        .title(&win_title)
+        .inner_size(w, h)
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(win_label)
+}
+
+#[tauri::command]
+fn close_browser_webview(app: tauri::AppHandle, label: Option<String>) -> bool {
+    let win_label = label
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "onethy-browser-window".to_string());
+    if let Some(win) = app.get_webview_window(&win_label) {
+        return win.close().is_ok();
+    }
+    false
+}
+
+#[tauri::command]
+fn daemon_service_status() -> Value {
+    json!({
+        "serviceFile": onethy_core::daemon::service_file_path().display().to_string(),
+        "elected": onethy_core::daemon::read_service_record(),
+    })
+}
+
+#[tauri::command]
 fn send_notification(title: String, body: String) -> bool {
     onethy_core::v2_engine::send_native_notification_v2(&title, &body)
 }
@@ -220,7 +359,7 @@ fn main() {
         .build()
         .expect("failed to start tokio runtime");
 
-    let engine = OnethyEngine::open_default().expect("failed to open OnethyCode Rust engine");
+    let engine = OnethyEngine::open_default().expect("failed to open OnethyCode engine");
     engine.refresh_catalog_background();
     let primary_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4096);
     let fallback_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
@@ -235,6 +374,8 @@ fn main() {
         .expect("failed to bind embedded OnethyCode HTTP server");
 
     let server_url = format!("http://{addr}");
+    std::env::set_var("ONETHY_CODEMODE_URL", &server_url);
+    let _ = onethy_core::daemon::write_service_record(&addr.ip().to_string(), addr.port());
 
     tauri::Builder::default()
         .manage(DesktopState {
@@ -287,6 +428,7 @@ fn main() {
                         });
                     }
                     "quit" => {
+                        onethy_core::daemon::clear_service_record_if_owner();
                         app.exit(0);
                     }
                     _ => {}
@@ -328,6 +470,14 @@ fn main() {
             check_updates,
             download_update,
             browser_status,
+            browser_native_open,
+            browser_native_bounds,
+            browser_native_navigate,
+            browser_native_close,
+            browser_native_eval,
+            open_browser_webview,
+            close_browser_webview,
+            daemon_service_status,
             send_notification,
             register_deep_link,
             take_pending_deep_link,

@@ -5,13 +5,14 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use futures_util::StreamExt;
 use onethy_protocol::v2::{
-    AgentInfoV2, AssistantContentPart, AssistantToolState, CommandInfoV2, CreateSessionRequestV2,
-    CredentialEntry, EventEnvelopeV2, IntegrationInfo, LocationProjectSummary, LocationPublicInfo,
-    LocationPublicRef, McpServerV2, MessageTimeV2, ModelInfoV2, ModelRef, PermissionRequestV2,
-    PluginInfoV2, ProjectInfoV2, ProjectTimeV2, PromptInboxCreated, PromptInboxItemV2,
-    PromptInboxPayload, PromptRequestV2, ProviderInfoV2, PublicSessionInfo, PublicSessionMessage,
-    ReasoningTimeV2, SavedPermissionV2, ScheduleInfoV2, SessionTimeInfo, SkillInfoV2,
-    StructuredError, TokenCacheInfo, TokenUsageInfo, ToolContentV2, ToolTimeV2,
+    AgentInfoV2, AssistantContentPart, AssistantSnapshotV2, AssistantToolState, CommandInfoV2,
+    CreateSessionRequestV2, CredentialEntry, EventEnvelopeV2, FileDiffInfoV2, IntegrationInfo,
+    LocationProjectSummary, LocationPublicInfo, LocationPublicRef, McpServerV2, MessageTimeV2,
+    ModelInfoV2, ModelRef, PermissionRequestV2, PluginInfoV2, ProjectInfoV2, ProjectTimeV2,
+    PromptInboxCreated, PromptInboxItemV2, PromptInboxPayload, PromptRequestV2, ProviderInfoV2,
+    PublicSessionInfo, PublicSessionMessage, ReasoningTimeV2, SavedPermissionV2, ScheduleInfoV2,
+    SessionTimeInfo, SkillInfoV2, StructuredError, TokenCacheInfo, TokenUsageInfo, ToolContentV2,
+    ToolTimeV2,
 };
 use onethy_protocol::{ContentPart, Message, MessageRole, PermissionMode};
 use onethy_providers::catalog::{probe_local_providers, ModelsCatalog};
@@ -27,6 +28,9 @@ use tokio::sync::{broadcast, oneshot};
 
 pub type V2PermissionWaiter = (PermissionRequestV2, oneshot::Sender<(String, Option<String>)>);
 pub type FormWaiter = (Value, oneshot::Sender<Value>);
+pub type ToolStatsMap = HashMap<String, (u64, u64, u64, u64)>;
+
+const CUSTOM_PROVIDERS_SETTING: &str = "custom_providers_v2";
 
 pub struct V2Runtime {
     pub catalog: Arc<RwLock<ModelsCatalog>>,
@@ -43,10 +47,12 @@ pub struct V2Runtime {
     pub watcher: Arc<crate::watcher::FileWatcherManager>,
     pub ssh: Arc<crate::ssh::SshManager>,
     pub discovery_cache: Arc<RwLock<HashMap<String, (std::time::Instant, Value)>>>,
+    pub discovery_lock: Arc<std::sync::Mutex<()>>,
     pub persistent_ptys: Arc<RwLock<HashMap<String, String>>>,
     pub session_env: Arc<RwLock<HashMap<String, HashMap<String, String>>>>,
     pub session_reviews: Arc<RwLock<HashMap<String, Vec<Value>>>>,
     pub inbox: Arc<RwLock<HashMap<String, Vec<Value>>>>,
+    pub tool_stats: Arc<RwLock<ToolStatsMap>>,
     pub scheduler_started: AtomicBool,
 }
 
@@ -90,6 +96,17 @@ impl V2Runtime {
                         fresh.providers.insert(id, rec);
                     }
                     if let Ok(mut guard) = cat_clone.write() {
+                        for (id, rec) in guard.providers.iter().filter(|(_, r)| r.custom) {
+                            fresh.providers.insert(id.clone(), rec.clone());
+                        }
+                        if guard.copilot_synced {
+                            if let Some(existing_cp) = guard.providers.get("github-copilot") {
+                                fresh
+                                    .providers
+                                    .insert("github-copilot".to_string(), existing_cp.clone());
+                                fresh.copilot_synced = true;
+                            }
+                        }
                         *guard = fresh;
                     }
                     if let Ok(mut lguard) = local_clone.write() {
@@ -127,10 +144,12 @@ impl V2Runtime {
             watcher: Arc::new(crate::watcher::FileWatcherManager::new()),
             ssh: Arc::new(crate::ssh::SshManager::new()),
             discovery_cache,
+            discovery_lock: Arc::new(std::sync::Mutex::new(())),
             persistent_ptys: Arc::new(RwLock::new(HashMap::new())),
             session_env: Arc::new(RwLock::new(HashMap::new())),
             session_reviews: Arc::new(RwLock::new(HashMap::new())),
             inbox: Arc::new(RwLock::new(HashMap::new())),
+            tool_stats: Arc::new(RwLock::new(HashMap::new())),
             scheduler_started: AtomicBool::new(false),
         }
     }
@@ -183,18 +202,68 @@ impl OnethyEngine {
     }
 
     pub fn ensure_project_v2(&self, directory: &str) -> ProjectInfoV2 {
+        self.ensure_project_v2_ex(directory, true)
+    }
+
+    pub fn ensure_project_v2_ex(&self, directory: &str, unarchive_if_archived: bool) -> ProjectInfoV2 {
         let info = new_project_info(directory);
+        let norm_target = info.canonical.to_lowercase();
         if let Ok(existing) = self.store.list_projects_v2() {
-            if let Some(found) = existing.into_iter().find(|p| p.id == info.id) {
+            // Prefer exact stable ID match, then fallback to case-insensitive canonical match (skipping `global`).
+            let matched = existing
+                .iter()
+                .find(|p| p.id == info.id)
+                .or_else(|| {
+                    existing.iter().find(|p| {
+                        p.id != "global"
+                            && onethy_storage::v2_store::normalize_project_canonical(&p.canonical)
+                                .to_lowercase()
+                                == norm_target
+                    })
+                })
+                .cloned();
+            if let Some(mut found) = matched {
+                let mut changed = false;
+                if unarchive_if_archived && found.time.archived.is_some() {
+                    found.time.archived = None;
+                    changed = true;
+                }
+                if unarchive_if_archived {
+                    let now = now_ms();
+                    found.time.active = Some(now);
+                    found.time.updated = now;
+                    let vcs = onethy_storage::v2_store::detect_project_vcs(Path::new(&found.canonical));
+                    if found.vcs != vcs {
+                        found.vcs = vcs;
+                    }
+                    changed = true;
+                }
+                if changed {
+                    let _ = self.store.upsert_project_v2(&found);
+                    self.emit_v2(
+                        "project.updated",
+                        None,
+                        serde_json::to_value(&found).unwrap_or_default(),
+                    );
+                }
                 return found;
             }
         }
         let _ = self.store.upsert_project_v2(&info);
+        self.emit_v2(
+            "project.updated",
+            None,
+            serde_json::to_value(&info).unwrap_or_default(),
+        );
         info
     }
 
     pub fn location_info_v2(&self, directory: &str) -> LocationPublicInfo {
-        let project = self.ensure_project_v2(directory);
+        self.location_info_v2_ex(directory, false)
+    }
+
+    pub fn location_info_v2_ex(&self, directory: &str, unarchive_if_archived: bool) -> LocationPublicInfo {
+        let project = self.ensure_project_v2_ex(directory, unarchive_if_archived);
         LocationPublicInfo {
             directory: directory.to_string(),
             project: Some(LocationProjectSummary {
@@ -224,6 +293,88 @@ impl OnethyEngine {
             }
         }
         keys
+    }
+
+    pub fn load_custom_providers(&self) -> serde_json::Map<String, Value> {
+        self.store
+            .get_setting(CUSTOM_PROVIDERS_SETTING)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default()
+    }
+
+    pub fn store_custom_providers(
+        &self,
+        providers: &serde_json::Map<String, Value>,
+    ) -> Result<(), EngineError> {
+        let raw = serde_json::to_string(&Value::Object(providers.clone()))
+            .map_err(|e| {
+                EngineError::Storage(onethy_storage::StorageError::Serialization(
+                    e.to_string(),
+                ))
+            })?;
+        self.store.put_setting(CUSTOM_PROVIDERS_SETTING, &raw)?;
+        Ok(())
+    }
+
+    pub fn apply_stored_custom_providers(&self) {
+        let custom = self.load_custom_providers();
+        if !custom.is_empty() {
+            tracing::info!(
+                "[custom-provider] Loaded {} custom provider(s) from store",
+                custom.len()
+            );
+        }
+        if let Ok(mut catalog) = self.v2.catalog.write() {
+            catalog.set_custom_providers(&custom);
+        }
+    }
+
+    pub fn sync_copilot_models_background(&self) {
+        let keys = self.saved_keys_map();
+        let Some(token) = self
+            .v2
+            .catalog
+            .read()
+            .ok()
+            .and_then(|c| c.has_explicit_key("github-copilot", &keys))
+        else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let cat_clone = Arc::clone(&self.v2.catalog);
+        let events_clone = self.v2.events.clone();
+        handle.spawn(async move {
+            let Some((models, routes)) =
+                onethy_providers::catalog::fetch_copilot_models(
+                    "https://api.githubcopilot.com",
+                    &token,
+                )
+                .await
+            else {
+                tracing::debug!("[copilot] Live /models sync unavailable; keeping catalog defaults");
+                return;
+            };
+            let count = models.len();
+            if let Ok(mut guard) = cat_clone.write() {
+                guard.apply_copilot_models(models, routes);
+            }
+            tracing::info!("[copilot] Synced {count} live model(s) from api.githubcopilot.com/models");
+            for ev in ["provider.updated", "model.updated"] {
+                let _ = events_clone.send(EventEnvelopeV2 {
+                    id: format!("evt_{}", uuid::Uuid::new_v4().simple()),
+                    event_type: ev.to_string(),
+                    created: Some(now_ms()),
+                    data: json!({}),
+                    location: None,
+                    metadata: None,
+                });
+            }
+        });
     }
 
     pub fn providers_v2(&self) -> Vec<ProviderInfoV2> {
@@ -286,7 +437,19 @@ impl OnethyEngine {
                 archived: None,
             },
         };
+        if let Ok(existing) = self.store.list_credentials() {
+            for mut old in existing {
+                if old.integration_id == integration_id && old.active {
+                    old.active = false;
+                    old.time.updated = now;
+                    let _ = self.store.put_credential(&old);
+                }
+            }
+        }
         self.store.put_credential(&entry)?;
+        if integration_id.eq_ignore_ascii_case("github-copilot") {
+            self.sync_copilot_models_background();
+        }
         self.emit_v2("integration.updated", None, json!({}));
         self.emit_v2("credential.updated", None, json!({}));
         self.emit_v2("provider.updated", None, json!({}));
@@ -311,6 +474,10 @@ impl OnethyEngine {
         if let Some(cached) = self.read_discovery_cache::<Vec<AgentInfoV2>>(&key) {
             return cached;
         }
+        let _singleflight = self.v2.discovery_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = self.read_discovery_cache::<Vec<AgentInfoV2>>(&key) {
+            return cached;
+        }
         let items = WindowsCustomizations::list_agents_v2(self.customizations.root(), workspace);
         self.write_discovery_cache(key, &items);
         items
@@ -321,6 +488,10 @@ impl OnethyEngine {
             "skills:{}",
             workspace.map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
         );
+        if let Some(cached) = self.read_discovery_cache::<Vec<SkillInfoV2>>(&key) {
+            return cached;
+        }
+        let _singleflight = self.v2.discovery_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = self.read_discovery_cache::<Vec<SkillInfoV2>>(&key) {
             return cached;
         }
@@ -337,6 +508,10 @@ impl OnethyEngine {
         if let Some(cached) = self.read_discovery_cache::<Vec<PluginInfoV2>>(&key) {
             return cached;
         }
+        let _singleflight = self.v2.discovery_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = self.read_discovery_cache::<Vec<PluginInfoV2>>(&key) {
+            return cached;
+        }
         let items = WindowsCustomizations::list_plugins_v2(self.customizations.root(), workspace);
         self.write_discovery_cache(key, &items);
         items
@@ -350,15 +525,108 @@ impl OnethyEngine {
         if let Some(cached) = self.read_discovery_cache::<Vec<CommandInfoV2>>(&key) {
             return cached;
         }
+        let _singleflight = self.v2.discovery_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = self.read_discovery_cache::<Vec<CommandInfoV2>>(&key) {
+            return cached;
+        }
         let items = WindowsCustomizations::list_commands_v2(self.customizations.root(), workspace);
         self.write_discovery_cache(key, &items);
         items
     }
 
+    pub fn hooks_v2(&self, workspace: Option<&Path>) -> Vec<Value> {
+        let key = format!(
+            "hooks:{}",
+            workspace.map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
+        );
+        if let Some(cached) = self.read_discovery_cache::<Vec<Value>>(&key) {
+            return cached;
+        }
+        let _singleflight = self.v2.discovery_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = self.read_discovery_cache::<Vec<Value>>(&key) {
+            return cached;
+        }
+        let items = WindowsCustomizations::list_hooks_v2(self.customizations.root(), workspace);
+        self.write_discovery_cache(key, &items);
+        items
+    }
+
+    pub fn mods_v2(&self, workspace: Option<&Path>) -> Vec<Value> {
+        let key = format!(
+            "mods:{}",
+            workspace.map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
+        );
+        if let Some(cached) = self.read_discovery_cache::<Vec<Value>>(&key) {
+            return cached;
+        }
+        let _singleflight = self.v2.discovery_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = self.read_discovery_cache::<Vec<Value>>(&key) {
+            return cached;
+        }
+        let items = WindowsCustomizations::list_mods_v2(self.customizations.root(), workspace);
+        self.write_discovery_cache(key, &items);
+        items
+    }
+
+    pub fn tool_definitions_v2(&self) -> Vec<Value> {
+        let registry = ToolRegistry::new();
+        registry
+            .definitions()
+            .into_iter()
+            .map(|d| {
+                let category = if d.name.starts_with("browser_") {
+                    "Browser"
+                } else if matches!(d.name.as_str(), "read_file" | "write_file" | "edit_file" | "apply_patch" | "list_dir" | "delete_file" | "move_file") {
+                    "Filesystem"
+                } else if matches!(d.name.as_str(), "glob" | "grep" | "code_search") {
+                    "Search"
+                } else if matches!(d.name.as_str(), "shell" | "terminal" | "bash") {
+                    "Execution"
+                } else if d.name.starts_with("git_") {
+                    "Git"
+                } else if d.name.starts_with("web") {
+                    "Network"
+                } else if d.name.starts_with("mcp_") {
+                    "MCP"
+                } else {
+                    "Agents & Tools"
+                };
+                json!({
+                    "name": d.name,
+                    "description": d.description,
+                    "category": category,
+                    "requiresApproval": d.requires_approval,
+                    "inputSchema": d.input_schema,
+                })
+            })
+            .collect()
+    }
+
+    pub fn tool_stats_v2(&self) -> Vec<Value> {
+        let Ok(guard) = self.v2.tool_stats.read() else {
+            return Vec::new();
+        };
+        let mut list: Vec<Value> = guard
+            .iter()
+            .map(|(name, &(calls, succeeded, failed, total_ms))| {
+                let avg = total_ms.checked_div(calls).unwrap_or(0);
+                json!({
+                    "name": name,
+                    "calls": calls,
+                    "succeeded": succeeded,
+                    "failed": failed,
+                    "durationP50": avg,
+                })
+            })
+            .collect();
+        list.sort_by(|a, b| b["calls"].as_u64().cmp(&a["calls"].as_u64()));
+        list
+    }
+
     fn read_discovery_cache<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> {
         let guard = self.v2.discovery_cache.read().ok()?;
         let (ts, val) = guard.get(key)?;
-        if ts.elapsed() > std::time::Duration::from_secs(30) {
+        if ts.elapsed() > std::time::Duration::from_secs(300) {
             return None;
         }
         serde_json::from_value(val.clone()).ok()
@@ -373,14 +641,29 @@ impl OnethyEngine {
     }
 
     pub fn mcp_servers_v2(&self, workspace: Option<&Path>) -> Vec<McpServerV2> {
+        let key = format!(
+            "mcp:{}",
+            workspace.map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
+        );
+        let discovered = if let Some(cached) = self.read_discovery_cache::<Vec<McpServerV2>>(&key) {
+            cached
+        } else {
+            let _singleflight = self.v2.discovery_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = self.read_discovery_cache::<Vec<McpServerV2>>(&key) {
+                cached
+            } else {
+                let items = WindowsCustomizations::list_mcp_servers_v2(self.customizations.root(), workspace)
+                    .into_iter().map(|item| item.info).collect::<Vec<_>>();
+                self.write_discovery_cache(key, &items);
+                items
+            }
+        };
         let live = self.mcp_statuses();
-        let discovered =
-            WindowsCustomizations::list_mcp_servers_v2(self.customizations.root(), workspace);
         let mut out: Vec<McpServerV2> = discovered
             .into_iter()
-            .map(|mut item| {
-                if let Some(status) = live.iter().find(|s| s.name == item.info.name) {
-                    item.info.status = match status.status {
+            .map(|mut info| {
+                if let Some(status) = live.iter().find(|s| s.name == info.name) {
+                    info.status = match status.status {
                         onethy_protocol::McpConnectionStatus::Connected => {
                             onethy_protocol::v2::McpStatusV2::Connected
                         }
@@ -394,7 +677,7 @@ impl OnethyEngine {
                         }
                     };
                 }
-                item.info
+                info
             })
             .collect();
         for s in live {
@@ -651,8 +934,60 @@ impl OnethyEngine {
     }
 
     pub fn interrupt_session_v2(&self, session_id: &str) {
-        if let Some(handle) = self.v2.active_runs.write().expect("runs").remove(session_id) {
+        let aborted = if let Some(handle) = self.v2.active_runs.write().expect("runs").remove(session_id) {
             handle.abort();
+            true
+        } else {
+            false
+        };
+        self.v2
+            .permissions
+            .write()
+            .expect("perms v2")
+            .retain(|_, (req, _)| req.session_id != session_id);
+        self.v2
+            .forms
+            .write()
+            .expect("forms v2")
+            .retain(|_, (val, _)| {
+                val.get("sessionID").and_then(Value::as_str) != Some(session_id)
+            });
+
+        let now = now_ms();
+        if let Ok(Some(mut s)) = self.store.get_session_v2(session_id) {
+            let was_busy = s.time.busy.is_some();
+            if aborted || was_busy {
+                let dir = s.location.directory.clone();
+                s.time.busy = None;
+                s.time.idle = Some(now);
+                s.time.updated = now;
+                s.outcome = Some("interrupted".to_string());
+                let _ = self.store.put_session_v2(&s);
+
+                let idle_msg = PublicSessionMessage::Idle {
+                    id: format!("msg_{}", uuid::Uuid::new_v4().simple()),
+                    outcome: "interrupted".to_string(),
+                    error: None,
+                    metadata: None,
+                    time: MessageTimeV2 {
+                        created: now,
+                        streamed: None,
+                        completed: Some(now),
+                    },
+                };
+                let _ = self.store.append_message_v2(session_id, &idle_msg);
+                self.emit_v2(
+                    "session.execution.interrupted",
+                    Some(&dir),
+                    json!({ "sessionID": session_id, "reason": "user" }),
+                );
+                self.emit_v2(
+                    "session.updated",
+                    Some(&dir),
+                    serde_json::to_value(&s).unwrap_or_default(),
+                );
+            }
+        } else if aborted {
             self.emit_v2(
                 "session.execution.interrupted",
                 None,
@@ -696,6 +1031,15 @@ impl OnethyEngine {
                 effect: "allow".to_string(),
             };
             let _ = self.store.put_saved_permission(&saved);
+        } else if decision == "never" || decision == "reject_always" {
+            let saved = SavedPermissionV2 {
+                id: format!("sp_{}", uuid::Uuid::new_v4().simple()),
+                project_id: None,
+                action: req.action.clone(),
+                resource: req.resources.first().cloned().unwrap_or_else(|| "*".to_string()),
+                effect: "deny".to_string(),
+            };
+            let _ = self.store.put_saved_permission(&saved);
         }
         let _ = tx.send((decision.clone(), message));
         tracing::info!(
@@ -726,6 +1070,18 @@ impl OnethyEngine {
         message_id: &str,
         args: &Value,
     ) -> bool {
+        // Check saved permissions first (granular per-tool)
+        if let Ok(saved) = self.store.list_saved_permissions() {
+            for s in &saved {
+                let action_match = s.action == "*" || s.action == tool_name;
+                let resource = args.get("path").or_else(|| args.get("filePath")).or_else(|| args.get("command")).and_then(Value::as_str).unwrap_or("*");
+                let resource_match = s.resource == "*" || s.resource == resource || (s.resource.ends_with('*') && resource.starts_with(&s.resource[..s.resource.len()-1]));
+                if action_match && resource_match {
+                    return s.effect == "allow";
+                }
+            }
+        }
+
         let req = PermissionRequestV2 {
             id: format!("per_{}", uuid::Uuid::new_v4().simple()),
             session_id: session_id.to_string(),
@@ -791,13 +1147,14 @@ impl OnethyEngine {
             },
         };
 
+        let prompt_metadata = req.metadata;
         let user_msg = PublicSessionMessage::User {
             id: msg_id.clone(),
             text: req.text.clone(),
             files: req.files,
             agents: req.agents,
             skills: req.skills,
-            metadata: req.metadata,
+            metadata: prompt_metadata.clone(),
             time: MessageTimeV2 {
                 created,
                 streamed: None,
@@ -805,6 +1162,39 @@ impl OnethyEngine {
             },
         };
         self.store.append_message_v2(session_id, &user_msg)?;
+
+        if let Some(meta_model) = prompt_metadata.as_ref().and_then(|m| m.get("model")) {
+            let pid = meta_model
+                .get("providerID")
+                .or_else(|| meta_model.get("provider_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mid = meta_model
+                .get("modelID")
+                .or_else(|| meta_model.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let (Some(provider_id), Some(id)) = (pid, mid) {
+                let variant = meta_model
+                    .get("variant")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let next_ref = ModelRef {
+                    id: id.to_string(),
+                    provider_id: provider_id.to_string(),
+                    variant,
+                };
+                if session.model.as_ref() != Some(&next_ref) {
+                    session.model = Some(next_ref);
+                    session.time.updated = created;
+                    let _ = self.store.put_session_v2(&session);
+                }
+            }
+        }
 
         if session.title.as_deref() == Some("New session")
             || session.title.as_deref() == Some("Nova Sessao")
@@ -849,6 +1239,9 @@ impl OnethyEngine {
         );
 
         if req.resume != Some(false) {
+            if let Some(prev) = self.v2.active_runs.write().expect("runs").remove(session_id) {
+                prev.abort();
+            }
             let engine = Arc::clone(self);
             let sid = session_id.to_string();
             let join = tokio::spawn(async move {
@@ -983,18 +1376,53 @@ impl OnethyEngine {
         model_ref: &ModelRef,
         saved_keys: &HashMap<String, String>,
     ) -> Result<(), String> {
+        let mut model_ref = model_ref.clone();
         let route = {
             let catalog = self.v2.catalog.read().expect("catalog");
             catalog
                 .resolve_route(&model_ref.provider_id, &model_ref.id)
                 .ok_or_else(|| format!("Unknown provider `{}`", model_ref.provider_id))?
         };
-        let explicit_key = self
+        let mut explicit_key = self
             .v2
             .catalog
             .read()
             .expect("catalog")
             .has_explicit_key(&model_ref.provider_id, saved_keys);
+        if model_ref.provider_id.eq_ignore_ascii_case("openai") {
+            if let Some(ref current_key) = explicit_key {
+                if onethy_providers::is_jwt_token(current_key)
+                    && onethy_providers::is_jwt_expired(
+                        current_key,
+                        chrono::Utc::now().timestamp(),
+                    )
+                {
+                    if let Ok(Some(rt)) = self.store.get_setting("openai_oauth_refresh_token") {
+                        if !rt.trim().is_empty() {
+                            match OAuthManager::refresh_openai_token(rt.trim()).await {
+                                Ok((new_access, maybe_new_rt)) => {
+                                    if let Some(next_rt) = maybe_new_rt {
+                                        let _ = self
+                                            .store
+                                            .put_setting("openai_oauth_refresh_token", &next_rt);
+                                    }
+                                    let _ = self.connect_integration_secret(
+                                        "openai",
+                                        new_access.clone(),
+                                        Some("OAuth".to_string()),
+                                        "oauth",
+                                    );
+                                    explicit_key = Some(new_access);
+                                }
+                                Err(err) => {
+                                    tracing::warn!("[oauth] OpenAI token refresh failed: {err}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let provider_cfg = self
             .v2
             .catalog
@@ -1012,8 +1440,9 @@ impl OnethyEngine {
         let system_prompt = agent
             .system
             .clone()
-            .unwrap_or_else(|| "You are OnethyCode (100% pure Rust).".to_string());
+            .unwrap_or_else(|| "You are OnethyCode.".to_string());
         let dir = ws_path.to_string_lossy().to_string();
+        self.browser.add_allowed_file_root(ws_path.to_path_buf());
         let supports_tools = self
             .v2
             .catalog
@@ -1052,10 +1481,42 @@ impl OnethyEngine {
                 .store
                 .list_messages_v2(session_id)
                 .map_err(|e| e.to_string())?;
+            let latest_user_greeting = step == 1 && is_pure_greeting_turn(&history_v2);
+            let effective_effort = if latest_user_greeting {
+                reasoning_effort.as_deref().map(|eff| match eff {
+                    "none" | "minimal" | "low" => eff.to_string(),
+                    _ => "low".to_string(),
+                })
+            } else {
+                reasoning_effort.clone()
+            };
+            let effective_tools = if latest_user_greeting {
+                Vec::new()
+            } else {
+                step_tools.clone()
+            };
             let history = convert_v2_to_completion_messages(session_id, &history_v2);
 
             let assistant_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
             let started = now_ms();
+            let placeholder_msg = PublicSessionMessage::Assistant {
+                id: assistant_id.clone(),
+                agent: agent_id.to_string(),
+                model: model_ref.clone(),
+                content: Vec::new(),
+                finish: None,
+                cost: Some(0.0),
+                tokens: None,
+                error: None,
+                snapshot: None,
+                metadata: None,
+                time: MessageTimeV2 {
+                    created: started,
+                    streamed: Some(started),
+                    completed: None,
+                },
+            };
+            let _ = self.store.append_message_v2(session_id, &placeholder_msg);
             self.emit_v2(
                 "session.step.started",
                 Some(&dir),
@@ -1074,10 +1535,10 @@ impl OnethyEngine {
                 step,
                 model_ref.provider_id,
                 model_ref.id,
-                reasoning_effort,
+                effective_effort,
                 enable_reasoning,
                 history.len(),
-                step_tools.len()
+                effective_tools.len()
             );
 
             let mut parts: Vec<AssistantContentPart> = Vec::new();
@@ -1086,8 +1547,8 @@ impl OnethyEngine {
                     model: model_ref.id.clone(),
                     system_prompt: system_prompt.clone(),
                     messages: history.clone(),
-                    tools: step_tools.clone(),
-                    reasoning_effort: reasoning_effort.clone(),
+                    tools: effective_tools,
+                    reasoning_effort: effective_effort,
                     supports_reasoning: enable_reasoning,
                 })
                 .await;
@@ -1155,13 +1616,89 @@ impl OnethyEngine {
                                 friendly_provider_error(&retry_raw)
                             })?
                     } else {
-                        tracing::error!(
-                            "[llm] Provider error provider={} model={}: {}",
-                            model_ref.provider_id,
-                            model_ref.id,
-                            raw
-                        );
-                        return Err(friendly_provider_error(&raw));
+                        self.failover
+                            .record_failure(&model_ref.provider_id, &model_ref.id, &raw);
+                        if crate::failover::FailoverManager::should_failover(&raw) {
+                            let available: Vec<(String, String)> = self
+                                .models_v2(None)
+                                .into_iter()
+                                .filter(|m| m.status == "active")
+                                .map(|m| (m.provider_id, m.id))
+                                .collect();
+                            if let Some(fb) = self.failover.select_fallback(
+                                &model_ref.provider_id,
+                                &model_ref.id,
+                                &available,
+                            ) {
+                                let fb_provider = {
+                                    let catalog = self.v2.catalog.read().expect("catalog");
+                                    catalog.resolve_route(&fb.provider_id, &fb.model_id).map(|r| {
+                                        let key = catalog.has_explicit_key(&fb.provider_id, saved_keys);
+                                        ConfiguredProvider::new(catalog.to_provider_config(&r, key))
+                                    })
+                                };
+                                if let Some(fb_provider) = fb_provider {
+                                    tracing::warn!(
+                                        "[failover] Switching {}/{} -> {}/{} after error: {}",
+                                        model_ref.provider_id,
+                                        model_ref.id,
+                                        fb.provider_id,
+                                        fb.model_id,
+                                        raw
+                                    );
+                                    if let Ok(fb_stream) = fb_provider
+                                        .stream_completion(CompletionRequest {
+                                            model: fb.model_id.clone(),
+                                            system_prompt: system_prompt.clone(),
+                                            messages: history,
+                                            tools: step_tools.clone(),
+                                            reasoning_effort: None,
+                                            supports_reasoning: false,
+                                        })
+                                        .await
+                                    {
+                                        model_ref = ModelRef {
+                                            provider_id: fb.provider_id,
+                                            id: fb.model_id,
+                                            variant: None,
+                                        };
+                                        fb_stream
+                                    } else {
+                                        tracing::error!(
+                                            "[llm] Provider error provider={} model={}: {}",
+                                            model_ref.provider_id,
+                                            model_ref.id,
+                                            raw
+                                        );
+                                        return Err(friendly_provider_error(&raw));
+                                    }
+                                } else {
+                                    tracing::error!(
+                                        "[llm] Provider error provider={} model={}: {}",
+                                        model_ref.provider_id,
+                                        model_ref.id,
+                                        raw
+                                    );
+                                    return Err(friendly_provider_error(&raw));
+                                }
+                            } else {
+                                tracing::error!(
+                                    "[llm] Provider error provider={} model={}: {}",
+                                    model_ref.provider_id,
+                                    model_ref.id,
+                                    raw
+                                );
+                                return Err(friendly_provider_error(&raw));
+                            }
+                        } else {
+                            tracing::error!(
+                                "[llm] Provider error provider={} model={}: {}",
+                                model_ref.provider_id,
+                                model_ref.id,
+                                raw
+                            );
+                            return Err(friendly_provider_error(&raw));
+                        }
                     }
                 }
             };
@@ -1175,6 +1712,11 @@ impl OnethyEngine {
             let mut reasoning_ordinal = 0usize;
             let mut reasoning_started_at = started;
             let mut total_reasoning_chars = 0usize;
+            let mut usage_input: u64 = 0;
+            let mut usage_output: u64 = 0;
+            let mut usage_reasoning: u64 = 0;
+            let mut usage_cache_read: u64 = 0;
+            let mut usage_cache_write: u64 = 0;
             let mut pending_calls: Vec<(String, String, Value)> = Vec::new();
 
             while let Some(item) = stream.next().await {
@@ -1337,6 +1879,29 @@ impl OnethyEngine {
                         );
                         pending_calls.push((call_id, name, arguments));
                     }
+                    Ok(StreamDelta::Usage {
+                        input_tokens,
+                        output_tokens,
+                        reasoning_tokens,
+                        cache_read_tokens,
+                        cache_write_tokens,
+                    }) => {
+                        if input_tokens > 0 {
+                            usage_input = input_tokens;
+                        }
+                        if output_tokens > 0 {
+                            usage_output = output_tokens;
+                        }
+                        if reasoning_tokens > 0 {
+                            usage_reasoning = reasoning_tokens;
+                        }
+                        if cache_read_tokens > 0 {
+                            usage_cache_read = cache_read_tokens;
+                        }
+                        if cache_write_tokens > 0 {
+                            usage_cache_write = cache_write_tokens;
+                        }
+                    }
                     Ok(StreamDelta::Done) => {}
                     Err(e) => {
                         let raw = e.to_string();
@@ -1350,6 +1915,15 @@ impl OnethyEngine {
                     }
                 }
             }
+
+            self.failover.record_success(
+                &model_ref.provider_id,
+                &model_ref.id,
+                usage_input,
+                usage_output,
+                usage_reasoning,
+                0.0,
+            );
 
             if reasoning_open {
                 parts.push(AssistantContentPart::Reasoning {
@@ -1388,7 +1962,104 @@ impl OnethyEngine {
                 text_buf.clear();
             }
 
+            let mut step_touched_files: BTreeSet<String> = BTreeSet::new();
+            // Fan out ALL independent subagent calls concurrently (no fixed limit).
+            let subagent_indices: Vec<usize> = pending_calls
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, name, _))| name == "subagent")
+                .map(|(i, _)| i)
+                .collect();
+            if subagent_indices.len() > 1 {
+                tracing::info!(
+                    "[subagent] dispatching {} subagents in parallel",
+                    subagent_indices.len()
+                );
+            }
+            // Execute subagent tool calls concurrently when more than one is requested.
+            if subagent_indices.len() > 1 {
+                let mut join_set = tokio::task::JoinSet::new();
+                for idx in &subagent_indices {
+                    let (call_id, name, arguments) = &pending_calls[*idx];
+                    let tool_ctx = tool_ctx.clone();
+                    let registry = ToolRegistry::new();
+                    let call_id = call_id.clone();
+                    let name = name.clone();
+                    let arguments = arguments.clone();
+                    join_set.spawn(async move {
+                        let result = registry.call(&name, arguments.clone(), &tool_ctx).await;
+                        (idx, call_id, name, arguments, result)
+                    });
+                }
+                // Collect results into a map keyed by original index.
+                let mut parallel_results: std::collections::HashMap<usize, (String, String, Value, _)> =
+                    std::collections::HashMap::new();
+                while let Some(res) = join_set.join_next().await {
+                    if let Ok((idx, call_id, name, arguments, result)) = res {
+                        parallel_results.insert(*idx, (call_id, name, arguments, result));
+                    }
+                }
+                // Replace the subagent entries in pending_calls with a sentinel so the
+                // sequential loop below skips them; we handle their results here.
+                for idx in &subagent_indices {
+                    pending_calls[*idx] = (String::new(), "__subagent_done__".to_string(), Value::Null);
+                }
+                // Process each parallel result through the normal result-handling path.
+                for idx in &subagent_indices {
+                    if let Some((call_id, name, arguments, result)) = parallel_results.remove(idx) {
+                        let (output, is_error) = match result {
+                            Ok(res) => (res.output, res.is_error),
+                            Err(e) => (e.to_string(), true),
+                        };
+                        // Emit tool result events and append to parts (same as sequential path).
+                        self.emit_v2(
+                            "session.tool.result",
+                            Some(&dir),
+                            json!({
+                                "sessionID": session_id,
+                                "assistantMessageID": assistant_id,
+                                "id": call_id,
+                                "output": output,
+                                "isError": is_error,
+                                "executed": true
+                            }),
+                        );
+                        parts.push(AssistantContentPart::Tool {
+                            id: call_id.clone(),
+                            name: name.clone(),
+                            executed: Some(!is_error),
+                            time: ToolTimeV2 {
+                                created: started,
+                                ran: Some(now_ms()),
+                                completed: Some(now_ms()),
+                            },
+                            state: if is_error {
+                                AssistantToolState::Error {
+                                    input: arguments.clone(),
+                                    error: StructuredError {
+                                        error_type: "ToolError".to_string(),
+                                        message: output.clone(),
+                                        status: None,
+                                        retry_after_ms: None,
+                                    },
+                                    content: None,
+                                    metadata: None,
+                                }
+                            } else {
+                                AssistantToolState::Completed {
+                                    input: arguments.clone(),
+                                    content: vec![ToolContentV2::Text { text: output.clone() }],
+                                    metadata: None,
+                                }
+                            },
+                        });
+                    }
+                }
+            }
             for (call_id, name, arguments) in &pending_calls {
+                if name == "__subagent_done__" {
+                    continue;
+                }
                 // Re-read permission_mode dynamically so toggling Autopilot <-> Interactive
                 // takes effect immediately without restarting the run.
                 let current_mode = self.config().permission_mode;
@@ -1457,6 +2128,7 @@ impl OnethyEngine {
                         "executed": true
                     }),
                 );
+                let subagent_session = Arc::new(std::sync::Mutex::new(None::<String>));
                 let tool_ctx = ToolContext {
                     workspace_dir: ws_path.to_path_buf(),
                     permission_mode: current_mode,
@@ -1465,32 +2137,21 @@ impl OnethyEngine {
                     always_allowed: Arc::clone(&always_allowed),
                     approval: None,
                     session_id: Some(session_id.to_string()),
-                    bridge: Some(Arc::new(EngineBridge(Arc::clone(self)))),
+                    active_model: Some(model_ref.clone()),
+                    bridge: Some(Arc::new(EngineBridge(Arc::clone(self), Some((
+                        assistant_id.clone(), call_id.clone(), Arc::clone(&subagent_session),
+                    ))))),
                 };
-                let edited_target_path: Option<PathBuf> = if matches!(
-                    name.as_str(),
-                    "write" | "write_file" | "edit" | "edit_file" | "patch" | "apply_patch"
-                ) {
-                    arguments
-                        .get("filePath")
-                        .or_else(|| arguments.get("path"))
-                        .and_then(Value::as_str)
-                        .map(|p| {
-                            let pb = PathBuf::from(p);
-                            if pb.is_absolute() { pb } else { ws_path.join(pb) }
-                        })
-                } else {
-                    None
-                };
-                if let Some(ref target) = edited_target_path {
+                let pre_edit_files = collect_mutated_files(name, arguments, ws_path);
+                for (_, full_path, _) in &pre_edit_files {
                     self.v2
                         .snapshots
-                        .record_file_before_edit(session_id, &assistant_id, target);
+                        .record_file_before_edit(session_id, &assistant_id, full_path);
                 }
 
                 let tool_started = std::time::Instant::now();
                 tracing::info!("[tool] start name={} call_id={} session={}", name, call_id, session_id);
-                let (output, is_error) = if self.mcp.has_tool(name) {
+                let (mut output, is_error) = if self.mcp.has_tool(name) {
                     match self
                         .mcp
                         .call_tool(name, arguments.clone(), &self.config().mcp_servers)
@@ -1505,17 +2166,108 @@ impl OnethyEngine {
                         Err(e) => (e.to_string(), true),
                     }
                 };
-                if !is_error {
-                    if let Some(ref target) = edited_target_path {
-                        crate::formatter::format_file_if_supported(target).await;
+                let mut tool_meta = serde_json::Map::new();
+                if let Ok(child) = subagent_session.lock() {
+                    if let Some(id) = child.as_ref() {
+                        tool_meta.insert("sessionID".to_string(), json!(id));
                     }
+                }
+                if !is_error && !pre_edit_files.is_empty() {
+                    let mut diag_map = serde_json::Map::new();
+                    let mut file_diffs: Vec<FileDiffInfoV2> = Vec::new();
+                    for (rel_path, full_path, before_content) in &pre_edit_files {
+                        if full_path.is_file() {
+                            crate::formatter::format_file_if_supported(full_path).await;
+                            if let Ok(diags) = self.lsp.notify_file_changed(ws_path, full_path).await {
+                                let diag_items: Vec<Value> = diags
+                                    .iter()
+                                    .filter(|d| d.severity == "error" || d.severity == "warning")
+                                    .take(8)
+                                    .map(|d| {
+                                        json!({
+                                            "range": {
+                                                "start": {
+                                                    "line": d.line.saturating_sub(1),
+                                                    "character": d.character.saturating_sub(1),
+                                                }
+                                            },
+                                            "message": d.message,
+                                            "severity": if d.severity == "error" { 1 } else { 2 },
+                                        })
+                                    })
+                                    .collect();
+                                if !diag_items.is_empty() {
+                                    diag_map.insert(rel_path.clone(), Value::Array(diag_items));
+                                }
+                                let errs: Vec<String> = diags
+                                    .into_iter()
+                                    .filter(|d| d.severity == "error" || d.severity == "warning")
+                                    .take(8)
+                                    .map(|d| format!("L{}:{} [{}] {}", d.line, d.character, d.severity, d.message))
+                                    .collect();
+                                if !errs.is_empty() {
+                                    output.push_str("\n\n[LSP diagnostics]\n");
+                                    output.push_str(&errs.join("\n"));
+                                }
+                            }
+                        }
+                        let after_content = if full_path.is_file() {
+                            std::fs::read_to_string(full_path).ok()
+                        } else {
+                            None
+                        };
+                        if let Some(diff) = crate::git::build_unified_file_diff(
+                            rel_path,
+                            before_content.as_deref(),
+                            after_content.as_deref(),
+                        ) {
+                            step_touched_files.insert(diff.file.clone());
+                            file_diffs.push(diff);
+                        }
+                    }
+                    if !file_diffs.is_empty() {
+                        tool_meta.insert("files".to_string(), json!(file_diffs));
+                    }
+                    if !diag_map.is_empty() {
+                        tool_meta.insert("diagnostics".to_string(), Value::Object(diag_map));
+                    }
+                }
+                let hooks_snapshot = self.hooks_v2(Some(ws_path));
+                if !hooks_snapshot.is_empty() {
+                    let hook_payload = json!({
+                        "event": "after_tool",
+                        "sessionID": session_id,
+                        "tool": name,
+                        "isError": is_error,
+                    });
+                    let hook_ws = ws_path.to_path_buf();
+                    tokio::spawn(async move {
+                        let _ = crate::hooks_runtime::run_matching_hooks(
+                            &hooks_snapshot,
+                            "after_tool",
+                            &hook_payload,
+                            &hook_ws,
+                        )
+                        .await;
+                    });
+                }
+                let elapsed_ms = tool_started.elapsed().as_millis() as u64;
+                if let Ok(mut st) = self.v2.tool_stats.write() {
+                    let entry = st.entry(name.to_string()).or_insert((0, 0, 0, 0));
+                    entry.0 += 1;
+                    if is_error {
+                        entry.2 += 1;
+                    } else {
+                        entry.1 += 1;
+                    }
+                    entry.3 += elapsed_ms;
                 }
                 if is_error {
                     tracing::warn!(
                         "[tool] failed name={} call_id={} duration_ms={} bytes={}",
                         name,
                         call_id,
-                        tool_started.elapsed().as_millis(),
+                        elapsed_ms,
                         output.len()
                     );
                 } else {
@@ -1523,11 +2275,78 @@ impl OnethyEngine {
                         "[tool] done name={} call_id={} duration_ms={} bytes={}",
                         name,
                         call_id,
-                        tool_started.elapsed().as_millis(),
+                        elapsed_ms,
                         output.len()
                     );
                 }
-                let content = vec![ToolContentV2::Text { text: output.clone() }];
+                let mut content = vec![ToolContentV2::Text { text: output.clone() }];
+                if !is_error && matches!(name.as_str(), "generate_image" | "image_generation") {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(&output) {
+                        if let Some(summary) = parsed.get("summary").and_then(Value::as_str) {
+                            content[0] = ToolContentV2::Text {
+                                text: summary.to_string(),
+                            };
+                        }
+                        if let Some(model) = parsed.get("model").and_then(Value::as_str) {
+                            tool_meta.insert("model".to_string(), json!(model));
+                        }
+                        if let Some(cnt) = parsed.get("count").and_then(Value::as_u64) {
+                            tool_meta.insert("count".to_string(), json!(cnt));
+                        }
+                        if let Some(saved) = parsed.get("savedPaths").and_then(Value::as_array) {
+                            if !saved.is_empty() {
+                                tool_meta.insert("savedPaths".to_string(), Value::Array(saved.clone()));
+                            }
+                        }
+                        if let Some(imgs) = parsed.get("images").and_then(Value::as_array) {
+                            for img in imgs {
+                                if let Some(uri) = img.get("uri").and_then(Value::as_str) {
+                                    let mime = img
+                                        .get("mime")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("image/png")
+                                        .to_string();
+                                    let img_name = img
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .map(ToString::to_string);
+                                    content.push(ToolContentV2::File {
+                                        uri: uri.to_string(),
+                                        mime,
+                                        name: img_name,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                if !is_error
+                    && matches!(name.as_str(), "browser_take_screenshot" | "browser_screenshot")
+                    && arguments
+                        .get("includeImage")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                {
+                    if let Some(path_str) = output.strip_prefix("Screenshot saved to ") {
+                        let shot_path = PathBuf::from(path_str.trim());
+                        if let Ok(bytes) = std::fs::read(&shot_path) {
+                            if bytes.len() <= 2_000_000 {
+                                let uri = match save_media_blob(&bytes) {
+                                    Ok(hash) => format!("media:{hash}"),
+                                    Err(_) => {
+                                        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                                        format!("data:image/png;base64,{b64}")
+                                    }
+                                };
+                                content.push(ToolContentV2::File {
+                                    uri,
+                                    mime: "image/png".to_string(),
+                                    name: Some("screenshot.png".to_string()),
+                                });
+                            }
+                        }
+                    }
+                }
                 if is_error {
                     let err = StructuredError {
                         error_type: "ToolError".to_string(),
@@ -1544,6 +2363,7 @@ impl OnethyEngine {
                             "id": call_id,
                             "error": err,
                             "content": content,
+                            "metadata": tool_meta,
                             "executed": true
                         }),
                     );
@@ -1560,10 +2380,11 @@ impl OnethyEngine {
                             input: arguments.clone(),
                             error: err,
                             content: Some(content),
-                            metadata: None,
+                            metadata: Some(Value::Object(tool_meta)),
                         },
                     });
                 } else {
+                    let meta_value = Value::Object(tool_meta);
                     self.emit_v2(
                         "session.tool.success",
                         Some(&dir),
@@ -1572,7 +2393,7 @@ impl OnethyEngine {
                             "assistantMessageID": assistant_id,
                             "id": call_id,
                             "content": content,
-                            "metadata": {},
+                            "metadata": meta_value,
                             "executed": true
                         }),
                     );
@@ -1588,7 +2409,7 @@ impl OnethyEngine {
                         state: AssistantToolState::Completed {
                             input: arguments.clone(),
                             content,
-                            metadata: Some(json!({})),
+                            metadata: Some(meta_value),
                         },
                     });
                 }
@@ -1609,12 +2430,26 @@ impl OnethyEngine {
                 step_started.elapsed().as_millis()
             );
             let tokens = TokenUsageInfo {
-                input: 0,
-                output: (total_text_chars / 4) as u64,
-                reasoning: (total_reasoning_chars / 4) as u64,
-                cache: TokenCacheInfo::default(),
+                input: usage_input,
+                output: if usage_output > 0 {
+                    usage_output
+                } else {
+                    (total_text_chars / 4) as u64
+                },
+                reasoning: if usage_reasoning > 0 {
+                    usage_reasoning
+                } else {
+                    (total_reasoning_chars / 4) as u64
+                },
+                cache: TokenCacheInfo {
+                    read: usage_cache_read,
+                    write: usage_cache_write,
+                },
             };
             let done_ms = now_ms();
+            let snapshot = (!step_touched_files.is_empty()).then(|| AssistantSnapshotV2 {
+                files: step_touched_files.into_iter().collect(),
+            });
             let assistant_msg = PublicSessionMessage::Assistant {
                 id: assistant_id.clone(),
                 agent: agent_id.to_string(),
@@ -1624,6 +2459,7 @@ impl OnethyEngine {
                 cost: Some(0.0),
                 tokens: Some(tokens.clone()),
                 error: None,
+                snapshot: snapshot.clone(),
                 metadata: None,
                 time: MessageTimeV2 {
                     created: started,
@@ -1634,17 +2470,17 @@ impl OnethyEngine {
             self.store
                 .upsert_message_v2(session_id, &assistant_msg)
                 .map_err(|e| e.to_string())?;
-            self.emit_v2(
-                "session.step.ended",
-                Some(&dir),
-                json!({
-                    "sessionID": session_id,
-                    "assistantMessageID": assistant_id,
-                    "finish": finish,
-                    "cost": 0.0,
-                    "tokens": tokens
-                }),
-            );
+            let mut ended_payload = json!({
+                "sessionID": session_id,
+                "assistantMessageID": assistant_id,
+                "finish": finish,
+                "cost": 0.0,
+                "tokens": tokens
+            });
+            if let Some(ref snap) = snapshot {
+                ended_payload["snapshot"] = json!(snap);
+            }
+            self.emit_v2("session.step.ended", Some(&dir), ended_payload);
 
             if pending_calls.is_empty() {
                 break;
@@ -1881,6 +2717,340 @@ impl OnethyEngine {
         })
     }
 
+    /// Computes a rich per-category context breakdown and timeline matching the
+    /// OnethyCode Contexto panel (ring gauge, treemap, added-over-time bars,
+    /// cache hit rate, session breakdown, and config/rules overhead).
+    pub fn session_context_breakdown_v2(
+        &self,
+        session_id: &str,
+        directory: Option<&Path>,
+    ) -> Result<Value, EngineError> {
+        let session = self
+            .store
+            .get_session_v2(session_id)?
+            .ok_or_else(|| EngineError::SessionNotFound(session_id.to_string()))?;
+        let context_msgs = self.session_context_v2(session_id)?;
+        let ws_path = directory.unwrap_or_else(|| Path::new(&session.location.directory));
+
+        let keys = self.saved_keys_map();
+        let local = self.v2.local_active.read().expect("local").clone();
+        let model_ref = session.model.clone().unwrap_or_else(|| {
+            self.v2
+                .catalog
+                .read()
+                .expect("catalog")
+                .default_model_ref(&keys, &local)
+        });
+        let context_limit = self
+            .v2
+            .catalog
+            .read()
+            .expect("catalog")
+            .providers
+            .get(&model_ref.provider_id)
+            .and_then(|rec| rec.models.iter().find(|m| m.id == model_ref.id))
+            .map(|m| m.limit.context)
+            .filter(|c| *c > 0)
+            .unwrap_or(200_000);
+
+        let est_tokens = |text: &str| -> u64 {
+            let chars = text.chars().count() as u64;
+            if chars == 0 {
+                0
+            } else {
+                chars.div_ceil(4)
+            }
+        };
+
+        let mut files_tok: u64 = 0;
+        let mut shell_tok: u64 = 0;
+        let mut checkpoint_tok: u64 = 0;
+        let mut reasoning_tok: u64 = 0;
+        let mut warnings_tok: u64 = 0;
+        let mut messages_tok: u64 = 0;
+
+        let mut total_input: u64 = 0;
+        let mut total_output: u64 = 0;
+        let mut total_reasoning_reported: u64 = 0;
+        let mut total_cache_read: u64 = 0;
+        let mut total_cache_write: u64 = 0;
+
+        let mut timeline: Vec<Value> = Vec::new();
+        let mut cumulative: u64 = 0;
+        let mut peak_step: usize = 0;
+        let mut peak_added: u64 = 0;
+        let mut step_count: usize = 0;
+
+        for (idx, msg) in context_msgs.iter().enumerate() {
+            let (mut m_files, mut m_shell, mut m_checkpoint, mut m_reasoning, mut m_warnings, mut m_messages) =
+                (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+            let mut m_cache_read: u64 = 0;
+            let mut m_cache_write: u64 = 0;
+            let (role, msg_id) = match msg {
+                PublicSessionMessage::User { id, text, .. } => {
+                    m_messages += est_tokens(text);
+                    ("user", id.clone())
+                }
+                PublicSessionMessage::System { id, text, .. } => {
+                    if text.starts_with("[Compaction]") {
+                        m_checkpoint += est_tokens(text);
+                    } else {
+                        m_warnings += est_tokens(text);
+                    }
+                    ("system", id.clone())
+                }
+                PublicSessionMessage::Assistant {
+                    id,
+                    content,
+                    tokens,
+                    error,
+                    ..
+                } => {
+                    step_count += 1;
+                    if let Some(t) = tokens {
+                        total_input = total_input.saturating_add(t.input);
+                        total_output = total_output.saturating_add(t.output);
+                        total_reasoning_reported =
+                            total_reasoning_reported.saturating_add(t.reasoning);
+                        total_cache_read = total_cache_read.saturating_add(t.cache.read);
+                        total_cache_write = total_cache_write.saturating_add(t.cache.write);
+                        m_cache_read = t.cache.read;
+                        m_cache_write = t.cache.write;
+                    }
+                    if let Some(err) = error {
+                        m_warnings += est_tokens(&err.message);
+                    }
+                    for part in content {
+                        match part {
+                            AssistantContentPart::Text { text } => {
+                                m_messages += est_tokens(text);
+                            }
+                            AssistantContentPart::Reasoning { text, .. } => {
+                                m_reasoning += est_tokens(text);
+                            }
+                            AssistantContentPart::Tool { name, state, .. } => {
+                                let name_l = name.to_ascii_lowercase();
+                                let mut tool_tok = est_tokens(name);
+                                let mut is_err = false;
+                                match state {
+                                    AssistantToolState::Streaming { input } => {
+                                        tool_tok += est_tokens(input);
+                                    }
+                                    AssistantToolState::Running { input, .. } => {
+                                        tool_tok += est_tokens(&input.to_string());
+                                    }
+                                    AssistantToolState::Completed { input, content, .. } => {
+                                        tool_tok += est_tokens(&input.to_string());
+                                        for c in content {
+                                            if let ToolContentV2::Text { text } = c {
+                                                tool_tok += est_tokens(text);
+                                            }
+                                        }
+                                    }
+                                    AssistantToolState::Error {
+                                        input,
+                                        error,
+                                        content,
+                                        ..
+                                    } => {
+                                        is_err = true;
+                                        tool_tok += est_tokens(&input.to_string());
+                                        tool_tok += est_tokens(&error.message);
+                                        if let Some(items) = content {
+                                            for c in items {
+                                                if let ToolContentV2::Text { text } = c {
+                                                    tool_tok += est_tokens(text);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if is_err {
+                                    m_warnings += tool_tok;
+                                } else if name_l.contains("shell")
+                                    || name_l.contains("bash")
+                                    || name_l.contains("powershell")
+                                    || name_l.contains("cmd")
+                                    || name_l.contains("terminal")
+                                    || name_l.contains("exec")
+                                {
+                                    m_shell += tool_tok;
+                                } else if name_l.contains("read")
+                                    || name_l.contains("write")
+                                    || name_l.contains("edit")
+                                    || name_l.contains("patch")
+                                    || name_l.contains("file")
+                                    || name_l.contains("glob")
+                                    || name_l.contains("grep")
+                                    || name_l.contains("list")
+                                    || name_l.contains("diff")
+                                    || name_l.contains("search")
+                                {
+                                    m_files += tool_tok;
+                                } else if name_l.contains("compact")
+                                    || name_l.contains("checkpoint")
+                                    || name_l.contains("summary")
+                                {
+                                    m_checkpoint += tool_tok;
+                                } else {
+                                    m_messages += tool_tok;
+                                }
+                            }
+                        }
+                    }
+                    ("assistant", id.clone())
+                }
+                PublicSessionMessage::Synthetic { id, text, .. } => {
+                    m_messages += est_tokens(text);
+                    ("synthetic", id.clone())
+                }
+                PublicSessionMessage::Skill { id, text, .. } => {
+                    m_files += est_tokens(text);
+                    ("skill", id.clone())
+                }
+                PublicSessionMessage::Idle { id, error, .. } => {
+                    if let Some(err) = error {
+                        m_warnings += est_tokens(&err.message);
+                    }
+                    ("idle", id.clone())
+                }
+                PublicSessionMessage::AgentSwitched { id, .. } => {
+                    ("agent-switched", id.clone())
+                }
+                PublicSessionMessage::ModelSwitched { id, .. } => {
+                    ("model-switched", id.clone())
+                }
+            };
+
+            files_tok += m_files;
+            shell_tok += m_shell;
+            checkpoint_tok += m_checkpoint;
+            reasoning_tok += m_reasoning;
+            warnings_tok += m_warnings;
+            messages_tok += m_messages;
+
+            let added = m_files + m_shell + m_checkpoint + m_reasoning + m_warnings + m_messages;
+            cumulative += added;
+            if added >= peak_added {
+                peak_added = added;
+                peak_step = idx + 1;
+            }
+            timeline.push(json!({
+                "index": idx + 1,
+                "id": msg_id,
+                "role": role,
+                "added": added,
+                "total": cumulative,
+                "cacheRead": m_cache_read,
+                "cacheWrite": m_cache_write,
+                "breakdown": {
+                    "files": m_files,
+                    "shell": m_shell,
+                    "checkpoint": m_checkpoint,
+                    "reasoning": m_reasoning,
+                    "warnings": m_warnings,
+                    "messages": m_messages,
+                }
+            }));
+        }
+
+        // Config & rules overhead (real counts from engine registries).
+        let mut tool_defs = self.tools.definitions();
+        let mcp_defs = self.mcp.active_tool_definitions();
+        tool_defs.extend(mcp_defs.clone());
+        let tools_catalog_tok: u64 = tool_defs
+            .iter()
+            .map(|d| {
+                est_tokens(&d.name)
+                    + est_tokens(&d.description)
+                    + est_tokens(&d.input_schema.to_string())
+            })
+            .sum();
+
+        let agent_id = session.agent.as_deref().unwrap_or("omni");
+        let system_prompt = self
+            .agents_v2(Some(ws_path))
+            .into_iter()
+            .find(|a| a.id == agent_id)
+            .and_then(|a| a.system)
+            .unwrap_or_else(|| "You are OnethyCode.".to_string());
+        let system_tok = est_tokens(&system_prompt);
+
+        let skills_tok: u64 = self
+            .skills_v2(Some(ws_path))
+            .iter()
+            .map(|s| est_tokens(&s.name) + est_tokens(s.description.as_deref().unwrap_or("")))
+            .sum();
+        let mcp_instructions_tok: u64 = mcp_defs
+            .iter()
+            .map(|d| est_tokens(&d.name) + est_tokens(&d.description))
+            .sum();
+
+        let session_total =
+            files_tok + shell_tok + checkpoint_tok + reasoning_tok + warnings_tok + messages_tok;
+        let config_total = tools_catalog_tok + system_tok + skills_tok + mcp_instructions_tok;
+        let used_tokens = if total_input > 0 && total_input > session_total + config_total {
+            total_input
+        } else {
+            session_total + config_total
+        };
+        let percent = if context_limit > 0 {
+            ((used_tokens as f64 / context_limit as f64) * 100.0).min(100.0)
+        } else {
+            0.0
+        };
+        let cache_denom = total_input + total_cache_read;
+        let cache_hit_percent = if cache_denom > 0 && total_cache_read > 0 {
+            let pct = (total_cache_read as f64 / cache_denom as f64) * 100.0;
+            Some((pct * 100.0).round() / 100.0)
+        } else {
+            None
+        };
+
+        Ok(json!({
+            "sessionID": session.id,
+            "title": session.title,
+            "model": {
+                "providerID": model_ref.provider_id,
+                "id": model_ref.id,
+                "variant": model_ref.variant,
+            },
+            "summary": {
+                "used": used_tokens,
+                "limit": context_limit,
+                "percent": (percent * 10.0).round() / 10.0,
+                "sessionTotal": session_total,
+                "configTotal": config_total,
+                "cacheHitPercent": cache_hit_percent,
+                "cacheRead": total_cache_read,
+                "cacheWrite": total_cache_write,
+                "input": total_input,
+                "output": total_output,
+                "reasoning": total_reasoning_reported.max(reasoning_tok),
+                "messageCount": context_msgs.len(),
+                "stepCount": step_count,
+                "peakStep": peak_step,
+                "peakAdded": peak_added,
+            },
+            "categories": {
+                "files": files_tok,
+                "shell": shell_tok,
+                "checkpoint": checkpoint_tok,
+                "reasoning": reasoning_tok,
+                "warnings": warnings_tok,
+                "messages": messages_tok,
+            },
+            "configAndRules": {
+                "toolsCatalog": tools_catalog_tok,
+                "system": system_tok,
+                "skills": skills_tok,
+                "mcpInstructions": mcp_instructions_tok,
+                "toolCount": tool_defs.len(),
+            },
+            "timeline": timeline,
+        }))
+    }
+
     pub fn compact_session_v2(
         &self,
         session_id: &str,
@@ -2076,7 +3246,10 @@ impl OnethyEngine {
     ) -> Result<String, EngineError> {
         let keys = self.saved_keys_map();
         let local = self.v2.local_active.read().expect("local").clone();
-        let resolved_ref = model_ref.unwrap_or_else(|| {
+        let session_model = session_id
+            .and_then(|sid| self.store.get_session_v2(sid).ok().flatten())
+            .and_then(|s| s.model);
+        let resolved_ref = model_ref.or(session_model).unwrap_or_else(|| {
             self.v2
                 .catalog
                 .read()
@@ -2117,11 +3290,11 @@ impl OnethyEngine {
 
         let req = CompletionRequest {
             model: route.model_id,
-            system_prompt: "You are OnethyCode (100% pure Rust). Respond concisely.".to_string(),
+            system_prompt: "You are OnethyCode. Respond concisely.".to_string(),
             messages,
             tools: Vec::new(),
-            reasoning_effort: None,
-            supports_reasoning: false,
+            reasoning_effort: route.supports_reasoning.then(|| "low".to_string()),
+            supports_reasoning: route.supports_reasoning,
         };
         let mut stream = provider.stream_completion(req).await?;
         let mut output = String::new();
@@ -2403,7 +3576,57 @@ impl OnethyEngine {
                 self.store.put_setting("default_shell", s.trim())?;
             }
         }
+        let mut custom_providers_changed = false;
+        if let Some(providers) = patch.get("providers").and_then(Value::as_object) {
+            let mut current = self.load_custom_providers();
+            for (id, incoming) in providers {
+                if incoming.is_null() {
+                    current.remove(id);
+                    continue;
+                }
+                let Some(incoming_obj) = incoming.as_object() else {
+                    continue;
+                };
+                let mut merged = current
+                    .get(id)
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                for (key, val) in incoming_obj {
+                    if key == "settings" {
+                        let mut settings = merged
+                            .get("settings")
+                            .and_then(Value::as_object)
+                            .cloned()
+                            .unwrap_or_default();
+                        if let Some(next) = val.as_object() {
+                            for (sk, sv) in next {
+                                settings.insert(sk.clone(), sv.clone());
+                            }
+                        }
+                        merged.insert(key.clone(), Value::Object(settings));
+                    } else {
+                        merged.insert(key.clone(), val.clone());
+                    }
+                }
+                current.insert(id.clone(), Value::Object(merged));
+            }
+            self.store_custom_providers(&current)?;
+            if let Ok(mut catalog) = self.v2.catalog.write() {
+                catalog.set_custom_providers(&current);
+            }
+            tracing::info!(
+                "[custom-provider] Updated config ({} custom provider(s) active)",
+                current.len()
+            );
+            custom_providers_changed = true;
+        }
         self.update_config(cfg)?;
+        if custom_providers_changed {
+            for ev in ["provider.updated", "model.updated", "integration.updated"] {
+                self.emit_v2(ev, None, json!({}));
+            }
+        }
         self.emit_v2("config.updated", None, json!({}));
         tracing::info!("[config] Updated global configuration");
         Ok(())
@@ -2445,6 +3668,7 @@ impl OnethyEngine {
         if let Some(s) = shell {
             info["shell"] = json!(s);
         }
+        info["providers"] = Value::Object(self.load_custom_providers());
         let mut entries = vec![json!({
             "type": "document",
             "path": self.config_path().to_string_lossy(),
@@ -2507,7 +3731,8 @@ impl OnethyEngine {
                 always_allowed,
                 approval: None,
                 session_id: None,
-                bridge: Some(Arc::new(EngineBridge(Arc::clone(self)))),
+                active_model: None,
+                bridge: Some(Arc::new(EngineBridge(Arc::clone(self), None))),
             };
             let res = registry
                 .call(name, arguments, &ctx)
@@ -2769,7 +3994,10 @@ impl OnethyEngine {
     }
 }
 
-pub struct EngineBridge(pub Arc<OnethyEngine>);
+pub struct EngineBridge(
+    pub Arc<OnethyEngine>,
+    Option<(String, String, Arc<std::sync::Mutex<Option<String>>>)>,
+);
 
 #[async_trait]
 impl EngineToolBridge for EngineBridge {
@@ -2779,8 +4007,15 @@ impl EngineToolBridge for EngineBridge {
         agent: &str,
         prompt: &str,
         cwd: &Path,
+        active_model: Option<&ModelRef>,
     ) -> Result<String, String> {
         let dir = cwd.to_string_lossy().to_string();
+        // Always inherit the exact model selected on the parent turn (never trigger AutoMode or swap models).
+        let inherited_model = active_model.cloned().or_else(|| {
+            parent_session_id
+                .and_then(|pid| self.0.store.get_session_v2(pid).ok().flatten())
+                .and_then(|s| s.model)
+        });
         let child = self
             .0
             .create_session_v2(
@@ -2789,10 +4024,26 @@ impl EngineToolBridge for EngineBridge {
                     parent_id: parent_session_id.map(ToString::to_string),
                     title: Some(format!("Subagent: {agent}")),
                     agent: Some(agent.to_string()),
+                    model: inherited_model.clone(),
                     ..Default::default()
                 },
             )
             .map_err(|e| e.to_string())?;
+        if let (Some(parent), Some((assistant_id, call_id, child_slot))) = (parent_session_id, &self.1) {
+            if let Ok(mut slot) = child_slot.lock() {
+                *slot = Some(child.id.clone());
+            }
+            self.0.emit_v2(
+                "session.tool.progress",
+                Some(&dir),
+                json!({
+                    "sessionID": parent,
+                    "assistantMessageID": assistant_id,
+                    "id": call_id,
+                    "metadata": { "sessionID": child.id, "status": "running" }
+                }),
+            );
+        }
         self.0
             .prompt_v2(
                 &child.id,
@@ -2806,7 +4057,7 @@ impl EngineToolBridge for EngineBridge {
 
         let keys = self.0.saved_keys_map();
         let local = self.0.v2.local_active.read().expect("local").clone();
-        let model_ref = child.model.unwrap_or_else(|| {
+        let model_ref = inherited_model.or(child.model).unwrap_or_else(|| {
             self.0
                 .v2
                 .catalog
@@ -2814,11 +4065,48 @@ impl EngineToolBridge for EngineBridge {
                 .expect("catalog")
                 .default_model_ref(&keys, &local)
         });
-        Box::pin(
-            self.0
-                .run_v2_steps(&child.id, cwd, agent, &model_ref, &keys),
-        )
-        .await?;
+        tracing::info!(
+            "[subagent] spawned child={} parent={:?} agent={} model={}/{} variant={:?}",
+            child.id,
+            parent_session_id,
+            agent,
+            model_ref.provider_id,
+            model_ref.id,
+            model_ref.variant
+        );
+        if let Ok(Some(mut session)) = self.0.store.get_session_v2(&child.id) {
+            session.time.busy = Some(now_ms());
+            let _ = self.0.store.put_session_v2(&session);
+        }
+        self.0.emit_v2("session.execution.started", Some(&dir), json!({ "sessionID": child.id }));
+        let engine = Arc::clone(&self.0);
+        let child_id = child.id.clone();
+        let cwd = cwd.to_path_buf();
+        let agent_for_task = agent.to_string();
+        let agent_for_summary = agent.to_string();
+        let model_ref = model_ref.clone();
+        let keys = keys.clone();
+        let result = tokio::task::spawn(async move {
+            engine.run_v2_steps(&child_id, &cwd, &agent_for_task, &model_ref, &keys).await
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("subagent task failed: {e}")));
+        let finished = now_ms();
+        if let Ok(Some(mut session)) = self.0.store.get_session_v2(&child.id) {
+            session.time.busy = None;
+            session.time.idle = Some(finished);
+            session.time.updated = finished;
+            session.outcome = Some(if result.is_ok() { "succeeded" } else { "failed" }.to_string());
+            let _ = self.0.store.put_session_v2(&session);
+        }
+        match &result {
+            Ok(()) => self.0.emit_v2("session.execution.succeeded", Some(&dir), json!({ "sessionID": child.id })),
+            Err(error) => self.0.emit_v2("session.execution.failed", Some(&dir), json!({
+                "sessionID": child.id,
+                "error": { "type": "ProviderError", "message": error }
+            })),
+        }
+        result?;
 
         let msgs = self.0.list_messages_v2(&child.id).map_err(|e| e.to_string())?;
         let text = msgs
@@ -2837,7 +4125,7 @@ impl EngineToolBridge for EngineBridge {
                 }
                 _ => None,
             })
-            .unwrap_or_else(|| format!("Subagent `{agent}` completed session {}.", child.id));
+            .unwrap_or_else(|| format!("Subagent `{agent_for_summary}` completed session {}.", child.id));
         Ok(text)
     }
 
@@ -2899,8 +4187,20 @@ impl EngineToolBridge for EngineBridge {
                 })
             })
             .collect();
-        if items.is_empty() {
-            items.push(json!({ "id": "big-pickle", "providerID": "opencode" }));
+        if needle.is_empty()
+            || needle.contains("image")
+            || needle.contains("imagem")
+            || needle.contains("img")
+            || needle.contains("draw")
+            || needle.contains("foto")
+        {
+            items.push(json!({
+                "id": "pollinations/default",
+                "providerID": "pollinations",
+                "name": "Built-in Image Generator (use generate_image tool directly)",
+                "type": "image",
+                "enabled": true
+            }));
         }
         Ok(Value::Array(items))
     }
@@ -3003,51 +4303,291 @@ impl EngineToolBridge for EngineBridge {
 
     async fn generate_image(
         &self,
-        prompt: &str,
-        output_path: Option<&str>,
+        args: Value,
         cwd: &Path,
-    ) -> Result<String, String> {
-        let keys = self.0.saved_keys_map();
-        let openai_key = keys
-            .get("openai")
-            .cloned()
-            .or_else(|| std::env::var("OPENAI_API_KEY").ok());
-        let Some(api_key) = openai_key.filter(|k| !k.trim().is_empty()) else {
-            return Err("No OpenAI API key configured for image generation; connect `openai` first.".to_string());
+    ) -> Result<Value, String> {
+        let mut full = self.0.generate_images_v2(&args, Some(cwd)).await?;
+        // Strip heavy inline base64 from the tool text payload — chat renders via `media:<sha256>`.
+        if let Some(arr) = full.get_mut("images").and_then(Value::as_array_mut) {
+            for item in arr {
+                if let Some(obj) = item.as_object_mut() {
+                    obj.remove("data");
+                    obj.remove("base64");
+                }
+            }
+        }
+        Ok(full)
+    }
+
+    async fn platform_op(
+        &self,
+        op: &str,
+        session_id: Option<&str>,
+        cwd: &Path,
+        args: Value,
+    ) -> Result<Value, String> {
+        match op {
+            "lsp.status" => Ok(self.0.lsp.status().await),
+            "lsp.diagnostics" => {
+                if let Some(p) = args.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                    let target = if Path::new(p).is_absolute() {
+                        PathBuf::from(p)
+                    } else {
+                        cwd.join(p)
+                    };
+                    let items = self.0.lsp.notify_file_changed(cwd, &target).await?;
+                    Ok(json!({ "path": target.display().to_string(), "diagnostics": items }))
+                } else {
+                    let items = self.0.lsp.all_diagnostics().await;
+                    Ok(json!({ "diagnostics": items }))
+                }
+            }
+            "lsp.hover" => {
+                let p = args.get("path").and_then(Value::as_str).unwrap_or("");
+                let line = args.get("line").and_then(Value::as_u64).unwrap_or(1) as u32;
+                let ch = args.get("character").and_then(Value::as_u64).unwrap_or(1) as u32;
+                let target = if Path::new(p).is_absolute() {
+                    PathBuf::from(p)
+                } else {
+                    cwd.join(p)
+                };
+                self.0.lsp.hover(cwd, &target, line, ch).await
+            }
+            "semantic.index" => {
+                let mems: Vec<(String, String)> = self
+                    .0
+                    .memory_list()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|m| {
+                        self.0
+                            .memory_read(&m.name)
+                            .ok()
+                            .flatten()
+                            .map(|d| (d.name, d.content))
+                    })
+                    .collect();
+                Ok(self.0.semantic.index_workspace(cwd, &mems))
+            }
+            "semantic.search" => {
+                let q = args.get("query").and_then(Value::as_str).unwrap_or("");
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;
+                let source = args.get("source").and_then(Value::as_str);
+                let hits = self.0.semantic.search(q, limit, source);
+                Ok(json!({ "query": q, "count": hits.len(), "results": hits }))
+            }
+            "goal.start" => {
+                let sid = session_id.unwrap_or("global");
+                let objective = args.get("objective").and_then(Value::as_str).unwrap_or("");
+                let verify = args
+                    .get("verifyCommand")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let max_it = args.get("maxIterations").and_then(Value::as_u64).unwrap_or(8) as u32;
+                let rec = self.0.goals.create(
+                    sid,
+                    &cwd.to_string_lossy(),
+                    objective,
+                    verify,
+                    max_it,
+                );
+                self.0.spawn_goal_runner(rec.id.clone());
+                serde_json::to_value(rec).map_err(|e| e.to_string())
+            }
+            "goal.status" => {
+                if let Some(id) = args.get("id").and_then(Value::as_str) {
+                    let item = self.0.goals.get(id).ok_or_else(|| format!("goal `{id}` not found"))?;
+                    serde_json::to_value(item).map_err(|e| e.to_string())
+                } else {
+                    Ok(json!({ "goals": self.0.goals.list() }))
+                }
+            }
+            "goal.stop" => {
+                let id = args.get("id").and_then(Value::as_str).unwrap_or("");
+                let status = args.get("status").and_then(Value::as_str).unwrap_or("cancelled");
+                let item = self
+                    .0
+                    .goals
+                    .set_status(id, status, Some("Status atualizado."))
+                    .ok_or_else(|| format!("goal `{id}` not found"))?;
+                serde_json::to_value(item).map_err(|e| e.to_string())
+            }
+            "wsl.exec" => {
+                let distro = args.get("distro").and_then(Value::as_str);
+                let command = args.get("command").and_then(Value::as_str).unwrap_or("");
+                crate::integrations::exec_wsl(distro, command).await
+            }
+            other => Err(format!("unknown platform op `{other}`")),
+        }
+    }
+}
+
+impl OnethyEngine {
+    pub fn spawn_goal_runner(self: &Arc<Self>, goal_id: String) {
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                let Some(goal) = engine.goals.get(&goal_id) else {
+                    return;
+                };
+                if goal.status != "running" {
+                    return;
+                }
+                if goal.current_iteration >= goal.max_iterations {
+                    let _ = engine.goals.set_status(
+                        &goal_id,
+                        "failed",
+                        Some("Limite máximo de iterações atingido."),
+                    );
+                    return;
+                }
+                let ws = PathBuf::from(&goal.workspace);
+                if let Some(ref verify_cmd) = goal.verify_command {
+                    let check = crate::goal::GoalManager::run_verify_command(&ws, verify_cmd).await;
+                    if check["passed"].as_bool().unwrap_or(false) {
+                        let _ = engine
+                            .goals
+                            .record_iteration(&goal_id, "passed", "Verificação passou com sucesso.");
+                        let _ = engine.goals.set_status(
+                            &goal_id,
+                            "completed",
+                            Some("Objetivo concluído e verificado!"),
+                        );
+                        return;
+                    }
+                    let summary = format!(
+                        "Verificação falhou (exit {}): {}",
+                        check["exitCode"],
+                        check["stderr"].as_str().unwrap_or("")
+                    );
+                    let _ = engine.goals.record_iteration(&goal_id, "retry", &summary);
+                    if engine.store.get_session_v2(&goal.session_id).ok().flatten().is_some() {
+                        let prompt = format!(
+                            "[Goal {} - Iteração {}/{}]\nObjetivo: {}\n\nO comando de verificação `{}` falhou (exit {}):\n{}\n{}\n\nCorrija os problemas e reexecute.",
+                            goal.id,
+                            goal.current_iteration + 1,
+                            goal.max_iterations,
+                            goal.objective,
+                            verify_cmd,
+                            check["exitCode"],
+                            check["stdout"].as_str().unwrap_or(""),
+                            check["stderr"].as_str().unwrap_or("")
+                        );
+                        let _ = engine.prompt_v2(
+                            &goal.session_id,
+                            PromptRequestV2 {
+                                text: prompt,
+                                resume: Some(true),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                } else {
+                    let _ = engine
+                        .goals
+                        .record_iteration(&goal_id, "prompted", "Iteração de objetivo admitida.");
+                    if engine.store.get_session_v2(&goal.session_id).ok().flatten().is_some() {
+                        let prompt = format!(
+                            "[Goal {} - Iteração {}/{}]\nObjetivo: {}\n\nContinue executando e validando até concluir 100%.",
+                            goal.id,
+                            goal.current_iteration + 1,
+                            goal.max_iterations,
+                            goal.objective
+                        );
+                        let _ = engine.prompt_v2(
+                            &goal.session_id,
+                            PromptRequestV2 {
+                                text: prompt,
+                                resume: Some(true),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    let _ = engine.goals.set_status(
+                        &goal_id,
+                        "completed",
+                        Some("Objetivo admitido na sessão."),
+                    );
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+            }
+        });
+    }
+
+    pub fn export_session_markdown(&self, session_id: &str) -> Result<String, EngineError> {
+        let session = self
+            .store
+            .get_session_v2(session_id)?
+            .ok_or_else(|| EngineError::SessionNotFound(session_id.to_string()))?;
+        let messages = self.store.list_messages_v2(session_id)?;
+        let title = session.title.as_deref().unwrap_or("Sessão OnethyCode");
+        let mut md = format!(
+            "# {title}\n\n- **ID:** `{}`\n- **Diretório:** `{}`\n- **Custo estimado:** ${:.4}\n\n---\n\n",
+            session.id, session.location.directory, session.cost
+        );
+        for msg in messages {
+            match msg {
+                PublicSessionMessage::User { text, .. } => {
+                    md.push_str("## Usuário\n\n");
+                    md.push_str(&text);
+                    md.push_str("\n\n");
+                }
+                PublicSessionMessage::Assistant { content, .. } => {
+                    md.push_str("## Assistente\n\n");
+                    for part in content {
+                        match part {
+                            AssistantContentPart::Text { text } => {
+                                md.push_str(&text);
+                                md.push_str("\n\n");
+                            }
+                            AssistantContentPart::Reasoning { text, .. } => {
+                                md.push_str("<details><summary>Raciocínio</summary>\n\n");
+                                md.push_str(&text);
+                                md.push_str("\n\n</details>\n\n");
+                            }
+                            AssistantContentPart::Tool { name, state, .. } => {
+                                let status_label = match state {
+                                    AssistantToolState::Streaming { .. } => "streaming",
+                                    AssistantToolState::Running { .. } => "running",
+                                    AssistantToolState::Completed { .. } => "completed",
+                                    AssistantToolState::Error { .. } => "error",
+                                };
+                                md.push_str(&format!("- Ferramenta `{name}` (`{status_label}`)\n"));
+                            }
+                        }
+                    }
+                    md.push('\n');
+                }
+                _ => {}
+            }
+        }
+        Ok(md)
+    }
+
+    pub async fn run_codemode_tool(
+        self: &Arc<Self>,
+        name: &str,
+        args: Value,
+        cwd: &Path,
+    ) -> Result<Value, String> {
+        let ctx = ToolContext {
+            workspace_dir: cwd.to_path_buf(),
+            permission_mode: self.config().permission_mode,
+            memory_bank: Arc::clone(&self.memory_bank),
+            browser: Arc::clone(&self.browser),
+            always_allowed: Arc::new(RwLock::new(BTreeSet::new())),
+            approval: None,
+            session_id: None,
+            active_model: None,
+            bridge: Some(Arc::new(EngineBridge(Arc::clone(self), None))),
         };
-        let client = reqwest::Client::new();
-        let resp = client
-            .post("https://api.openai.com/v1/images/generations")
-            .bearer_auth(api_key)
-            .json(&json!({
-                "model": "gpt-image-1",
-                "prompt": prompt,
-                "n": 1,
-                "size": "1024x1024",
-                "response_format": "b64_json"
-            }))
-            .send()
+        let res = self
+            .tools
+            .call(name, args, &ctx)
             .await
             .map_err(|e| e.to_string())?;
-        if !resp.status().is_success() {
-            return Err(format!("OpenAI images returned HTTP {}", resp.status()));
-        }
-        let body: Value = resp.json().await.map_err(|e| e.to_string())?;
-        let b64 = body
-            .pointer("/data/0/b64_json")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "Missing base64 image in response".to_string())?;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(b64)
-            .map_err(|e| e.to_string())?;
-        let out = output_path
-            .map(|p| cwd.join(p))
-            .unwrap_or_else(|| cwd.join(format!("generated-{}.png", now_ms())));
-        if let Some(parent) = out.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        std::fs::write(&out, bytes).map_err(|e| e.to_string())?;
-        Ok(format!("Image saved to {}", out.display()))
+        Ok(json!({ "output": res.output, "isError": res.is_error }))
     }
 }
 
@@ -3100,14 +4640,25 @@ fn convert_v2_to_completion_messages(
                                     name: name.clone(),
                                     input: input.clone(),
                                 });
-                                let joined = content
-                                    .iter()
-                                    .map(|c| match c {
-                                        ToolContentV2::Text { text } => text.as_str(),
-                                        ToolContentV2::File { uri, .. } => uri.as_str(),
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join("\n");
+                                let mut text_parts = Vec::new();
+                                for c in content {
+                                    match c {
+                                        ToolContentV2::Text { text } => text_parts.push(text.as_str()),
+                                        ToolContentV2::File { uri, mime, .. } => {
+                                            if mime.starts_with("image/") {
+                                                if let Some((_, b64)) = uri.split_once(";base64,") {
+                                                    tool_results.push(ContentPart::Image {
+                                                        mime_type: mime.clone(),
+                                                        data_base64: b64.to_string(),
+                                                    });
+                                                    continue;
+                                                }
+                                            }
+                                            text_parts.push(uri.as_str());
+                                        }
+                                    }
+                                }
+                                let joined = text_parts.join("\n");
                                 tool_results.push(ContentPart::ToolResult {
                                     call_id: call_id.clone(),
                                     name: name.clone(),
@@ -3174,6 +4725,17 @@ impl OnethyEngine {
                 fresh.providers.insert(id, rec);
             }
             if let Ok(mut guard) = cat_clone.write() {
+                for (id, rec) in guard.providers.iter().filter(|(_, r)| r.custom) {
+                    fresh.providers.insert(id.clone(), rec.clone());
+                }
+                if guard.copilot_synced {
+                    if let Some(existing_cp) = guard.providers.get("github-copilot") {
+                        fresh
+                            .providers
+                            .insert("github-copilot".to_string(), existing_cp.clone());
+                        fresh.copilot_synced = true;
+                    }
+                }
                 *guard = fresh;
             }
             if let Ok(mut lguard) = local_clone.write() {
@@ -3238,7 +4800,7 @@ pub async fn check_github_updates_v2() -> Value {
     let url = "https://api.github.com/repos/danie2022157-ui/onethy-code-rust/releases/latest";
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(5))
-        .user_agent("OnethyCode-Rust")
+        .user_agent("OnethyCode")
         .build()
     {
         Ok(c) => c,
@@ -3313,7 +4875,7 @@ pub async fn download_github_update_v2() -> Result<Value, String> {
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(120))
-        .user_agent("OnethyCode-Rust")
+        .user_agent("OnethyCode")
         .build()
         .map_err(|e| e.to_string())?;
     let resp = client
@@ -3458,6 +5020,20 @@ fn is_reasoning_unsupported_error(raw: &str) -> bool {
 
 fn friendly_provider_error(raw: &str) -> String {
     let lower = raw.to_ascii_lowercase();
+    if raw.contains("oauth_token_expired") {
+        return "Seu login OAuth da OpenAI (ChatGPT) expirou. Reconecte em Configuracoes > Provedores > ChatGPT / OpenAI para continuar.".to_string();
+    }
+    if lower.contains("operation timed out") || lower.contains("timed out") {
+        return "Tempo esgotado ao conectar com o provedor. Verifique sua internet/proxy ou troque de provedor/modelo.".to_string();
+    }
+    if raw.contains("codex_model_not_supported")
+        || lower.contains("not supported when using codex")
+    {
+        return "Este modelo nao e suportado pela sua conta ChatGPT / Codex OAuth. Selecione um modelo Codex compativel (ex.: gpt-5.6-sol, gpt-6-luna) ou use uma chave de API padrao da OpenAI.".to_string();
+    }
+    if raw.contains("model_not_supported") {
+        return "Este modelo nao esta disponivel ou suportado na sua conta/plano deste provedor. Selecione outro modelo.".to_string();
+    }
     if raw.contains("model_deprecated") || lower.contains("has been deprecated") {
         return "Este modelo foi descontinuado pelo provedor. Selecione outro modelo mais recente no seletor de modelos.".to_string();
     }
@@ -3780,6 +5356,906 @@ pub fn parse_decision_answers(questions: &[Value], llm_text: &str) -> Vec<Value>
         .collect()
 }
 
+fn latest_user_prompt_info(history: &[PublicSessionMessage]) -> Option<(&str, bool)> {
+    history.iter().rev().find_map(|msg| match msg {
+        PublicSessionMessage::User {
+            text,
+            files,
+            agents,
+            skills,
+            ..
+        } => {
+            let has_attachments = files.as_ref().is_some_and(|v| !v.is_empty())
+                || agents.as_ref().is_some_and(|v| !v.is_empty())
+                || skills.as_ref().is_some_and(|v| !v.is_empty());
+            Some((text.as_str(), has_attachments))
+        }
+        _ => None,
+    })
+}
+
+fn normalize_greeting_token(raw: &str) -> String {
+    raw.trim()
+        .trim_matches(|c: char| c.is_ascii_punctuation() || c == '¿' || c == '¡')
+        .to_lowercase()
+}
+
+fn is_pure_greeting_turn(history: &[PublicSessionMessage]) -> bool {
+    let Some((text, has_attachments)) = latest_user_prompt_info(history) else {
+        return false;
+    };
+    if has_attachments {
+        return false;
+    }
+    let cleaned = normalize_greeting_token(text);
+    matches!(
+        cleaned.as_str(),
+        "ola"
+            | "olá"
+            | "oi"
+            | "oii"
+            | "oiii"
+            | "opa"
+            | "eae"
+            | "e ai"
+            | "e aí"
+            | "salve"
+            | "bom dia"
+            | "boa tarde"
+            | "boa noite"
+            | "tudo bem"
+            | "ola tudo bem"
+            | "olá tudo bem"
+            | "oi tudo bem"
+            | "hello"
+            | "hi"
+            | "hey"
+            | "good morning"
+            | "good afternoon"
+            | "good evening"
+    )
+}
+
+fn normalize_rel_path(ws_path: &Path, raw: &str) -> Option<(String, PathBuf)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let pb = PathBuf::from(trimmed);
+    let full = if pb.is_absolute() { pb } else { ws_path.join(pb) };
+    let rel = full
+        .strip_prefix(ws_path)
+        .unwrap_or(&full)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let rel = rel.trim_start_matches("./").to_string();
+    Some((rel, full))
+}
+
+fn collect_mutated_files(
+    tool_name: &str,
+    arguments: &Value,
+    ws_path: &Path,
+) -> Vec<(String, PathBuf, Option<String>)> {
+    if !matches!(
+        tool_name,
+        "write" | "write_file" | "edit" | "edit_file" | "patch" | "apply_patch" | "delete" | "delete_file"
+    ) {
+        return Vec::new();
+    }
+    let mut raw_paths: Vec<String> = Vec::new();
+    if let Some(p) = arguments
+        .get("filePath")
+        .or_else(|| arguments.get("file_path"))
+        .or_else(|| arguments.get("path"))
+        .and_then(Value::as_str)
+    {
+        raw_paths.push(p.to_string());
+    }
+    if let Some(files) = arguments.get("files").and_then(Value::as_array) {
+        for item in files {
+            if let Some(p) = item
+                .get("path")
+                .or_else(|| item.get("filePath"))
+                .or_else(|| item.get("file_path"))
+                .and_then(Value::as_str)
+            {
+                raw_paths.push(p.to_string());
+            }
+        }
+    }
+    if let Some(patch_text) = arguments.get("patchText").and_then(Value::as_str) {
+        for line in patch_text.lines() {
+            let trimmed = line.trim_end_matches('\r');
+            for prefix in [
+                "*** Add File:",
+                "*** Update File:",
+                "*** Delete File:",
+                "*** Move to:",
+            ] {
+                if let Some(rest) = trimmed.strip_prefix(prefix) {
+                    let p = rest.trim();
+                    if !p.is_empty() {
+                        raw_paths.push(p.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for raw in raw_paths {
+        if let Some((rel, full)) = normalize_rel_path(ws_path, &raw) {
+            if seen.insert(rel.clone()) {
+                let before = if full.is_file() {
+                    std::fs::read_to_string(&full).ok()
+                } else {
+                    None
+                };
+                out.push((rel, full, before));
+            }
+        }
+    }
+    out
+}
+
+pub fn detect_media_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if bytes
+        .iter()
+        .take(256)
+        .copied()
+        .collect::<Vec<_>>()
+        .windows(4)
+        .any(|w| w.eq_ignore_ascii_case(b"<svg"))
+    {
+        "image/svg+xml"
+    } else {
+        "image/png"
+    }
+}
+
+fn extension_for_image_mime(mime: &str) -> &'static str {
+    match mime.to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/svg+xml" => "svg",
+        "image/avif" => "avif",
+        _ => "png",
+    }
+}
+
+fn media_dir_path() -> PathBuf {
+    std::env::var("ONETHY_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            dirs::data_local_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("onethycode")
+        })
+        .join("media")
+}
+
+pub fn save_media_blob(bytes: &[u8]) -> Result<String, String> {
+    let hash = sha256_hex(bytes);
+    let dir = media_dir_path();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let dest = dir.join(&hash);
+    if !dest.exists() {
+        std::fs::write(&dest, bytes).map_err(|e| e.to_string())?;
+    }
+    Ok(hash)
+}
+
+/// Pure-Rust SHA-256 (FIPS 180-4) returning a 64-char lowercase hex digest.
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = data.to_vec();
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{word:08x}");
+    }
+    out
+}
+
+fn percent_encode_uri(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn is_standard_openai_api_key(key: &str) -> bool {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // ChatGPT OAuth JWTs contain two dots (`eyJ... . ... . ...`) and are rejected by api.openai.com/v1/images.
+    if trimmed.starts_with("eyJ") && trimmed.matches('.').count() >= 2 {
+        return false;
+    }
+    true
+}
+
+fn build_image_save_path(base: &Path, idx: usize, total: usize, ext: &str) -> PathBuf {
+    let suffix = if total > 1 {
+        format!("-{}", idx + 1)
+    } else {
+        String::new()
+    };
+    let stem = base
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("generated");
+    let final_ext = base
+        .extension()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(ext);
+    let file_name = format!("{stem}{suffix}.{final_ext}");
+    match base.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.join(file_name),
+        _ => PathBuf::from(file_name),
+    }
+}
+
+fn aspect_dimensions(aspect: Option<&str>) -> (&'static str, u32, u32) {
+    match aspect {
+        Some("16:9") => ("1536x1024", 1280, 720),
+        Some("4:3") | Some("3:2") => ("1536x1024", 1200, 900),
+        Some("9:16") => ("1024x1536", 720, 1280),
+        Some("3:4") | Some("2:3") => ("1024x1536", 900, 1200),
+        _ => ("1024x1024", 1024, 1024),
+    }
+}
+
+impl OnethyEngine {
+    /// Collect all file diffs recorded in tool call `metadata.files` for a session (or since `from_message_id`),
+    /// so Turn Diffs and Review work identically in both Git and non-Git folders.
+    pub fn session_diff_from_messages_v2(
+        &self,
+        session_id: &str,
+        from_message_id: Option<&str>,
+    ) -> Vec<FileDiffInfoV2> {
+        let Ok(messages) = self.store.list_messages_v2(session_id) else {
+            return Vec::new();
+        };
+        let mut started = from_message_id.is_none();
+        let mut by_file: std::collections::BTreeMap<String, FileDiffInfoV2> =
+            std::collections::BTreeMap::new();
+        for msg in messages {
+            if let Some(target_id) = from_message_id {
+                if !started {
+                    if v2_message_id(&msg) == target_id {
+                        started = true;
+                    }
+                    continue;
+                }
+                if matches!(msg, PublicSessionMessage::User { .. }) {
+                    break;
+                }
+            }
+            if let PublicSessionMessage::Assistant { content, .. } = msg {
+                for part in content {
+                    if let AssistantContentPart::Tool {
+                        state: AssistantToolState::Completed { metadata: Some(meta), .. },
+                        ..
+                    } = part
+                    {
+                        if let Some(files) = meta.get("files").and_then(Value::as_array) {
+                            for item in files {
+                                if let Ok(fd) = serde_json::from_value::<FileDiffInfoV2>(item.clone()) {
+                                    by_file.insert(fd.file.clone(), fd);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        by_file.into_values().collect()
+    }
+
+    /// Multi-provider image generation shared by both chat `generate_image` tool and `/api/experimental/generate/image`.
+    pub async fn generate_images_v2(
+        &self,
+        args: &Value,
+        cwd: Option<&Path>,
+    ) -> Result<Value, String> {
+        let prompt = args
+            .get("prompt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if prompt.is_empty() {
+            return Err("prompt is required for image generation".to_string());
+        }
+
+        let (requested_provider, requested_model): (Option<String>, Option<String>) =
+            if let Some(m_obj) = args.get("model").and_then(Value::as_object) {
+                (
+                    m_obj
+                        .get("providerID")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty()),
+                    m_obj
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                )
+            } else if let Some(m_str) = args
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some((prov, id)) = m_str.split_once('/') {
+                    (Some(prov.to_ascii_lowercase()), Some(id.to_string()))
+                } else {
+                    let lower = m_str.to_ascii_lowercase();
+                    let inferred_prov = if lower.contains("gemini") || lower.contains("imagen") {
+                        Some("google".to_string())
+                    } else if lower.contains("grok") {
+                        Some("xai".to_string())
+                    } else if lower == "free" || lower.contains("pollinations") || lower.contains("flux") {
+                        Some("pollinations".to_string())
+                    } else if lower.contains("gpt-image") || lower.contains("dall-e") {
+                        Some("openai".to_string())
+                    } else {
+                        None
+                    };
+                    (inferred_prov, Some(m_str.to_string()))
+                }
+            } else {
+                (None, None)
+            };
+
+        let count = args
+            .get("count")
+            .or_else(|| args.get("n"))
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .clamp(1, 4) as usize;
+        let aspect = args.get("aspect").and_then(Value::as_str);
+        let (default_size, width, height) = aspect_dimensions(aspect);
+        let size = args
+            .get("size")
+            .and_then(Value::as_str)
+            .unwrap_or(default_size);
+
+        // Load optional reference images (either inline base64 `images[]` or local `referenceImages[]`).
+        let mut ref_images: Vec<(String, String)> = Vec::new();
+        if let Some(arr) = args.get("images").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(data) = item
+                    .get("data")
+                    .or_else(|| item.get("base64"))
+                    .and_then(Value::as_str)
+                {
+                    let mime = item
+                        .get("mime")
+                        .or_else(|| item.get("mimeType"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("image/png");
+                    ref_images.push((data.to_string(), mime.to_string()));
+                }
+            }
+        }
+        if let Some(paths) = args.get("referenceImages").and_then(Value::as_array) {
+            for p_val in paths {
+                if let Some(raw) = p_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let full = match cwd {
+                        Some(base) if !Path::new(raw).is_absolute() => base.join(raw),
+                        _ => PathBuf::from(raw),
+                    };
+                    let bytes = std::fs::read(&full)
+                        .map_err(|e| format!("Failed to read reference image `{raw}`: {e}"))?;
+                    let mime = detect_media_mime(&bytes).to_string();
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    ref_images.push((b64, mime));
+                }
+            }
+        }
+
+        let keys = self.saved_keys_map();
+        let lookup = |provider: &str, envs: &[&str]| -> Option<String> {
+            keys.get(provider)
+                .cloned()
+                .or_else(|| envs.iter().find_map(|e| std::env::var(e).ok()))
+                .filter(|k| !k.trim().is_empty())
+        };
+        let openai_key = lookup("openai", &["OPENAI_API_KEY"]).filter(|k| is_standard_openai_api_key(k));
+        let google_key = lookup("google", &["GOOGLE_API_KEY", "GEMINI_API_KEY"])
+            .or_else(|| lookup("gemini", &["GEMINI_API_KEY"]));
+        let openrouter_key = lookup("openrouter", &["OPENROUTER_API_KEY"]);
+        let xai_key = lookup("xai", &["XAI_API_KEY"]);
+
+        let pick_default_provider = || -> (&str, Option<String>) {
+            if let Some(k) = openai_key.clone() {
+                ("openai", Some(k))
+            } else if let Some(k) = google_key.clone() {
+                ("google", Some(k))
+            } else if let Some(k) = openrouter_key.clone() {
+                ("openrouter", Some(k))
+            } else if let Some(k) = xai_key.clone() {
+                ("xai", Some(k))
+            } else {
+                ("pollinations", None)
+            }
+        };
+        let (provider, api_key, matched_requested): (&str, Option<String>, bool) =
+            match requested_provider.as_deref() {
+                Some("openai") if openai_key.is_some() => ("openai", openai_key.clone(), true),
+                Some("google") | Some("gemini") if google_key.is_some() => {
+                    ("google", google_key.clone(), true)
+                }
+                Some("openrouter") if openrouter_key.is_some() => {
+                    ("openrouter", openrouter_key.clone(), true)
+                }
+                Some("xai") if xai_key.is_some() => ("xai", xai_key.clone(), true),
+                Some("pollinations") | Some("free") => ("pollinations", None, true),
+                _ => {
+                    let (p, k) = pick_default_provider();
+                    (p, k, requested_provider.is_none())
+                }
+            };
+        let requested_model = if matched_requested {
+            requested_model
+        } else {
+            None
+        };
+
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(90))
+            .build()
+            .map_err(|e| e.to_string())?;
+
+        let (model_label, raw_images): (String, Vec<Vec<u8>>) = match provider {
+            "openai" => {
+                let api_key = api_key.ok_or_else(|| {
+                    "Chave de API padrao da OpenAI (sk-...) nao configurada para geracao de imagem.".to_string()
+                })?;
+                let candidates: Vec<&str> = match requested_model.as_deref() {
+                    Some(m) => vec![m],
+                    None => vec!["gpt-image-1", "dall-e-3"],
+                };
+                let mut last_err = String::new();
+                let mut found: Option<(String, Vec<Vec<u8>>)> = None;
+                for model in candidates {
+                    let req_n = if model == "dall-e-3" { 1 } else { count };
+                    let mut payload = json!({
+                        "model": model,
+                        "prompt": prompt,
+                        "n": req_n,
+                        "size": if model == "dall-e-3" && size == "1536x1024" {
+                            "1792x1024"
+                        } else if model == "dall-e-3" && size == "1024x1536" {
+                            "1024x1792"
+                        } else {
+                            size
+                        },
+                    });
+                    if model == "dall-e-3" {
+                        payload["response_format"] = json!("b64_json");
+                    }
+                    let resp = client
+                        .post("https://api.openai.com/v1/images/generations")
+                        .bearer_auth(&api_key)
+                        .json(&payload)
+                        .send()
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let status = resp.status();
+                    let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+                    if !status.is_success() {
+                        last_err = format!("OpenAI images ({model}) HTTP {status}: {val}");
+                        continue;
+                    }
+                    let mut decoded = Vec::new();
+                    if let Some(arr) = val.get("data").and_then(Value::as_array) {
+                        for item in arr {
+                            if let Some(b64) = item.get("b64_json").and_then(Value::as_str) {
+                                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                                    decoded.push(bytes);
+                                }
+                            } else if let Some(url) = item.get("url").and_then(Value::as_str) {
+                                if let Ok(r) = client.get(url).send().await {
+                                    if let Ok(bytes) = r.bytes().await {
+                                        decoded.push(bytes.to_vec());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !decoded.is_empty() {
+                        found = Some((format!("openai/{model}"), decoded));
+                        break;
+                    }
+                    last_err = format!("OpenAI ({model}) returned no images");
+                }
+                found.ok_or(last_err)?
+            }
+            "google" => {
+                let api_key = api_key.ok_or_else(|| {
+                    "Chave Google/Gemini nao configurada para geracao de imagem.".to_string()
+                })?;
+                let candidates: Vec<&str> = match requested_model.as_deref() {
+                    Some(m) => vec![m],
+                    None => vec!["gemini-2.5-flash-image", "gemini-2.0-flash-preview-image-generation"],
+                };
+                let mut last_err = String::new();
+                let mut found: Option<(String, Vec<Vec<u8>>)> = None;
+                for model in candidates {
+                    let url = format!(
+                        "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                    );
+                    let mut parts = vec![json!({ "text": prompt })];
+                    for (b64, mime) in &ref_images {
+                        parts.push(json!({ "inlineData": { "mimeType": mime, "data": b64 } }));
+                    }
+                    let mut gen_cfg = json!({ "responseModalities": ["IMAGE", "TEXT"] });
+                    if let Some(a) = aspect {
+                        gen_cfg["imageConfig"] = json!({ "aspectRatio": a });
+                    }
+                    let resp = client
+                        .post(&url)
+                        .query(&[("key", api_key.as_str())])
+                        .json(&json!({
+                            "contents": [{ "parts": parts }],
+                            "generationConfig": gen_cfg,
+                        }))
+                        .send()
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let status = resp.status();
+                    let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+                    if !status.is_success() {
+                        last_err = format!("Google Gemini ({model}) HTTP {status}: {val}");
+                        continue;
+                    }
+                    let mut decoded = Vec::new();
+                    if let Some(cands) = val.get("candidates").and_then(Value::as_array) {
+                        for c in cands {
+                            if let Some(ps) = c.pointer("/content/parts").and_then(Value::as_array) {
+                                for part in ps {
+                                    if let Some(b64) = part.pointer("/inlineData/data").and_then(Value::as_str) {
+                                        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                                            decoded.push(bytes);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !decoded.is_empty() {
+                        found = Some((format!("google/{model}"), decoded));
+                        break;
+                    }
+                    last_err = format!("Google Gemini ({model}) returned no image data");
+                }
+                found.ok_or(last_err)?
+            }
+            "openrouter" => {
+                let api_key = api_key.ok_or_else(|| {
+                    "Chave OpenRouter nao configurada para geracao de imagem.".to_string()
+                })?;
+                let model = requested_model
+                    .as_deref()
+                    .unwrap_or("google/gemini-2.5-flash-image-preview");
+                let content_val = if ref_images.is_empty() {
+                    json!(prompt)
+                } else {
+                    let mut arr = vec![json!({ "type": "text", "text": prompt })];
+                    for (b64, mime) in &ref_images {
+                        arr.push(json!({
+                            "type": "image_url",
+                            "image_url": { "url": format!("data:{mime};base64,{b64}") }
+                        }));
+                    }
+                    Value::Array(arr)
+                };
+                let resp = client
+                    .post("https://openrouter.ai/api/v1/chat/completions")
+                    .bearer_auth(&api_key)
+                    .header("HTTP-Referer", "https://onethycode.local")
+                    .header("X-Title", "OnethyCode")
+                    .json(&json!({
+                        "model": model,
+                        "messages": [{ "role": "user", "content": content_val }],
+                        "modalities": ["image", "text"]
+                    }))
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let status = resp.status();
+                let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+                if !status.is_success() {
+                    return Err(format!("OpenRouter image API HTTP {status}: {val}"));
+                }
+                let mut decoded = Vec::new();
+                if let Some(imgs) = val.pointer("/choices/0/message/images").and_then(Value::as_array) {
+                    for img in imgs {
+                        if let Some(url) = img.pointer("/image_url/url").and_then(Value::as_str) {
+                            if let Some((_, b64)) = url.split_once(";base64,") {
+                                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                                    decoded.push(bytes);
+                                }
+                            } else if url.starts_with("http") {
+                                if let Ok(r) = client.get(url).send().await {
+                                    if let Ok(bytes) = r.bytes().await {
+                                        decoded.push(bytes.to_vec());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if decoded.is_empty() {
+                    return Err(format!("OpenRouter ({model}) returned no images"));
+                }
+                (format!("openrouter/{model}"), decoded)
+            }
+            "xai" => {
+                let api_key = api_key.ok_or_else(|| {
+                    "Chave xAI nao configurada para geracao de imagem.".to_string()
+                })?;
+                let model = requested_model.as_deref().unwrap_or("grok-2-image");
+                let resp = client
+                    .post("https://api.x.ai/v1/images/generations")
+                    .bearer_auth(&api_key)
+                    .json(&json!({
+                        "model": model,
+                        "prompt": prompt,
+                        "n": count,
+                        "response_format": "b64_json"
+                    }))
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let status = resp.status();
+                let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+                if !status.is_success() {
+                    return Err(format!("xAI images API HTTP {status}: {val}"));
+                }
+                let mut decoded = Vec::new();
+                if let Some(arr) = val.get("data").and_then(Value::as_array) {
+                    for item in arr {
+                        if let Some(b64) = item.get("b64_json").and_then(Value::as_str) {
+                            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                                decoded.push(bytes);
+                            }
+                        }
+                    }
+                }
+                if decoded.is_empty() {
+                    return Err(format!("xAI ({model}) returned no images"));
+                }
+                (format!("xai/{model}"), decoded)
+            }
+            _ => {
+                // Free zero-key fallback via Pollinations so image generation works out of the box even with OAuth/Copilot-only setups.
+                let trimmed_prompt: String = prompt.chars().take(480).collect();
+                let encoded = percent_encode_uri(&trimmed_prompt);
+                let mut decoded = Vec::new();
+                for idx in 0..count {
+                    // Pollinations requires a small 32-bit integer seed (64-bit timestamps return HTTP 400).
+                    let seed = ((now_ms() as u64 % 899_999) + 100_000 + idx as u64) as u32;
+                    let candidate_urls = [
+                        format!(
+                            "https://image.pollinations.ai/prompt/{encoded}?width={width}&height={height}&nologo=true&seed={seed}"
+                        ),
+                        format!(
+                            "https://image.pollinations.ai/prompt/{encoded}?width=768&height=768&nologo=true&seed={}",
+                            seed.wrapping_add(7)
+                        ),
+                    ];
+                    let mut fetched: Option<Vec<u8>> = None;
+                    let mut last_err = String::new();
+                    for (attempt, url) in candidate_urls.iter().enumerate() {
+                        if attempt > 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                        }
+                        match client
+                            .get(url)
+                            .header("User-Agent", "OnethyCode/0.2")
+                            .send()
+                            .await
+                        {
+                            Ok(resp) if resp.status().is_success() => {
+                                let bytes = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+                                let ct_ok = bytes.starts_with(b"\x89PNG")
+                                    || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+                                    || bytes.starts_with(b"RIFF")
+                                    || bytes.starts_with(b"GIF8");
+                                if bytes.len() >= 128 && ct_ok {
+                                    fetched = Some(bytes);
+                                    break;
+                                }
+                                last_err = format!("resposta invalida ({} bytes)", bytes.len());
+                            }
+                            Ok(resp) => {
+                                last_err = format!("HTTP {}", resp.status());
+                            }
+                            Err(e) => {
+                                last_err = e.to_string();
+                            }
+                        }
+                    }
+                    let bytes = fetched.ok_or_else(|| {
+                        format!(
+                            "Falha na geracao gratuita ({last_err}). Voce tambem pode conectar uma chave OpenAI (sk-...), Google Gemini, OpenRouter ou xAI em Configuracoes -> Provedores."
+                        )
+                    })?;
+                    decoded.push(bytes);
+                }
+                ("pollinations/image".to_string(), decoded)
+            }
+        };
+
+        let output_target = args
+            .get("outputPath")
+            .or_else(|| args.get("output_path"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|p| match cwd {
+                Some(base) if !Path::new(p).is_absolute() => base.join(p),
+                _ => PathBuf::from(p),
+            });
+
+        let total = raw_images.len();
+        let mut saved_paths: Vec<String> = Vec::new();
+        let mut images_out: Vec<Value> = Vec::new();
+
+        for (idx, bytes) in raw_images.into_iter().enumerate() {
+            let mime = detect_media_mime(&bytes);
+            let ext = extension_for_image_mime(mime);
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            let uri = match save_media_blob(&bytes) {
+                Ok(hash) => format!("media:{hash}"),
+                Err(_) => format!("data:{mime};base64,{b64}"),
+            };
+            let mut saved_path: Option<String> = None;
+            if let Some(ref base_out) = output_target {
+                let target_file = build_image_save_path(base_out, idx, total, ext);
+                if let Some(parent) = target_file.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                std::fs::write(&target_file, &bytes).map_err(|e| e.to_string())?;
+                let display_path = target_file.to_string_lossy().replace('\\', "/");
+                saved_paths.push(display_path.clone());
+                saved_path = Some(display_path);
+            }
+            let display_name = saved_path
+                .as_deref()
+                .and_then(|p| Path::new(p).file_name().and_then(|n| n.to_str()))
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("generated-{}.{ext}", idx + 1));
+
+            let mut rec = json!({
+                "type": "image",
+                "name": display_name,
+                "mime": mime,
+                "mimeType": mime,
+                "uri": uri,
+                "data": b64,
+                "base64": b64,
+            });
+            if let Some(sp) = saved_path {
+                rec["savedPath"] = json!(sp);
+            }
+            images_out.push(rec);
+        }
+
+        let summary = if saved_paths.is_empty() {
+            format!("Generated {total} image(s) with {model_label}.")
+        } else {
+            format!(
+                "Generated {total} image(s) with {model_label} and saved to {}.",
+                saved_paths.join(", ")
+            )
+        };
+
+        Ok(json!({
+            "model": model_label,
+            "count": total,
+            "summary": summary,
+            "savedPaths": saved_paths,
+            "images": images_out,
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3957,5 +6433,40 @@ mod tests {
         assert_eq!(entries[1]["type"], "directory");
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn builds_unified_diffs_and_hashes_media() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(detect_media_mime(b"\x89PNG\r\n\x1a\n1234"), "image/png");
+        assert_eq!(detect_media_mime(&[0xFF, 0xD8, 0xFF, 0xE0]), "image/jpeg");
+
+        let added = crate::git::build_unified_file_diff("src/hello.txt", None, Some("one\ntwo\n"))
+            .expect("added diff");
+        assert_eq!(added.status, "added");
+        assert_eq!(added.additions, 2);
+        assert_eq!(added.deletions, 0);
+        assert!(added.patch.contains("+one\n+two\n"));
+
+        let modified = crate::git::build_unified_file_diff(
+            "src/hello.txt",
+            Some("one\ntwo\nthree\n"),
+            Some("one\nTWO\nthree\nfour\n"),
+        )
+        .expect("modified diff");
+        assert_eq!(modified.status, "modified");
+        assert_eq!(modified.additions, 2);
+        assert_eq!(modified.deletions, 1);
+        assert!(modified.patch.contains("-two\n+TWO\n"));
+
+        let deleted =
+            crate::git::build_unified_file_diff("src/old.txt", Some("bye\n"), None).expect("deleted diff");
+        assert_eq!(deleted.status, "deleted");
+        assert_eq!(deleted.additions, 0);
+        assert_eq!(deleted.deletions, 1);
+        assert!(deleted.patch.contains("-bye\n"));
     }
 }

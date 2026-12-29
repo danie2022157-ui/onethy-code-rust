@@ -29,12 +29,15 @@ pub struct LoadedProviderRecord {
     pub env_vars: Vec<String>,
     pub models: Vec<ModelInfoV2>,
     pub routes: HashMap<String, ModelRoute>,
+    /// True for user-defined (custom/personalized) providers saved from the UI.
+    pub custom: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct ModelsCatalog {
     pub source_path: Option<PathBuf>,
     pub providers: BTreeMap<String, LoadedProviderRecord>,
+    pub copilot_synced: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -151,7 +154,11 @@ impl ModelsCatalog {
         for (provider_id, raw_prov) in parsed {
             if matches!(
                 provider_id.as_str(),
-                "azure-cognitive-services" | "google-vertex-anthropic"
+                "azure-cognitive-services"
+                    | "google-vertex-anthropic"
+                    | "nvidia"
+                    | "opencode"
+                    | "opencode-go"
             ) {
                 continue;
             }
@@ -190,12 +197,7 @@ impl ModelsCatalog {
 
                 let released = parse_release_ms(raw_model.release_date.as_deref());
                 let cost_tier = parse_cost_tier(raw_model.cost.as_ref());
-                let is_free = cost_tier.input == 0.0 && cost_tier.output == 0.0;
-                let default_api_key = if provider_id == "opencode" && is_free {
-                    Some("public".to_string())
-                } else {
-                    None
-                };
+                let default_api_key = None;
 
                 let modalities = raw_model.modalities.unwrap_or_default();
                 let caps = raw_model.capabilities.unwrap_or_default();
@@ -279,18 +281,14 @@ impl ModelsCatalog {
             if models.is_empty() {
                 continue;
             }
-            models.sort_by(|a, b| b.time.released.cmp(&a.time.released).then_with(|| a.id.cmp(&b.id)));
+            models.sort_by(compare_models_organized);
 
             let info = ProviderInfoV2 {
                 id: provider_id.clone(),
                 canonical: None,
                 integration_id: Some(provider_id.clone()),
                 name: provider_name,
-                activation: if provider_id == "opencode" {
-                    "enabled".to_string()
-                } else {
-                    "auto".to_string()
-                },
+                activation: "auto".to_string(),
                 package: default_pkg,
                 compatibility: None,
                 settings: json!({}),
@@ -305,6 +303,7 @@ impl ModelsCatalog {
                     env_vars,
                     models,
                     routes,
+                    custom: false,
                 },
             );
         }
@@ -312,29 +311,12 @@ impl ModelsCatalog {
         Self {
             source_path: None,
             providers,
+            copilot_synced: false,
         }
     }
 
     pub fn builtin_fallback() -> Self {
         let fallback = json!({
-            "opencode": {
-                "name": "OpenCode",
-                "env": ["OPENCODE_API_KEY"],
-                "models": {
-                    "big-pickle": {
-                        "id": "big-pickle",
-                        "type": "chat",
-                        "name": "Big Pickle",
-                        "family": "big-pickle",
-                        "release_date": "2025-10-17",
-                        "modalities": { "input": ["text"], "output": ["text"] },
-                        "capabilities": { "tools": { "supported": true }, "temperature": true },
-                        "limit": { "context": 200000, "input": 160000, "output": 32000 },
-                        "cost": { "text": { "input": { "price": 0 }, "output": { "price": 0 } } },
-                        "api": { "chat-completions": { "base_url": "https://opencode.ai/inference/openai/v1", "compatibility": { "reasoning_field": "reasoning_content" } } }
-                    }
-                }
-            },
             "openai": {
                 "name": "OpenAI",
                 "env": ["OPENAI_API_KEY"],
@@ -411,7 +393,22 @@ impl ModelsCatalog {
         Self::from_json_str(&fallback.to_string()).unwrap_or(Self {
             source_path: None,
             providers: BTreeMap::new(),
+            copilot_synced: false,
         })
+    }
+
+    /// Replace all custom (user-defined) providers with the ones stored in config.
+    /// Builtin/catalog providers and locally discovered ones are preserved.
+    pub fn set_custom_providers(&mut self, providers: &serde_json::Map<String, Value>) {
+        self.providers.retain(|_, rec| !rec.custom);
+        for (id, value) in providers {
+            if value.is_null() {
+                continue;
+            }
+            if let Some(record) = custom_provider_record(id, value) {
+                self.providers.insert(id.clone(), record);
+            }
+        }
     }
 
     pub fn is_provider_connected(
@@ -426,10 +423,14 @@ impl ModelsCatalog {
         {
             return true;
         }
-        if provider_id == "opencode" {
-            return std::env::var("OPENCODE_DISABLE_FREE_MODELS")
-                .map(|v| v != "1" && !v.eq_ignore_ascii_case("true"))
-                .unwrap_or(true);
+        // Custom providers configured by the user are always available, even
+        // when they do not require an API key (e.g. local OpenAI-compatible servers).
+        if self
+            .providers
+            .get(provider_id)
+            .is_some_and(|rec| rec.custom)
+        {
+            return true;
         }
         if local_active.iter().any(|p| p == provider_id) {
             return true;
@@ -492,36 +493,47 @@ impl ModelsCatalog {
             if !self.is_provider_connected(provider_id, saved_keys, local_active) {
                 continue;
             }
-            let explicit_key = self.has_explicit_key(provider_id, saved_keys).is_some();
+            let openai_codex_only = provider_id.eq_ignore_ascii_case("openai")
+                && self
+                    .has_explicit_key(provider_id, saved_keys)
+                    .as_deref()
+                    .is_some_and(crate::is_jwt_token);
             for model in &rec.models {
+                if !model.enabled {
+                    continue;
+                }
                 if let Some(filter_type) = model_type {
                     if model.model_type.as_deref() != Some(filter_type) {
                         continue;
                     }
                 }
-                let mut item = model.clone();
-                if provider_id == "opencode" && !explicit_key {
-                    let is_free = item
-                        .cost
-                        .first()
-                        .is_some_and(|c| c.input == 0.0 && c.output == 0.0);
-                    item.enabled = is_free;
-                    if !item.enabled {
+                if openai_codex_only {
+                    let allowed = if model.model_type.as_deref() == Some("image") {
+                        crate::is_codex_compatible_image_model(&model.id)
+                    } else {
+                        crate::is_codex_compatible_model(&model.id)
+                    };
+                    if !allowed {
                         continue;
                     }
                 }
-                out.push(item);
+                out.push(model.clone());
             }
         }
-        out.sort_by(|a, b| {
-            let a_free = a.provider_id == "opencode" && a.id == "big-pickle";
-            let b_free = b.provider_id == "opencode" && b.id == "big-pickle";
-            b_free
-                .cmp(&a_free)
-                .then_with(|| b.time.released.cmp(&a.time.released))
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        out.sort_by(compare_models_organized);
         out
+    }
+
+    pub fn apply_copilot_models(
+        &mut self,
+        models: Vec<ModelInfoV2>,
+        routes: HashMap<String, ModelRoute>,
+    ) {
+        if let Some(rec) = self.providers.get_mut("github-copilot") {
+            rec.models = models;
+            rec.routes = routes;
+            self.copilot_synced = true;
+        }
     }
 
     pub fn default_model_v2(
@@ -529,12 +541,9 @@ impl ModelsCatalog {
         saved_keys: &HashMap<String, String>,
         local_active: &[String],
     ) -> Option<ModelInfoV2> {
-        let models = self.available_models(Some("chat"), saved_keys, local_active);
-        models
-            .iter()
-            .find(|m| m.provider_id == "opencode" && m.id == "big-pickle")
-            .cloned()
-            .or_else(|| models.into_iter().next())
+        self.available_models(Some("chat"), saved_keys, local_active)
+            .into_iter()
+            .next()
     }
 
     pub fn default_model_ref(
@@ -550,8 +559,8 @@ impl ModelsCatalog {
             };
         }
         ModelRef {
-            id: "big-pickle".to_string(),
-            provider_id: "opencode".to_string(),
+            id: String::new(),
+            provider_id: String::new(),
             variant: None,
         }
     }
@@ -560,7 +569,8 @@ impl ModelsCatalog {
         &self,
         credentials: &[CredentialEntry],
     ) -> Vec<IntegrationInfo> {
-        self.providers
+        let mut out: Vec<IntegrationInfo> = self
+            .providers
             .iter()
             .map(|(id, rec)| {
                 let mut methods = vec![json!({
@@ -575,7 +585,6 @@ impl ModelsCatalog {
                 }
                 let oauth_label = match id.as_str() {
                     "openrouter" => Some("OpenRouter OAuth"),
-                    "opencode" => Some("OpenCode Console"),
                     "github-copilot" => Some("GitHub Copilot"),
                     "openai" => Some("ChatGPT / OpenAI"),
                     "gitlab" => Some("GitLab OAuth"),
@@ -640,7 +649,63 @@ impl ModelsCatalog {
                     connections,
                 }
             })
-            .collect()
+            .collect();
+
+        // Saved credentials whose integration_id is not a builtin/custom provider
+        // (e.g. legacy or personal integrations) must still be visible and manageable.
+        let mut orphans: BTreeMap<String, Vec<&CredentialEntry>> = BTreeMap::new();
+        for cred in credentials {
+            if self.providers.contains_key(&cred.integration_id) {
+                continue;
+            }
+            orphans
+                .entry(cred.integration_id.clone())
+                .or_default()
+                .push(cred);
+        }
+        for (integration_id, creds) in orphans {
+            let name = creds
+                .iter()
+                .find_map(|c| {
+                    c.label
+                        .clone()
+                        .filter(|l| !l.trim().is_empty())
+                })
+                .unwrap_or_else(|| integration_id.clone());
+            let connections = creds
+                .iter()
+                .map(|c| {
+                    let is_oauth = c.value.get("method").and_then(Value::as_str) == Some("oauth")
+                        || c.value.get("type").and_then(Value::as_str) == Some("oauth");
+                    IntegrationConnectionInfo::Credential {
+                        id: c.id.clone(),
+                        label: c
+                            .label
+                            .clone()
+                            .filter(|l| !l.trim().is_empty())
+                            .unwrap_or_else(|| {
+                                if is_oauth {
+                                    "OAuth".to_string()
+                                } else {
+                                    "API Key".to_string()
+                                }
+                            }),
+                        method: if is_oauth { "oauth" } else { "key" }.to_string(),
+                    }
+                })
+                .collect();
+            out.push(IntegrationInfo {
+                id: integration_id,
+                name,
+                metadata: None,
+                methods: vec![json!({
+                    "type": "key",
+                    "label": "API Key"
+                })],
+                connections,
+            });
+        }
+        out
     }
 
     pub fn model_supports_tools(&self, provider_id: &str, model_id: &str) -> bool {
@@ -659,11 +724,44 @@ impl ModelsCatalog {
         if let Some(route) = rec.routes.get(model_id) {
             return Some(route.clone());
         }
-        rec.routes.values().next().map(|fallback| {
+        if let Some(fallback) = rec.routes.values().next() {
             let mut cloned = fallback.clone();
             cloned.model_id = model_id.to_string();
-            cloned
-        })
+            return Some(cloned);
+        }
+        if rec.custom {
+            let raw_base = rec
+                .info
+                .settings
+                .get("baseURL")
+                .or_else(|| rec.info.settings.get("base_url"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let base_url = normalize_provider_base_url(raw_base);
+            if !base_url.is_empty() {
+                let kind = custom_package_kind(&rec.info.package);
+                let default_api_key = rec
+                    .info
+                    .settings
+                    .get("apiKey")
+                    .or_else(|| rec.info.settings.get("api_key"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                return Some(ModelRoute {
+                    provider_id: provider_id.to_string(),
+                    model_id: model_id.to_string(),
+                    kind,
+                    base_url,
+                    env_vars: Vec::new(),
+                    default_api_key,
+                    reasoning_field: None,
+                    supports_reasoning: false,
+                });
+            }
+        }
+        None
     }
 
     pub fn to_provider_config(&self, route: &ModelRoute, api_key: Option<String>) -> ProviderConfig {
@@ -766,6 +864,7 @@ pub async fn probe_local_providers() -> Vec<(String, LoadedProviderRecord)> {
                             env_vars: Vec::new(),
                             models: model_infos,
                             routes,
+                            custom: false,
                         },
                     ));
                 }
@@ -815,6 +914,7 @@ pub async fn probe_local_providers() -> Vec<(String, LoadedProviderRecord)> {
                             env_vars: Vec::new(),
                             models: model_infos,
                             routes,
+                            custom: false,
                         },
                     ));
                 }
@@ -858,6 +958,451 @@ fn local_model_info(provider_id: &str, name: &str) -> ModelInfoV2 {
             output: Some(16_384),
         },
     }
+}
+
+/// Matches legacy `normalizeProviderBaseURL` in `packages/client/src/custom-provider.ts`.
+pub fn normalize_provider_base_url(base_url: &str) -> String {
+    let mut normalized = base_url
+        .replace(['\r', '\n', '\t'], "")
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    if normalized.is_empty() {
+        return String::new();
+    }
+    let lower = normalized.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        let is_local = lower.starts_with("localhost")
+            || lower.starts_with("127.0.0.1")
+            || lower.starts_with("0.0.0.0")
+            || lower.starts_with("[::1]");
+        normalized = if is_local {
+            format!("http://{normalized}")
+        } else {
+            format!("https://{normalized}")
+        };
+    }
+    let lower_full = normalized.to_ascii_lowercase();
+    for suffix in [
+        "/chat/completions",
+        "/completions",
+        "/responses",
+        "/messages",
+        "/models",
+    ] {
+        if lower_full.ends_with(suffix) {
+            normalized.truncate(normalized.len() - suffix.len());
+            break;
+        }
+    }
+    normalized.trim_end_matches('/').to_string()
+}
+
+fn custom_package_kind(package: &str) -> ProviderKind {
+    let pkg_lower = package.to_ascii_lowercase();
+    if pkg_lower.contains("anthropic") {
+        ProviderKind::Anthropic
+    } else if pkg_lower.contains("google") || pkg_lower.contains("gemini") {
+        ProviderKind::Gemini
+    } else if pkg_lower.contains("responses") {
+        ProviderKind::OpenAiResponses
+    } else {
+        ProviderKind::OpenAiCompatible
+    }
+}
+
+/// Parses GitHub Copilot `/models` JSON following legacy `packages/core/src/github-copilot/models.ts`.
+pub fn parse_copilot_models_json(
+    raw: &str,
+    base_url: &str,
+) -> Result<(Vec<ModelInfoV2>, HashMap<String, ModelRoute>), serde_json::Error> {
+    let root: Value = serde_json::from_str(raw)?;
+    let items = root
+        .get("data")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let base = base_url.trim_end_matches('/');
+    let any_picker_enabled = items.iter().any(|it| {
+        it.pointer("/policy/state").and_then(Value::as_str) != Some("disabled")
+            && it.get("model_picker_enabled").and_then(Value::as_bool) == Some(true)
+    });
+    let any_policy_enabled = items.iter().any(|it| {
+        it.pointer("/policy/state").and_then(Value::as_str) == Some("enabled")
+    });
+    let mut models = Vec::new();
+    let mut routes = HashMap::new();
+
+    for item in items {
+        if item.pointer("/policy/state").and_then(Value::as_str) == Some("disabled") {
+            continue;
+        }
+        let Some(id) = item.get("id").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if id.is_empty() {
+            continue;
+        }
+        let Some(max_output) = item
+            .pointer("/capabilities/limits/max_output_tokens")
+            .and_then(Value::as_u64)
+        else {
+            continue;
+        };
+        let Some(max_prompt) = item
+            .pointer("/capabilities/limits/max_prompt_tokens")
+            .and_then(Value::as_u64)
+        else {
+            continue;
+        };
+        let Some(tool_calls) = item
+            .pointer("/capabilities/supports/tool_calls")
+            .and_then(Value::as_bool)
+        else {
+            continue;
+        };
+        let endpoints: Vec<&str> = item
+            .get("supported_endpoints")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let use_messages = endpoints.contains(&"/v1/messages");
+        let use_responses = !use_messages && endpoints.contains(&"/responses");
+        let (kind, route_base, pkg) = if use_messages {
+            (
+                ProviderKind::Anthropic,
+                format!("{base}/v1"),
+                "@opencode/ai/providers/anthropic".to_string(),
+            )
+        } else if use_responses {
+            (
+                ProviderKind::OpenAiResponses,
+                base.to_string(),
+                "@ai-sdk/github-copilot".to_string(),
+            )
+        } else {
+            (
+                ProviderKind::OpenAiCompatible,
+                base.to_string(),
+                "@ai-sdk/github-copilot".to_string(),
+            )
+        };
+
+        let vision = item
+            .pointer("/capabilities/supports/vision")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || item
+                .pointer("/capabilities/limits/vision/supported_media_types")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .any(|m| m.starts_with("image/"))
+                });
+        let mut input_modalities = vec!["text".to_string()];
+        if vision {
+            input_modalities.push("image".to_string());
+        }
+
+        let efforts: Vec<String> = item
+            .pointer("/capabilities/supports/reasoning_effort")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let max_thinking_budget = item
+            .pointer("/capabilities/supports/max_thinking_budget")
+            .and_then(Value::as_u64);
+        let variants: Vec<ModelVariant> = if !efforts.is_empty() {
+            efforts
+                .into_iter()
+                .map(|eff| ModelVariant {
+                    settings: Some(json!({ "effort": eff })),
+                    id: eff,
+                    headers: None,
+                    body: None,
+                })
+                .collect()
+        } else if max_thinking_budget.is_some() {
+            vec!["high", "max"]
+                .into_iter()
+                .map(|eff| ModelVariant {
+                    settings: Some(json!({ "effort": eff })),
+                    id: eff.to_string(),
+                    headers: None,
+                    body: None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let supports_reasoning = !variants.is_empty();
+
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id)
+            .to_string();
+        let family = item
+            .pointer("/capabilities/family")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        // GitHub Copilot returns `model_picker_enabled: false` for every model on some
+        // individual/free accounts (API 2026-08-01). Models without an explicit `policy`
+        // object are unrestricted base models; only `disabled` / `unconfigured` policies
+        // block usage (already filtered above, but respected here as well).
+        let policy_state = item.pointer("/policy/state").and_then(Value::as_str);
+        let policy_allows = !matches!(policy_state, Some("disabled" | "unconfigured"));
+        let enabled = if any_picker_enabled {
+            item.get("model_picker_enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+                && policy_allows
+        } else if any_policy_enabled {
+            policy_allows
+                && !id.contains("search")
+                && !id.contains("embedding")
+                && !id.starts_with("copilot-")
+        } else {
+            policy_allows
+        };
+        let context = item
+            .pointer("/capabilities/limits/max_context_window_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(max_prompt);
+        let released = item
+            .get("version")
+            .and_then(Value::as_str)
+            .and_then(|v| v.strip_prefix(&format!("{id}-")).or(Some(v)))
+            .map(|d| parse_release_ms(Some(d)))
+            .unwrap_or(0);
+
+        models.push(ModelInfoV2 {
+            id: id.to_string(),
+            model_id: id.to_string(),
+            provider_id: "github-copilot".to_string(),
+            canonical: None,
+            model_type: Some("chat".to_string()),
+            family,
+            name,
+            compatibility: None,
+            package: Some(pkg),
+            settings: json!({}),
+            headers: BTreeMap::new(),
+            body: json!({}),
+            capabilities: ModelCapabilities {
+                tools: tool_calls,
+                input: input_modalities,
+                output: vec!["text".to_string()],
+                temperature: Some(true),
+            },
+            variants,
+            time: ModelTime { released },
+            cost: vec![ModelCostTier::default()],
+            status: "active".to_string(),
+            enabled,
+            limit: ModelLimit {
+                context,
+                input: Some(max_prompt),
+                output: Some(max_output),
+            },
+        });
+        routes.insert(
+            id.to_string(),
+            ModelRoute {
+                provider_id: "github-copilot".to_string(),
+                model_id: id.to_string(),
+                kind,
+                base_url: route_base,
+                env_vars: vec!["GITHUB_TOKEN".to_string()],
+                default_api_key: None,
+                reasoning_field: None,
+                supports_reasoning,
+            },
+        );
+    }
+
+    models.sort_by(compare_models_organized);
+    Ok((models, routes))
+}
+
+pub async fn fetch_copilot_models(
+    base_url: &str,
+    token: &str,
+) -> Option<(Vec<ModelInfoV2>, HashMap<String, ModelRoute>)> {
+    let client = reqwest::Client::builder()
+        .http1_only()
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .ok()?;
+    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    let resp = client
+        .get(&url)
+        .bearer_auth(token.trim())
+        .header("X-GitHub-Api-Version", "2026-08-01")
+        .header("User-Agent", "opencode/latest/1.4.0/desktop")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let text = resp.text().await.ok()?;
+    let (models, routes) = parse_copilot_models_json(&text, base_url).ok()?;
+    if models.is_empty() {
+        return None;
+    }
+    Some((models, routes))
+}
+
+fn custom_provider_record(id: &str, value: &Value) -> Option<LoadedProviderRecord> {
+    let obj = value.as_object()?;
+    let name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(id)
+        .to_string();
+    let package = obj
+        .get("package")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("@opencode/ai/providers/openai-compatible")
+        .to_string();
+    let mut settings = obj
+        .get("settings")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let raw_base_url = settings
+        .get("baseURL")
+        .or_else(|| settings.get("base_url"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let base_url = normalize_provider_base_url(raw_base_url);
+    if !base_url.is_empty() {
+        if let Some(s_obj) = settings.as_object_mut() {
+            s_obj.insert("baseURL".to_string(), json!(base_url));
+        }
+    }
+    let default_api_key = settings
+        .get("apiKey")
+        .or_else(|| settings.get("api_key"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let kind = custom_package_kind(&package);
+
+    let raw_models = obj
+        .get("models")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut models = Vec::new();
+    let mut routes = HashMap::new();
+    let released = chrono::Utc::now().timestamp_millis();
+    for (model_id, raw_model) in raw_models {
+        let model_name = raw_model
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&model_id)
+            .to_string();
+        let raw_type = raw_model
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("chat")
+            .trim()
+            .to_ascii_lowercase();
+        let model_type = match raw_type.as_str() {
+            "image" | "images" => "image",
+            "decision" => "decision",
+            "chat" | "text" | "language" | "llm" | "completion" | "completions" => "chat",
+            _ => "chat",
+        }
+        .to_string();
+        let is_image = model_type == "image";
+        models.push(ModelInfoV2 {
+            id: model_id.clone(),
+            model_id: model_id.clone(),
+            provider_id: id.to_string(),
+            canonical: None,
+            model_type: Some(model_type),
+            family: None,
+            name: model_name,
+            compatibility: None,
+            package: Some(package.clone()),
+            settings: json!({}),
+            headers: BTreeMap::new(),
+            body: json!({}),
+            capabilities: ModelCapabilities {
+                tools: !is_image,
+                input: vec!["text".to_string()],
+                output: if is_image {
+                    vec!["image".to_string()]
+                } else {
+                    vec!["text".to_string()]
+                },
+                temperature: Some(true),
+            },
+            variants: Vec::new(),
+            time: ModelTime { released },
+            cost: vec![ModelCostTier::default()],
+            status: "active".to_string(),
+            enabled: true,
+            limit: ModelLimit {
+                context: 128_000,
+                input: None,
+                output: Some(16_384),
+            },
+        });
+        if !base_url.is_empty() {
+            routes.insert(
+                model_id.clone(),
+                ModelRoute {
+                    provider_id: id.to_string(),
+                    model_id,
+                    kind,
+                    base_url: base_url.clone(),
+                    env_vars: Vec::new(),
+                    default_api_key: default_api_key.clone(),
+                    reasoning_field: None,
+                    supports_reasoning: false,
+                },
+            );
+        }
+    }
+
+    Some(LoadedProviderRecord {
+        info: ProviderInfoV2 {
+            id: id.to_string(),
+            canonical: None,
+            integration_id: Some(id.to_string()),
+            name,
+            activation: "enabled".to_string(),
+            package,
+            compatibility: None,
+            settings,
+            headers: BTreeMap::new(),
+            body: obj.get("body").cloned().unwrap_or_else(|| json!({})),
+        },
+        env_vars: Vec::new(),
+        models,
+        routes,
+        custom: true,
+    })
 }
 
 fn candidate_catalog_paths() -> Vec<PathBuf> {
@@ -989,6 +1534,78 @@ fn resolve_api_route(
     }
 }
 
+fn is_dated_snapshot_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.len() < 11 {
+        return false;
+    }
+    let tail = &bytes[bytes.len() - 11..];
+    tail[0] == b'-'
+        && tail[1..5].iter().all(u8::is_ascii_digit)
+        && tail[5] == b'-'
+        && tail[6..8].iter().all(u8::is_ascii_digit)
+        && tail[8] == b'-'
+        && tail[9..11].iter().all(u8::is_ascii_digit)
+}
+
+fn model_generation_score(id: &str) -> i32 {
+    let l = id.to_ascii_lowercase();
+    if l.starts_with("gpt-6.3") {
+        960
+    } else if l.starts_with("gpt-6.2") {
+        950
+    } else if l.starts_with("gpt-6.1") {
+        940
+    } else if l.starts_with("gpt-6") {
+        930
+    } else if l.starts_with("gpt-5.6") {
+        910
+    } else if l.starts_with("gpt-5.5") {
+        900
+    } else if l.starts_with("gpt-5") {
+        885
+    } else if l.contains("claude-opus-4.6") || l.contains("claude-4.6-opus") {
+        955
+    } else if l.contains("claude-sonnet-4.6") || l.contains("claude-4.6-sonnet") {
+        945
+    } else if l.contains("claude-opus-4.5") || l.contains("claude-4.5-opus") {
+        935
+    } else if l.contains("claude-sonnet-4.5") || l.contains("claude-4.5-sonnet") {
+        925
+    } else if l.contains("claude-opus-4") || l.contains("claude-sonnet-4") {
+        905
+    } else if l.contains("claude-haiku-4.5") || l.contains("claude-4.5-haiku") {
+        875
+    } else if l.starts_with("gemini-3") {
+        945
+    } else if l.starts_with("gemini-2.5-pro") {
+        920
+    } else if l.starts_with("gemini-2.5-flash") {
+        880
+    } else if l.starts_with("o3") || l.starts_with("o4") {
+        895
+    } else if l.contains("deepseek-r1") || l.contains("deepseek-v3") || l.contains("qwen3") {
+        865
+    } else if l.starts_with("gpt-4.1") || l.starts_with("gpt-4o") {
+        820
+    } else {
+        750
+    }
+}
+
+fn compare_models_organized(a: &ModelInfoV2, b: &ModelInfoV2) -> std::cmp::Ordering {
+    let a_snap = is_dated_snapshot_id(&a.id);
+    let b_snap = is_dated_snapshot_id(&b.id);
+    a_snap
+        .cmp(&b_snap)
+        .then_with(|| model_generation_score(&b.id).cmp(&model_generation_score(&a.id)))
+        .then_with(|| b.variants.is_empty().cmp(&a.variants.is_empty()).reverse())
+        .then_with(|| b.limit.context.cmp(&a.limit.context))
+        .then_with(|| b.time.released.cmp(&a.time.released))
+        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        .then_with(|| a.id.cmp(&b.id))
+}
+
 fn parse_release_ms(date: Option<&str>) -> i64 {
     let Some(raw) = date else {
         return 1_750_000_000_000;
@@ -1066,23 +1683,289 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fallback_catalog_enables_opencode_big_pickle_free() {
+    fn fallback_catalog_excludes_opencode_and_big_pickle() {
         let catalog = ModelsCatalog::builtin_fallback();
         let saved = HashMap::new();
         let providers = catalog.available_providers(&saved, &[]);
-        assert!(providers.iter().any(|p| p.id == "opencode"));
+        assert!(!providers.iter().any(|p| p.id == "opencode"));
 
         let models = catalog.available_models(Some("chat"), &saved, &[]);
-        let bp = models
-            .iter()
-            .find(|m| m.provider_id == "opencode" && m.id == "big-pickle")
-            .expect("big-pickle must be enabled by default");
-        assert_eq!(bp.limit.context, 200_000);
-        assert_eq!(bp.cost[0].input, 0.0);
+        assert!(!models.iter().any(|m| m.provider_id == "opencode"));
+        assert!(!models.iter().any(|m| m.id == "big-pickle"));
+        assert!(catalog.resolve_route("opencode", "big-pickle").is_none());
+    }
 
-        let route = catalog.resolve_route("opencode", "big-pickle").unwrap();
-        assert_eq!(route.default_api_key.as_deref(), Some("public"));
-        assert_eq!(route.base_url, "https://opencode.ai/inference/openai/v1");
+    #[test]
+    fn custom_providers_are_registered_with_routes_and_connections() {
+        let mut catalog = ModelsCatalog::builtin_fallback();
+        let mut custom = serde_json::Map::new();
+        custom.insert(
+            "meu-provedor".to_string(),
+            json!({
+                "name": "Meu Provedor",
+                "package": "@opencode/ai/providers/openai-compatible",
+                "settings": { "baseURL": "https://api.example.com/v1" },
+                "models": {
+                    "modelo-1": { "name": "Modelo 1", "type": "chat" },
+                    "llama-3.3-custom": { "name": "Llama custom", "type": "text" },
+                    "vision-custom": { "name": "Vision custom", "type": "images" }
+                }
+            }),
+        );
+        catalog.set_custom_providers(&custom);
+
+        let saved = HashMap::new();
+        let providers = catalog.available_providers(&saved, &[]);
+        assert!(providers.iter().any(|p| p.id == "meu-provedor"));
+
+        let models = catalog.available_models(Some("chat"), &saved, &[]);
+        assert!(models
+            .iter()
+            .any(|m| m.provider_id == "meu-provedor" && m.id == "modelo-1"));
+        assert!(models
+            .iter()
+            .any(|m| m.provider_id == "meu-provedor" && m.id == "llama-3.3-custom"));
+        assert!(!models
+            .iter()
+            .any(|m| m.provider_id == "meu-provedor" && m.id == "vision-custom"));
+        assert_eq!(
+            catalog
+                .available_models(Some("image"), &saved, &[])
+                .iter()
+                .find(|m| m.provider_id == "meu-provedor" && m.id == "vision-custom")
+                .and_then(|m| m.model_type.as_deref()),
+            Some("image")
+        );
+
+        let route = catalog.resolve_route("meu-provedor", "modelo-1").unwrap();
+        assert_eq!(route.base_url, "https://api.example.com/v1");
+        assert_eq!(route.kind, ProviderKind::OpenAiCompatible);
+
+        let entries = catalog.list_integrations(&[]);
+        assert!(entries.iter().any(|i| i.id == "meu-provedor"));
+
+        catalog.set_custom_providers(&serde_json::Map::new());
+        assert!(!catalog
+            .available_providers(&saved, &[])
+            .iter()
+            .any(|p| p.id == "meu-provedor"));
+    }
+
+    #[test]
+    fn custom_provider_normalizes_url_inline_key_and_empty_models_route() {
+        assert_eq!(
+            normalize_provider_base_url("  https://api.example.com/v1/chat/completions/  "),
+            "https://api.example.com/v1"
+        );
+        assert_eq!(
+            normalize_provider_base_url("localhost:11434/v1/models"),
+            "http://localhost:11434/v1"
+        );
+        assert_eq!(
+            normalize_provider_base_url("proxy.internal/openai/"),
+            "https://proxy.internal/openai"
+        );
+
+        let mut catalog = ModelsCatalog::builtin_fallback();
+        let mut custom = serde_json::Map::new();
+        custom.insert(
+            "meu-proxy".to_string(),
+            json!({
+                "name": "Meu Proxy",
+                "package": "@opencode/ai/providers/openai-compatible",
+                "settings": {
+                    "baseURL": "https://proxy.example.com/v1/chat/completions",
+                    "apiKey": "sk-inline-test"
+                }
+            }),
+        );
+        catalog.set_custom_providers(&custom);
+
+        let route = catalog.resolve_route("meu-proxy", "custom-model").unwrap();
+        assert_eq!(route.base_url, "https://proxy.example.com/v1");
+        assert_eq!(route.default_api_key.as_deref(), Some("sk-inline-test"));
+        assert_eq!(route.kind, ProviderKind::OpenAiCompatible);
+    }
+
+    #[test]
+    fn openai_codex_jwt_filters_models_while_api_key_keeps_all() {
+        let catalog_json = json!({
+            "openai": {
+                "name": "OpenAI",
+                "env": ["OPENAI_API_KEY"],
+                "models": {
+                    "gpt-6-luna": { "id": "gpt-6-luna", "type": "chat", "name": "GPT-6 Luna" },
+                    "gpt-5.6-sol": { "id": "gpt-5.6-sol", "type": "chat", "name": "GPT-5.6 Sol" },
+                    "gpt-5.6": { "id": "gpt-5.6", "type": "chat", "name": "GPT-5.6" },
+                    "gpt-5.4-mini": { "id": "gpt-5.4-mini", "type": "chat", "name": "GPT-5.4 Mini" },
+                    "gpt-5.5-pro": { "id": "gpt-5.5-pro", "type": "chat", "name": "GPT-5.5 Pro" },
+                    "chat-latest": { "id": "chat-latest", "type": "chat", "name": "Chat Latest" },
+                    "omni-moderation-latest": { "id": "omni-moderation-latest", "type": "chat", "name": "Omni Mod" }
+                }
+            }
+        });
+        let catalog = ModelsCatalog::from_json_str(&catalog_json.to_string()).unwrap();
+
+        let mut jwt_keys = HashMap::new();
+        jwt_keys.insert("openai".to_string(), "eyJhbGciOiJSUzI1NiJ9.e30.sig".to_string());
+        let jwt_ids: Vec<String> = catalog
+            .available_models(Some("chat"), &jwt_keys, &[])
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert!(jwt_ids.contains(&"gpt-6-luna".to_string()));
+        assert!(jwt_ids.contains(&"gpt-5.6-sol".to_string()));
+        assert!(!jwt_ids.contains(&"gpt-5.6".to_string()));
+        assert!(!jwt_ids.contains(&"gpt-5.4-mini".to_string()));
+        assert!(!jwt_ids.contains(&"gpt-5.5-pro".to_string()));
+        assert!(!jwt_ids.contains(&"chat-latest".to_string()));
+        assert!(!jwt_ids.contains(&"omni-moderation-latest".to_string()));
+
+        let mut api_keys = HashMap::new();
+        api_keys.insert("openai".to_string(), "sk-proj-test".to_string());
+        let api_ids: Vec<String> = catalog
+            .available_models(Some("chat"), &api_keys, &[])
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert!(api_ids.contains(&"gpt-5.4-mini".to_string()));
+        assert!(api_ids.contains(&"omni-moderation-latest".to_string()));
+    }
+
+    #[test]
+    fn parses_copilot_models_endpoint_routing_and_usable_filter() {
+        let raw = json!({
+            "data": [
+                {
+                    "id": "claude-sonnet-4.5",
+                    "name": "Claude Sonnet 4.5",
+                    "version": "claude-sonnet-4.5-2026-01-01",
+                    "model_picker_enabled": true,
+                    "supported_endpoints": ["/v1/messages", "/chat/completions"],
+                    "capabilities": {
+                        "family": "claude",
+                        "limits": { "max_output_tokens": 16000, "max_prompt_tokens": 128000 },
+                        "supports": { "tool_calls": true, "vision": true, "max_thinking_budget": 16000 }
+                    }
+                },
+                {
+                    "id": "gpt-5.2-codex",
+                    "name": "GPT-5.2 Codex",
+                    "version": "gpt-5.2-codex-2026-02-01",
+                    "model_picker_enabled": true,
+                    "supported_endpoints": ["/responses"],
+                    "capabilities": {
+                        "family": "gpt",
+                        "limits": { "max_output_tokens": 32000, "max_prompt_tokens": 200000 },
+                        "supports": { "tool_calls": true, "reasoning_effort": ["low", "medium", "high"] }
+                    }
+                },
+                {
+                    "id": "disabled-model",
+                    "name": "Disabled",
+                    "version": "1",
+                    "model_picker_enabled": true,
+                    "policy": { "state": "disabled" },
+                    "capabilities": {
+                        "family": "other",
+                        "limits": { "max_output_tokens": 1000, "max_prompt_tokens": 8000 },
+                        "supports": { "tool_calls": true }
+                    }
+                }
+            ]
+        });
+        let (models, routes) =
+            parse_copilot_models_json(&raw.to_string(), "https://api.githubcopilot.com").unwrap();
+        assert_eq!(models.len(), 2);
+        assert!(!models.iter().any(|m| m.id == "disabled-model"));
+        assert_eq!(routes["claude-sonnet-4.5"].kind, ProviderKind::Anthropic);
+        assert_eq!(
+            routes["claude-sonnet-4.5"].base_url,
+            "https://api.githubcopilot.com/v1"
+        );
+        assert_eq!(routes["gpt-5.2-codex"].kind, ProviderKind::OpenAiResponses);
+        assert!(routes["gpt-5.2-codex"].supports_reasoning);
+
+        // When GitHub Copilot reports `model_picker_enabled: false` for all models,
+        // fall back to `policy.state == "enabled"` so active models still appear in chat.
+        let all_false_raw = json!({
+            "data": [
+                {
+                    "id": "gpt-6-luna",
+                    "name": "GPT-6 Luna",
+                    "version": "gpt-6-luna-2026-06-01",
+                    "model_picker_enabled": false,
+                    "policy": { "state": "enabled" },
+                    "supported_endpoints": ["/responses"],
+                    "capabilities": {
+                        "family": "gpt",
+                        "limits": { "max_output_tokens": 128000, "max_prompt_tokens": 872000 },
+                        "supports": { "tool_calls": true }
+                    }
+                },
+                {
+                    "id": "copilot-search-a",
+                    "name": "Search A",
+                    "version": "1",
+                    "model_picker_enabled": false,
+                    "supported_endpoints": ["/chat/completions"],
+                    "capabilities": {
+                        "family": "search",
+                        "limits": { "max_output_tokens": 16000, "max_prompt_tokens": 244000 },
+                        "supports": { "tool_calls": true }
+                    }
+                }
+            ]
+        });
+        let (fallback_models, _) =
+            parse_copilot_models_json(&all_false_raw.to_string(), "https://api.githubcopilot.com")
+                .unwrap();
+        let mut cp_cat = ModelsCatalog::from_json_str(&json!({
+            "github-copilot": { "name": "GitHub Copilot", "env": ["GITHUB_TOKEN"], "models": {} }
+        }).to_string()).unwrap();
+        cp_cat.providers.insert(
+            "github-copilot".to_string(),
+            LoadedProviderRecord {
+                info: ProviderInfoV2 {
+                    id: "github-copilot".to_string(),
+                    canonical: None,
+                    integration_id: Some("github-copilot".to_string()),
+                    name: "GitHub Copilot".to_string(),
+                    activation: "enabled".to_string(),
+                    package: "@ai-sdk/github-copilot".to_string(),
+                    compatibility: None,
+                    settings: json!({}),
+                    headers: BTreeMap::new(),
+                    body: json!({}),
+                },
+                env_vars: vec!["GITHUB_TOKEN".to_string()],
+                models: fallback_models,
+                routes: HashMap::new(),
+                custom: false,
+            },
+        );
+        let mut cp_keys = HashMap::new();
+        cp_keys.insert("github-copilot".to_string(), "ghu_test".to_string());
+        let visible: Vec<String> = cp_cat
+            .available_models(Some("chat"), &cp_keys, &[])
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(visible, vec!["gpt-6-luna".to_string()]);
+    }
+
+    #[test]
+    fn nvidia_is_excluded_from_catalog() {
+        let catalog_json = json!({
+            "nvidia": {
+                "name": "Nvidia",
+                "models": {
+                    "llama": { "id": "llama", "type": "chat", "name": "Llama" }
+                }
+            }
+        });
+        let parsed = ModelsCatalog::from_json_str(&catalog_json.to_string()).unwrap();
+        assert!(!parsed.providers.contains_key("nvidia"));
     }
 
     #[test]

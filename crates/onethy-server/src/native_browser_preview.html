@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Navegador nativo — prévia experimental</title>
+<style>
+html,body{height:100%;margin:0;font:13px system-ui;background:#18181b;color:#eee}body{display:flex;flex-direction:column}.bar,.tabs{display:flex;gap:6px;padding:8px;background:#27272a}input{flex:1;min-width:0}button,input{background:#3f3f46;color:inherit;border:1px solid #52525b;border-radius:4px;padding:6px}button{cursor:pointer}.tabs{overflow:auto}.tab.active{border-color:#8ab4f8}.stage{flex:1;min-height:0;overflow:hidden}canvas{display:block;width:100%;height:100%}#status{padding:4px 8px;color:#fbbf24}
+</style>
+</head>
+<body>
+<div class="tabs" id="tabs"></div>
+<div class="bar"><button id="back" aria-label="Voltar">←</button><button id="forward" aria-label="Avançar">→</button><button id="reload" aria-label="Recarregar">↻</button><button id="stop" aria-label="Parar carregamento">×</button><button id="new" aria-label="Nova aba">+</button><input id="url" aria-label="Endereço"><button id="go">Ir</button><button id="close">Fechar aba</button></div>
+<div class="bar"><input id="find" aria-label="Buscar na página" placeholder="Buscar na página" maxlength="4096"><button id="find-prev" aria-label="Ocorrência anterior">↑</button><button id="find-next" aria-label="Próxima ocorrência">↓</button><button id="find-close" aria-label="Encerrar busca">×</button><span id="find-count" aria-live="polite"></span></div>
+<div id="status">Prévia experimental: o motor precisa ser iniciado separadamente.</div>
+<div id="prompt" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.6);align-items:center;justify-content:center;z-index:10"><div style="background:#27272a;padding:16px;border-radius:8px;max-width:420px;width:90%"><div id="prompt-text" style="margin-bottom:12px"></div><div id="prompt-inputs"></div><div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px"><button id="prompt-deny">Negar</button><button id="prompt-allow">Permitir</button></div></div></div>
+<div class="stage" id="stage"><canvas id="screen"></canvas></div>
+<script>
+(() => {
+  const tabs=document.getElementById('tabs'), input=document.getElementById('url'), status=document.getElementById('status'), screen=document.getElementById('screen'), stage=document.getElementById('stage');
+  const ctx=screen.getContext('2d'); let active=null, signature='';const held=new Map(); let currentPrompt=null;
+  function showPrompt(data){currentPrompt=data;const el=document.getElementById('prompt');document.getElementById('prompt-text').textContent=data.message||data.type;const inputs=document.getElementById('prompt-inputs');inputs.innerHTML='';if(data.type==='permission_request'){inputs.innerHTML='<label style="display:block;margin-top:8px"><input type="checkbox" id="p-persist"> Sempre permitir/bloquear para este site</label>';}else if(data.type==='dialog'){inputs.innerHTML='<input id="p-text" placeholder="Texto (opcional)" style="width:100%"> ';}else if(data.type==='auth_request'){inputs.innerHTML='<input id="p-user" placeholder="Usuário" style="width:100%;margin-bottom:6px"><input id="p-pass" type="password" placeholder="Senha" style="width:100%">';}el.style.display='flex';}
+  function answerPrompt(allow){if(!currentPrompt)return;const data=currentPrompt;if(data.type==='permission_request'){const persist=document.getElementById('p-persist')?.checked||false;send({type:'answer_permission',tab_id:data.tab_id,id:data.id,allow,persist});}else if(data.type==='dialog'){const text=document.getElementById('p-text')?.value||'';send({type:'answer_dialog',tab_id:data.tab_id,id:data.id,accept:allow,text});}else if(data.type==='auth_request'){const u=document.getElementById('p-user')?.value||null;const p=document.getElementById('p-pass')?.value||null;send({type:'answer_auth',tab_id:data.tab_id,id:data.id,username:allow?u:null,password:allow?p:null});}document.getElementById('prompt').style.display='none';currentPrompt=null;}
+  document.getElementById('prompt-allow').onclick=()=>answerPrompt(true);document.getElementById('prompt-deny').onclick=()=>answerPrompt(false);
+  function releaseHeld(){for(const [button,event] of held){send({...event,type:'mouse_button',button,up:true});}held.clear();}
+  let ws=null,retryTimer=null,stopped=false,intersecting=false,visible=false,retryDelay=500;
+  function send(value){if(ws?.readyState===WebSocket.OPEN)ws.send(JSON.stringify(value));}
+  function connect(){
+    if(stopped||!visible||ws)return;
+    const socket=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/api/browser/native-preview/ws`);ws=socket;socket.binaryType='arraybuffer';
+    socket.onopen=()=>{status.textContent='Conectando ao motor experimental...';};
+    socket.onmessage=event=>handleMessage(event);
+    socket.onclose=()=>{if(ws!==socket)return;ws=null;findPending=false;ctx.clearRect(0,0,screen.width,screen.height);if(stopped||!visible)return;status.textContent='Conexão indisponível; tentando novamente...';retryTimer=setTimeout(connect,retryDelay);retryDelay=Math.min(retryDelay*2,5000);};
+  }
+  window.addEventListener('pagehide',()=>{stopped=true;clearTimeout(retryTimer);releaseHeld();ws?.close();});
+  window.addEventListener('pageshow',event=>{if(event.persisted){stopped=false;retryDelay=500;connect();}});
+  function syncVisibility(){const next=intersecting&&document.visibilityState==='visible'&&window.top.document.hasFocus();if(visible===next)return;visible=next;if(visible){retryDelay=500;connect();}else{clearTimeout(retryTimer);releaseHeld();const socket=ws;ws=null;socket?.close();ctx.clearRect(0,0,screen.width,screen.height);}}
+  document.addEventListener('visibilitychange',syncVisibility);
+  window.top.addEventListener('focus',syncVisibility);
+  window.top.addEventListener('blur',syncVisibility);
+  new IntersectionObserver(entries=>{intersecting=entries.some(entry=>entry.isIntersecting);syncVisibility();}).observe(stage);
+  function resize(){if(active!==null){const r=stage.getBoundingClientRect();send({type:'resize',tab_id:active,width:Math.max(1,Math.round(r.width)),height:Math.max(1,Math.round(r.height)),scale:1});}}
+  function handleMessage(event){
+    if(typeof event.data==='string'){
+      const data=JSON.parse(event.data);
+      if(data.type==='error'){status.textContent=data.message;return;}
+      if(data.type==='find_result'){if(data.tab_id===active&&findPending){if(find.value===lastFind)findCount.textContent=`${data.active_match} / ${data.count}`;if(data.final_update)findPending=false;}return;}
+      if(data.type==='permission_request'||data.type==='dialog'||data.type==='auth_request'){showPrompt(data);return;}
+      if(data.type!=='state')return;
+      retryDelay=500;
+      if(window.parent!==window)window.parent.postMessage({type:'onethy-native-tabs',tabs:data.tabs,active:data.active},location.origin);
+      const changed=active!==data.active;if(changed){releaseHeld();document.getElementById('find-count').textContent='';lastFind='';findPending=false;}active=data.active;
+      if(changed)ctx.clearRect(0,0,screen.width,screen.height);
+      const key=JSON.stringify([data.tabs,active]);
+      if(key!==signature){signature=key;tabs.replaceChildren();for(const tab of data.tabs){const b=document.createElement('button');b.className='tab'+(tab.id===active?' active':'');b.textContent=tab.title||tab.url||'Nova aba';b.onclick=()=>send({type:'select',tab_id:tab.id});tabs.appendChild(b);}const selected=data.tabs.find(tab=>tab.id===active);if(selected&&document.activeElement!==input)input.value=selected.url;}
+      const selected=data.tabs.find(tab=>tab.id===active);document.getElementById('back').disabled=!selected?.canGoBack;document.getElementById('forward').disabled=!selected?.canGoForward;document.getElementById('reload').disabled=!selected;document.getElementById('stop').disabled=!selected?.loading;status.textContent=selected?.refusal?`Navegação recusada: ${selected.refusal}`:selected?.loadError?`Falha ao carregar: ${selected.loadError}`:'Prévia experimental do motor oficial';if(changed)resize();return;
+    }
+    const data=event.data, view=new DataView(data);if(data.byteLength<16)return;
+    const id=Number(view.getBigUint64(0,true)),width=view.getUint32(8,true),height=view.getUint32(12,true);if(id!==active||!width||!height||data.byteLength!==16+width*height*4)return;
+    if(screen.width!==width||screen.height!==height){screen.width=width;screen.height=height;}
+    ctx.putImageData(new ImageData(new Uint8ClampedArray(data,16),width,height),0,0);
+  }
+  connect();
+  for(const action of ['back','forward','reload','stop'])document.getElementById(action).onclick=()=>{if(active!==null)send({type:action,tab_id:active});};
+  const find=document.getElementById('find'),findCount=document.getElementById('find-count');let lastFind='',findPending=false;
+  function searchPage(forward=true){if(active===null||findPending)return;const query=find.value;if(!query){send({type:'stop_find',tab_id:active});findCount.textContent='';lastFind='';return;}if(ws?.readyState!==WebSocket.OPEN)return;send({type:'find',tab_id:active,query,forward,match_case:false,find_next:query===lastFind});lastFind=query;findPending=true;}
+  find.oninput=()=>{findCount.textContent='';};find.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();searchPage(!e.shiftKey);}else if(e.key==='Escape')document.getElementById('find-close').click();};
+  document.getElementById('find-next').onclick=()=>searchPage(true);document.getElementById('find-prev').onclick=()=>searchPage(false);document.getElementById('find-close').onclick=()=>{if(active!==null)send({type:'stop_find',tab_id:active});find.value='';findCount.textContent='';lastFind='';screen.focus();};
+  document.getElementById('new').onclick=()=>send({type:'open',url:'about:blank'});
+  document.getElementById('go').onclick=()=>active!==null&&send({type:'navigate',tab_id:active,url:input.value});
+  document.getElementById('close').onclick=()=>active!==null&&send({type:'close',tab_id:active});
+  input.onkeydown=e=>{if(e.key==='Enter')document.getElementById('go').click();};
+  const mods=e=>(e.shiftKey?1:0)|(e.ctrlKey?2:0)|(e.altKey?4:0)|(e.metaKey?8:0);
+  const point=e=>{const r=screen.getBoundingClientRect();return {x:Math.max(0,Math.min(r.width,e.clientX-r.left)),y:Math.max(0,Math.min(r.height,e.clientY-r.top))};};
+  screen.tabIndex=0;screen.setAttribute('role','application');screen.setAttribute('aria-label','Página do navegador experimental');
+  screen.onpointermove=e=>{if(active!==null)send({type:'mouse_move',tab_id:active,...point(e),mods:mods(e),leave:false});};
+  screen.onpointerleave=e=>{if(active!==null)send({type:'mouse_move',tab_id:active,...point(e),mods:mods(e),leave:true});};
+  const button=(e,up)=>{if(active===null)return;e.preventDefault();screen.focus();const name=e.button===2?'secondary':e.button===1?'middle':'primary',event={tab_id:active,...point(e),clicks:e.detail||1,mods:mods(e)};if(up)held.delete(name);else held.set(name,event);send({type:'mouse_button',...event,button:name,up});};
+  screen.onpointerdown=e=>{screen.setPointerCapture(e.pointerId);button(e,false);};screen.onpointerup=e=>button(e,true);screen.onpointercancel=releaseHeld;screen.onlostpointercapture=releaseHeld;screen.oncontextmenu=e=>e.preventDefault();
+  window.addEventListener('blur',releaseHeld);
+  screen.onwheel=e=>{if(active===null)return;e.preventDefault();const unit=e.deltaMode===1?16:e.deltaMode===2?stage.clientHeight:1;send({type:'wheel',tab_id:active,...point(e),dx:e.deltaX*unit,dy:e.deltaY*unit,mods:mods(e)});};
+  let composing=false,compositionTab=null;
+  screen.addEventListener('compositionstart',()=>{composing=true;compositionTab=active;});
+  screen.addEventListener('compositionupdate',e=>{if(compositionTab!==null)send({type:'ime',tab_id:compositionTab,commit:null,preedit:e.data||''});});
+  screen.addEventListener('compositionend',e=>{if(compositionTab!==null)send({type:'ime',tab_id:compositionTab,commit:e.data||'',preedit:null});composing=false;compositionTab=null;});
+  for(const name of ['keydown','keyup'])screen.addEventListener(name,e=>{if(active===null||composing||e.isComposing)return;e.preventDefault();const text=[...e.key].length===1?e.key:null;send({type:'key',tab_id:active,down:name==='keydown',text,named:text?null:e.key,mods:mods(e)});});
+  new ResizeObserver(resize).observe(stage);
+})();
+</script>
+</body>
+</html>

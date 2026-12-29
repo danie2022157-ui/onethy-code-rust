@@ -8,7 +8,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
-use onethy_core::git;
+use onethy_core::{git, OnethyEngine};
 use onethy_protocol::v2::{
     CreatePtyRequestV2, CreateSessionRequestV2, CursorPage, DataEnvelope, EventEnvelopeV2,
     FsEntryV2, LocationEnvelope, LocationPublicRef, MigrationStatusV2,
@@ -20,6 +20,7 @@ use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::fs;
 use std::path::{Path as FsPath, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
@@ -70,6 +71,9 @@ pub fn v2_router() -> Router<AppState> {
         .route("/api/plugin", get(plugin_list))
         .route("/api/plugin/check", post(plugin_check))
         .route("/api/plugin/update", post(plugin_update))
+        .route("/api/tools", get(tools_list))
+        .route("/api/experimental/hooks", get(hooks_list))
+        .route("/api/experimental/mods", get(mods_list))
         .route("/api/reference", get(reference_list))
         .route("/api/mcp", get(mcp_list).post(crate::add_mcp))
         .route("/api/mcp/resource", get(mcp_resources))
@@ -116,6 +120,9 @@ pub fn v2_router() -> Router<AppState> {
         .route("/api/session/:id/revert/commit", post(session_revert_commit))
         .route("/api/session/:id/diff", get(session_diff))
         .route("/api/session/:id/context", get(session_context))
+        .route("/api/session/:id/context/breakdown", get(session_context_breakdown))
+        .route("/api/context/ui", get(context_ui_page))
+        .route("/api/btw/ui", get(btw_ui_page))
         .route("/api/session/:id/inbox", get(session_inbox_list))
         .route(
             "/api/session/:id/inbox/:inbox_id",
@@ -268,15 +275,17 @@ fn query_param<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str>
         .map(|(_, v)| v.as_str())
 }
 
-fn extract_directory(headers: &HeaderMap, raw_query: Option<&str>) -> String {
-    if let Some(raw_hdr) = headers.get("x-opencode-directory").and_then(|v| v.to_str().ok()) {
-        if let Ok(decoded) = url::form_urlencoded::parse(format!("d={raw_hdr}").as_bytes())
-            .next()
-            .map(|(_, v)| v.into_owned())
-            .ok_or(())
-        {
-            if !decoded.trim().is_empty() {
-                return decoded;
+fn extract_explicit_directory(headers: &HeaderMap, raw_query: Option<&str>) -> Option<String> {
+    for hdr_name in ["x-onethy-directory", "x-opencode-directory"] {
+        if let Some(raw_hdr) = headers.get(hdr_name).and_then(|v| v.to_str().ok()) {
+            if let Ok(decoded) = url::form_urlencoded::parse(format!("d={raw_hdr}").as_bytes())
+                .next()
+                .map(|(_, v)| v.into_owned())
+                .ok_or(())
+            {
+                if !decoded.trim().is_empty() {
+                    return Some(decoded);
+                }
             }
         }
     }
@@ -285,10 +294,14 @@ fn extract_directory(headers: &HeaderMap, raw_query: Option<&str>) -> String {
         .or_else(|| query_param(&params, "directory"))
     {
         if !dir.trim().is_empty() {
-            return dir.to_string();
+            return Some(dir.to_string());
         }
     }
-    default_workspace_dir()
+    None
+}
+
+fn extract_directory(headers: &HeaderMap, raw_query: Option<&str>) -> String {
+    extract_explicit_directory(headers, raw_query).unwrap_or_else(default_workspace_dir)
 }
 
 fn default_workspace_dir() -> String {
@@ -312,12 +325,39 @@ async fn worktree_refresh(
     RawQuery(q): RawQuery,
 ) -> StatusCode {
     let dir = extract_directory(&headers, q.as_deref());
+    if !git::has_git_repo(FsPath::new(&dir)) {
+        return StatusCode::NO_CONTENT;
+    }
+
+    // Throttle: ignora chamadas muito próximas (mínimo 2s) para quebrar
+    // feedback loops do frontend que chamam refresh em loop infinito.
+    {
+        let mut last = state.worktree_last_refresh.lock().unwrap();
+        let now = std::time::Instant::now();
+        if let Some(prev) = *last {
+            if now.duration_since(prev) < std::time::Duration::from_secs(2) {
+                return StatusCode::NO_CONTENT;
+            }
+        }
+        *last = Some(now);
+    }
+
     let output = git::git_run_simple(
         FsPath::new(&dir),
         &["worktree".into(), "list".into(), "--porcelain".into()],
     )
     .await
     .unwrap_or_default();
+
+    // Só emite evento se o output realmente mudou (evita re-render infinito)
+    {
+        let mut last_out = state.worktree_last_output.lock().unwrap();
+        if last_out.as_ref() == Some(&output) {
+            return StatusCode::NO_CONTENT;
+        }
+        *last_out = Some(output.clone());
+    }
+
     state
         .engine
         .emit_v2("worktree.updated", Some(&dir), json!({ "output": output }));
@@ -340,32 +380,39 @@ async fn reference_list(
     State(state): State<AppState>,
     headers: HeaderMap,
     RawQuery(q): RawQuery,
-) -> impl IntoResponse {
+) -> Response {
     let dir = extract_directory(&headers, q.as_deref());
+    let engine = Arc::clone(&state.engine);
+    match tokio::task::spawn_blocking(move || build_reference_list(&engine, dir, q)).await {
+        Ok(items) => ([(header::CONTENT_TYPE, "application/json; charset=utf-8")], items.to_string()).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, format!("reference discovery failed: {error}")).into_response(),
+    }
+}
+
+fn build_reference_list(state: &OnethyEngine, dir: String, q: Option<String>) -> Value {
     let params = parse_query_params(q.as_deref());
-    let filter = query_param(&params, "query")
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+    let filter = query_param(&params, "query").unwrap_or("").trim().to_ascii_lowercase();
     let ws_path = FsPath::new(&dir);
     let mut items: Vec<Value> = Vec::new();
+    let ws_str = ws_path.to_string_lossy().replace('\\', "/");
 
-    for a in state.engine.agents_v2(Some(ws_path)) {
-        let candidate = format!("@{}", a.id);
+    for a in state.agents_v2(Some(ws_path)) {
         if filter.is_empty()
             || a.id.to_ascii_lowercase().contains(&filter)
             || a.name.to_ascii_lowercase().contains(&filter)
         {
             items.push(json!({
-                "id": candidate,
-                "kind": "agent",
-                "name": a.name,
+                "name": format!("@{}", a.id),
+                "path": ws_str,
                 "description": a.description,
+                "hidden": false,
+                "source": { "type": "local", "path": ws_str },
+                "kind": "agent",
                 "value": a.id
             }));
         }
     }
-    for s in state.engine.skills_v2(Some(ws_path)) {
+    for s in state.skills_v2(Some(ws_path)) {
         if filter.is_empty()
             || s.name.to_ascii_lowercase().contains(&filter)
             || s.description
@@ -374,27 +421,40 @@ async fn reference_list(
                 .to_ascii_lowercase()
                 .contains(&filter)
         {
+            let sp = s.path.replace('\\', "/");
             items.push(json!({
-                "id": format!("skill:{}", s.name),
-                "kind": "skill",
-                "name": s.name,
+                "name": format!("skill:{}", s.name),
+                "path": sp,
                 "description": s.description,
+                "hidden": false,
+                "source": { "type": "local", "path": sp },
+                "kind": "skill",
                 "value": s.name
             }));
         }
     }
-    for c in state.engine.commands_v2(Some(ws_path)) {
+    for c in state.commands_v2(Some(ws_path)) {
         if filter.is_empty() || c.name.to_ascii_lowercase().contains(&filter) {
             items.push(json!({
-                "id": format!("/{}", c.name),
-                "kind": "command",
-                "name": c.name,
+                "name": format!("/{}", c.name),
+                "path": ws_str,
                 "description": c.description,
+                "hidden": false,
+                "source": { "type": "local", "path": ws_str },
+                "kind": "command",
                 "value": c.name
             }));
         }
     }
-    if items.len() < 60 {
+    let is_home = dirs::home_dir().is_some_and(|h| {
+        h.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .eq_ignore_ascii_case(
+                dir.replace('/', "\\").trim_end_matches('\\'),
+            )
+    });
+    if items.len() < 60 && !is_home {
         if let Ok(entries) = fs::read_dir(ws_path) {
             for entry in entries.flatten() {
                 if items.len() >= 60 {
@@ -406,19 +466,22 @@ async fn reference_list(
                 }
                 if filter.is_empty() || name.to_ascii_lowercase().contains(&filter) {
                     let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+                    let ep = entry.path().to_string_lossy().replace('\\', "/");
                     items.push(json!({
-                        "id": name,
-                        "kind": if is_dir { "directory" } else { "file" },
                         "name": name,
+                        "path": ep,
                         "description": if is_dir { "Workspace directory" } else { "Workspace file" },
-                        "value": entry.path().to_string_lossy()
+                        "hidden": false,
+                        "source": { "type": "local", "path": ep },
+                        "kind": if is_dir { "directory" } else { "file" },
+                        "value": ep
                     }));
                 }
             }
         }
     }
     items.truncate(60);
-    loc_env(&dir, items)
+    serde_json::to_value(LocationEnvelope { location: LocationPublicRef { directory: dir }, data: items }).unwrap_or(Value::Null)
 }
 
 async fn session_background(
@@ -470,12 +533,11 @@ async fn session_attach_skill(
         .and_then(Value::as_str)
         .unwrap_or("");
     let ws = FsPath::new(&s.location.directory);
-    let Some(skill) = state
-        .engine
-        .skills_v2(Some(ws))
-        .into_iter()
-        .find(|sk| sk.name == skill_name)
-    else {
+    let Ok(skill) = onethy_storage::v2_store::WindowsCustomizations::find_skill_v2(
+        &onethy_storage::default_config_dir(),
+        Some(ws),
+        skill_name,
+    ) else {
         return Ok(tagged_error(
             StatusCode::NOT_FOUND,
             "SkillNotFoundError",
@@ -584,8 +646,10 @@ async fn location_get(
     headers: HeaderMap,
     RawQuery(q): RawQuery,
 ) -> impl IntoResponse {
-    let dir = extract_directory(&headers, q.as_deref());
-    Json(state.engine.location_info_v2(&dir))
+    let explicit = extract_explicit_directory(&headers, q.as_deref());
+    let unarchive = explicit.is_some();
+    let dir = explicit.unwrap_or_else(default_workspace_dir);
+    Json(state.engine.location_info_v2_ex(&dir, unarchive))
 }
 
 async fn project_list(State(state): State<AppState>, RawQuery(q): RawQuery) -> impl IntoResponse {
@@ -919,9 +983,16 @@ async fn agent_list(
     State(state): State<AppState>,
     headers: HeaderMap,
     RawQuery(q): RawQuery,
-) -> impl IntoResponse {
+) -> Response {
     let dir = extract_directory(&headers, q.as_deref());
-    loc_env(&dir, state.engine.agents_v2(Some(FsPath::new(&dir))))
+    let engine = Arc::clone(&state.engine);
+    match tokio::task::spawn_blocking(move || {
+        let items = engine.agents_v2(Some(FsPath::new(&dir)));
+        loc_env(&dir, items).into_response()
+    }).await {
+        Ok(response) => response,
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, format!("agent discovery failed: {error}")).into_response(),
+    }
 }
 
 async fn agent_get(
@@ -929,21 +1000,18 @@ async fn agent_get(
     Path(id): Path<String>,
     headers: HeaderMap,
     RawQuery(q): RawQuery,
-) -> impl IntoResponse {
+) -> Response {
     let dir = extract_directory(&headers, q.as_deref());
-    let found = state
-        .engine
-        .agents_v2(Some(FsPath::new(&dir)))
-        .into_iter()
-        .find(|a| a.id == id);
-    match found {
-        Some(a) => loc_env(&dir, a).into_response(),
-        None => tagged_error(
-            StatusCode::NOT_FOUND,
-            "AgentNotFoundError",
-            &[("agentID", &id)],
-            format!("Agent not found: {id}"),
-        ),
+    let engine = Arc::clone(&state.engine);
+    match tokio::task::spawn_blocking(move || {
+        let found = engine.agents_v2(Some(FsPath::new(&dir))).into_iter().find(|a| a.id == id);
+        match found {
+            Some(agent) => loc_env(&dir, agent).into_response(),
+            None => tagged_error(StatusCode::NOT_FOUND, "AgentNotFoundError", &[("agentID", &id)], format!("Agent not found: {id}")),
+        }
+    }).await {
+        Ok(response) => response,
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, format!("agent lookup failed: {error}")).into_response(),
     }
 }
 
@@ -951,27 +1019,48 @@ async fn command_list(
     State(state): State<AppState>,
     headers: HeaderMap,
     RawQuery(q): RawQuery,
-) -> impl IntoResponse {
+) -> Response {
     let dir = extract_directory(&headers, q.as_deref());
-    loc_env(&dir, state.engine.commands_v2(Some(FsPath::new(&dir))))
+    let engine = Arc::clone(&state.engine);
+    match tokio::task::spawn_blocking(move || {
+        let items = engine.commands_v2(Some(FsPath::new(&dir)));
+        loc_env(&dir, items).into_response()
+    }).await {
+        Ok(response) => response,
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, format!("command discovery failed: {error}")).into_response(),
+    }
 }
 
 async fn skill_list(
     State(state): State<AppState>,
     headers: HeaderMap,
     RawQuery(q): RawQuery,
-) -> impl IntoResponse {
+) -> Response {
     let dir = extract_directory(&headers, q.as_deref());
-    loc_env(&dir, state.engine.skills_v2(Some(FsPath::new(&dir))))
+    let engine = Arc::clone(&state.engine);
+    match tokio::task::spawn_blocking(move || {
+        let items = engine.skills_v2(Some(FsPath::new(&dir)));
+        loc_env(&dir, items).into_response()
+    }).await {
+        Ok(response) => response,
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, format!("skill discovery failed: {error}")).into_response(),
+    }
 }
 
 async fn plugin_list(
     State(state): State<AppState>,
     headers: HeaderMap,
     RawQuery(q): RawQuery,
-) -> impl IntoResponse {
+) -> Response {
     let dir = extract_directory(&headers, q.as_deref());
-    loc_env(&dir, state.engine.plugins_v2(Some(FsPath::new(&dir))))
+    let engine = Arc::clone(&state.engine);
+    match tokio::task::spawn_blocking(move || {
+        let items = engine.plugins_v2(Some(FsPath::new(&dir)));
+        loc_env(&dir, items).into_response()
+    }).await {
+        Ok(response) => response,
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, format!("plugin discovery failed: {error}")).into_response(),
+    }
 }
 
 async fn plugin_check(headers: HeaderMap, RawQuery(q): RawQuery) -> impl IntoResponse {
@@ -983,9 +1072,16 @@ async fn mcp_list(
     State(state): State<AppState>,
     headers: HeaderMap,
     RawQuery(q): RawQuery,
-) -> impl IntoResponse {
+) -> Response {
     let dir = extract_directory(&headers, q.as_deref());
-    loc_env(&dir, state.engine.mcp_servers_v2(Some(FsPath::new(&dir))))
+    let engine = Arc::clone(&state.engine);
+    match tokio::task::spawn_blocking(move || {
+        let items = engine.mcp_servers_v2(Some(FsPath::new(&dir)));
+        loc_env(&dir, items).into_response()
+    }).await {
+        Ok(response) => response,
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, format!("MCP discovery failed: {error}")).into_response(),
+    }
 }
 
 async fn mcp_resources(
@@ -994,7 +1090,8 @@ async fn mcp_resources(
     RawQuery(q): RawQuery,
 ) -> impl IntoResponse {
     let dir = extract_directory(&headers, q.as_deref());
-    loc_env(&dir, state.engine.mcp_resources_v2().await)
+    let resources = state.engine.mcp_resources_v2().await;
+    loc_env(&dir, resources)
 }
 
 async fn session_list(
@@ -1037,13 +1134,41 @@ async fn session_active(State(state): State<AppState>) -> impl IntoResponse {
 async fn session_stats(State(state): State<AppState>) -> impl IntoResponse {
     let sessions = state.engine.list_sessions_v2(None, None, None, 500).unwrap_or_default();
     let total_cost: f64 = sessions.iter().map(|s| s.cost).sum();
+    let usage = state.engine.tool_stats_v2();
     Json(DataEnvelope {
         data: json!({
             "sessions": sessions.len(),
             "totalCost": total_cost,
-            "tools": {}
+            "tools": {
+                "mode": "detail",
+                "usage": usage,
+            }
         }),
     })
+}
+
+async fn tools_list(State(state): State<AppState>) -> impl IntoResponse {
+    Json(DataEnvelope {
+        data: state.engine.tool_definitions_v2(),
+    })
+}
+
+async fn hooks_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+) -> impl IntoResponse {
+    let dir = extract_directory(&headers, q.as_deref());
+    loc_env(&dir, state.engine.hooks_v2(Some(FsPath::new(&dir))))
+}
+
+async fn mods_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+) -> impl IntoResponse {
+    let dir = extract_directory(&headers, q.as_deref());
+    loc_env(&dir, state.engine.mods_v2(Some(FsPath::new(&dir))))
 }
 
 async fn session_get(
@@ -1166,14 +1291,106 @@ async fn session_prompt(
     Ok(Json(DataEnvelope { data: item }))
 }
 
+fn expand_command_template(template: &str, args: &str) -> String {
+    let mut positional = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    for ch in args.chars() {
+        match (quote, ch) {
+            (Some(active), c) if c == active => quote = None,
+            (Some(_), c) => current.push(c),
+            (None, '\'' | '"') => quote = Some(ch),
+            (None, c) if c.is_whitespace() => {
+                if !current.is_empty() { positional.push(std::mem::take(&mut current)); }
+            }
+            (None, c) => current.push(c),
+        }
+    }
+    if !current.is_empty() { positional.push(current); }
+
+    let mut expanded = template.replace("$ARGUMENTS", args);
+    let highest = (1..=positional.len()).rev().find(|index| expanded.contains(&format!("${index}"))).unwrap_or(0);
+    for index in (1..=highest).rev() {
+        let value = positional.iter().skip(index - 1).cloned().collect::<Vec<_>>().join(" ");
+        expanded = expanded.replace(&format!("${index}"), &value);
+    }
+    if !template.contains("$ARGUMENTS") && highest == 0 && !args.is_empty() {
+        expanded = format!("{}\n\n{}", template.trim(), args);
+    }
+    expanded.trim().to_string()
+}
+
 async fn session_command(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let cmd = body.get("command").and_then(Value::as_str).unwrap_or("");
-    let args = body.get("arguments").and_then(Value::as_str).unwrap_or("");
-    let text = format!("/{cmd} {args}").trim().to_string();
+    let cmd = body
+        .get("name")
+        .or_else(|| body.get("command"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let args = body
+        .get("text")
+        .or_else(|| body.get("arguments"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let (cmd, args) = if cmd.is_empty() && args.starts_with('/') {
+        args.split_once(char::is_whitespace)
+            .map(|(name, rest)| (name.trim_start_matches('/'), rest.trim()))
+            .unwrap_or((args.trim_start_matches('/'), ""))
+    } else {
+        (cmd, args)
+    };
+    if cmd.eq_ignore_ascii_case("goal") {
+        let mut words = args.splitn(2, char::is_whitespace);
+        let first = words.next().unwrap_or("");
+        let rest = words.next().unwrap_or("").trim();
+        let action = match first.to_ascii_lowercase().as_str() {
+            "start" | "status" | "list" | "pause" | "resume" | "cancel" | "stop" | "clear" => first.to_ascii_lowercase(),
+            _ if args.is_empty() => "status".to_string(),
+            _ => "start".to_string(),
+        };
+        let data = match action.as_str() {
+            "pause" => state.engine.goals.set_status(rest, "paused", Some("Objetivo pausado pelo usuário.")).map(|rec| serde_json::to_value(rec).unwrap_or(Value::Null)),
+            "resume" => {
+                let rec = state.engine.goals.set_status(rest, "running", Some("Objetivo retomado."));
+                if rec.is_some() { state.engine.spawn_goal_runner(rest.to_string()); }
+                rec.map(|rec| serde_json::to_value(rec).unwrap_or(Value::Null))
+            }
+            "clear" | "cancel" | "stop" => state.engine.goals.set_status(rest, "cancelled", Some("Objetivo cancelado.")).map(|rec| serde_json::to_value(rec).unwrap_or(Value::Null)),
+            "status" | "list" => Some(serde_json::to_value(state.engine.goals.list()).unwrap_or(Value::Null)),
+            "start" => {
+                let objective = if first.eq_ignore_ascii_case("start") { rest } else { args };
+                if objective.is_empty() {
+                    return Err(ApiError::message(StatusCode::BAD_REQUEST, "Uso: /goal <objetivo> ou /goal start <objetivo>."));
+                }
+                let session = state.engine.get_session_v2(&id)?;
+                let directory = session.as_ref().map(|s| s.location.directory.as_str()).unwrap_or("");
+                let rec = state.engine.goals.create(&id, directory, objective, None, 8);
+                state.engine.spawn_goal_runner(rec.id.clone());
+                Some(serde_json::to_value(rec).unwrap_or(Value::Null))
+            }
+            _ => None,
+        };
+        if data.is_some() {
+            return Ok(StatusCode::NO_CONTENT.into_response());
+        }
+        return Err(ApiError::message(StatusCode::BAD_REQUEST, "Comando /goal inválido ou objetivo não encontrado."));
+    }
+    let mut text = format!("/{cmd} {args}").trim().to_string();
+    let workspace = state.engine.get_session_v2(&id)?
+        .map(|session| session.location.directory)
+        .unwrap_or_else(default_workspace_dir);
+    if let Some(command) = state.engine.commands_v2(Some(FsPath::new(&workspace)))
+        .into_iter().find(|command| command.name == cmd)
+    {
+        if let Some(template) = command.template.filter(|template| !template.trim().is_empty()) {
+            text = expand_command_template(&template, args);
+        }
+    }
     let item = state.engine.prompt_v2(
         &id,
         PromptRequestV2 {
@@ -1181,7 +1398,7 @@ async fn session_command(
             ..Default::default()
         },
     )?;
-    Ok(Json(DataEnvelope { data: item }))
+    Ok(Json(DataEnvelope { data: serde_json::to_value(item).unwrap_or(Value::Null) }).into_response())
 }
 
 async fn session_interrupt(
@@ -1195,13 +1412,25 @@ async fn session_interrupt(
 async fn session_diff(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    RawQuery(q): RawQuery,
 ) -> Result<impl IntoResponse, ApiError> {
+    let params = parse_query_params(q.as_deref());
+    let from_id = query_param(&params, "from");
+    if let Some(from) = from_id {
+        let turn_diffs = state.engine.session_diff_from_messages_v2(&id, Some(from));
+        if !turn_diffs.is_empty() {
+            return Ok(Json(DataEnvelope { data: turn_diffs }));
+        }
+    }
     let dir = state
         .engine
         .get_session_v2(&id)?
         .map(|s| s.location.directory)
         .unwrap_or_else(default_workspace_dir);
-    let diffs = git::vcs_diff(FsPath::new(&dir), "working", None).await;
+    let mut diffs = git::vcs_diff(FsPath::new(&dir), "working", None).await;
+    if diffs.is_empty() {
+        diffs = state.engine.session_diff_from_messages_v2(&id, from_id);
+    }
     Ok(Json(DataEnvelope { data: diffs }))
 }
 
@@ -1259,7 +1488,11 @@ async fn session_instructions_list(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let map = state.engine.store.list_session_instructions(&id)?;
-    Ok(Json(DataEnvelope { data: map }))
+    let list: Vec<Value> = map
+        .into_iter()
+        .map(|(key, value)| json!({ "key": key, "value": value }))
+        .collect();
+    Ok(Json(DataEnvelope { data: list }))
 }
 
 async fn session_instructions_put(
@@ -1267,7 +1500,11 @@ async fn session_instructions_put(
     Path((id, key)): Path<(String, String)>,
     Json(body): Json<Value>,
 ) -> Result<StatusCode, ApiError> {
-    let text = body.get("text").and_then(Value::as_str).unwrap_or("");
+    let text = body
+        .get("value")
+        .or_else(|| body.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
     state.engine.store.put_session_instruction(&id, &key, text)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1327,21 +1564,77 @@ async fn permission_saved_delete(
 }
 
 fn safe_join_dir(base: &str, rel: &str) -> Option<PathBuf> {
-    let root = FsPath::new(base);
-    let candidate = if rel.trim().is_empty() || rel == "." {
-        root.to_path_buf()
-    } else if FsPath::new(rel).is_absolute() {
-        PathBuf::from(rel)
-    } else {
-        root.join(rel)
-    };
-    if let (Ok(cr), Ok(cc)) = (root.canonicalize(), candidate.canonicalize()) {
-        if cc.starts_with(&cr) {
-            return Some(cc);
-        }
+    let root = FsPath::new(base).canonicalize().ok()?;
+    let relative = FsPath::new(rel);
+    if relative.is_absolute()
+        || relative.components().any(|component| {
+            matches!(component, std::path::Component::ParentDir | std::path::Component::Prefix(_))
+        })
+    {
         return None;
     }
-    Some(candidate)
+
+    let candidate = if rel.trim().is_empty() || rel == "." {
+        root.clone()
+    } else {
+        root.join(relative)
+    };
+
+    let mut ancestor = candidate.as_path();
+    while !ancestor.exists() {
+        ancestor = ancestor.parent()?;
+    }
+    let canonical_ancestor = ancestor.canonicalize().ok()?;
+    if !canonical_ancestor.starts_with(&root) {
+        return None;
+    }
+
+    if candidate.exists() {
+        let canonical = candidate.canonicalize().ok()?;
+        return canonical.starts_with(&root).then_some(canonical);
+    }
+
+    let suffix = candidate.strip_prefix(ancestor).ok()?;
+    Some(canonical_ancestor.join(suffix))
+}
+
+#[cfg(test)]
+mod path_security_tests {
+    use super::safe_join_dir;
+    use std::fs;
+
+    #[test]
+    fn safe_join_rejects_parent_and_absolute_paths() {
+        let temp = std::env::temp_dir().join(format!("onethy-path-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp).unwrap();
+        let root = temp.join("workspace");
+        fs::create_dir_all(&root).unwrap();
+        let root = root.to_string_lossy().to_string();
+        let outside = temp.join("outside").to_string_lossy().to_string();
+
+        assert!(safe_join_dir(&root, "../outside/new.txt").is_none());
+        assert!(safe_join_dir(&root, &outside).is_none());
+        assert!(safe_join_dir(&root, "nested/new.txt").is_some());
+
+        fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn safe_join_rejects_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let temp = std::env::temp_dir().join(format!("onethy-path-test-{}", uuid::Uuid::new_v4()));
+        let root = temp.join("workspace");
+        let outside = temp.join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, root.join("link")).unwrap();
+
+        assert!(safe_join_dir(root.to_str().unwrap(), "link/new.txt").is_none());
+
+        fs::remove_dir_all(temp).unwrap();
+    }
 }
 
 async fn fs_list(headers: HeaderMap, RawQuery(q): RawQuery) -> impl IntoResponse {
@@ -1383,7 +1676,27 @@ async fn fs_find(headers: HeaderMap, RawQuery(q): RawQuery) -> impl IntoResponse
 
     let mut matches = Vec::new();
     let root = FsPath::new(&dir).canonicalize().unwrap_or_else(|_| PathBuf::from(&dir));
-    for entry in ignore::WalkBuilder::new(&root).build().flatten() {
+    let is_home = dirs::home_dir().is_some_and(|h| {
+        h.canonicalize().unwrap_or(h) == root
+    });
+    let walker = ignore::WalkBuilder::new(&root)
+        .max_depth(Some(if is_home { 2 } else { 7 }))
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            !matches!(
+                name.as_ref(),
+                "AppData"
+                    | "node_modules"
+                    | "target"
+                    | ".git"
+                    | ".cargo"
+                    | ".rustup"
+                    | ".gemini"
+                    | ".cache"
+            )
+        })
+        .build();
+    for entry in walker.flatten() {
         let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
         let et = if is_dir { "directory" } else { "file" };
         if let Some(filter) = kind_filter {
@@ -1460,7 +1773,9 @@ async fn fs_write(
         return StatusCode::FORBIDDEN;
     };
     if let Some(parent) = target.parent() {
-        let _ = fs::create_dir_all(parent);
+        if fs::create_dir_all(parent).is_err() {
+            return StatusCode::INTERNAL_SERVER_ERROR;
+        }
     }
     if fs::write(target, content).is_ok() {
         StatusCode::NO_CONTENT
@@ -1491,12 +1806,19 @@ async fn vcs_get(headers: HeaderMap, RawQuery(q): RawQuery) -> impl IntoResponse
     loc_env(&dir, git::vcs_info(FsPath::new(&dir)).await)
 }
 
-async fn vcs_init(headers: HeaderMap, RawQuery(q): RawQuery) -> StatusCode {
+async fn vcs_init(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+) -> Response {
     let dir = extract_directory(&headers, q.as_deref());
-    if git::vcs_init(FsPath::new(&dir)).await.is_ok() {
-        StatusCode::NO_CONTENT
-    } else {
-        StatusCode::INTERNAL_SERVER_ERROR
+    match git::vcs_init(FsPath::new(&dir)).await {
+        Ok(()) => {
+            let _ = state.engine.ensure_project_v2_ex(&dir, true);
+            state.engine.invalidate_discovery_cache();
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(err) => tagged_error(StatusCode::BAD_REQUEST, "InvalidRequestError", &[], err),
     }
 }
 
@@ -1538,14 +1860,22 @@ async fn git_diff(headers: HeaderMap, RawQuery(q): RawQuery) -> impl IntoRespons
     let params = parse_query_params(q.as_deref());
     let path = query_param(&params, "path").unwrap_or("");
     let staged = query_param(&params, "staged") == Some("true");
-    loc_env(&dir, git::git_diff_file(FsPath::new(&dir), path, staged).await)
+    let context = query_param(&params, "context").and_then(|s| s.parse::<u32>().ok());
+    loc_env(&dir, git::git_diff_file(FsPath::new(&dir), path, staged, context).await)
 }
 
 async fn git_log(headers: HeaderMap, RawQuery(q): RawQuery) -> impl IntoResponse {
     let dir = extract_directory(&headers, q.as_deref());
     let params = parse_query_params(q.as_deref());
-    let limit = query_param(&params, "limit").and_then(|s| s.parse().ok()).unwrap_or(40);
-    loc_env(&dir, git::git_log(FsPath::new(&dir), limit).await)
+    let limit = query_param(&params, "limit").and_then(|s| s.parse().ok()).unwrap_or(50);
+    let skip = query_param(&params, "skip").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let branch = query_param(&params, "branch");
+    let search = query_param(&params, "search");
+    let path_filter = query_param(&params, "path");
+    loc_env(
+        &dir,
+        git::git_log_filtered(FsPath::new(&dir), limit, skip, branch, search, path_filter).await,
+    )
 }
 
 async fn git_branches(headers: HeaderMap, RawQuery(q): RawQuery) -> impl IntoResponse {
@@ -1563,142 +1893,379 @@ async fn git_remotes(headers: HeaderMap, RawQuery(q): RawQuery) -> impl IntoResp
     loc_env(&dir, git::git_remotes(FsPath::new(&dir)).await)
 }
 
+fn git_action_ok(
+    dir: &str,
+    output: String,
+    summary: Option<&str>,
+    commit_hash: Option<String>,
+) -> Response {
+    let mut obj = serde_json::Map::new();
+    obj.insert("ok".to_string(), json!(true));
+    if let Some(s) = summary.filter(|s| !s.trim().is_empty()) {
+        obj.insert("summary".to_string(), json!(s));
+    }
+    if !output.trim().is_empty() {
+        obj.insert("output".to_string(), json!(output));
+    }
+    if let Some(h) = commit_hash.filter(|s| !s.trim().is_empty()) {
+        obj.insert("commitHash".to_string(), json!(h));
+    }
+    loc_env(dir, Value::Object(obj)).into_response()
+}
+
+fn git_action_err(err: String) -> Response {
+    tagged_error(StatusCode::BAD_REQUEST, "InvalidRequestError", &[], err)
+}
+
+fn extract_string_paths(body: &Value) -> Vec<String> {
+    if let Some(arr) = body.get("paths").and_then(Value::as_array) {
+        return arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+    }
+    if let Some(p) = body.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        return vec![p.to_string()];
+    }
+    Vec::new()
+}
+
 async fn run_git_post(dir: &str, args: Vec<String>) -> Response {
     match git::git_run_simple(FsPath::new(dir), &args).await {
-        Ok(out) => loc_env(dir, json!({ "ok": true, "output": out })).into_response(),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+        Ok(out) => git_action_ok(dir, out, None, None),
+        Err(err) => git_action_err(err),
     }
 }
 
-async fn git_stage(headers: HeaderMap, RawQuery(q): RawQuery, Json(b): Json<Value>) -> Response {
+async fn git_stage(
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+    body: Option<Json<Value>>,
+) -> Response {
     let dir = extract_directory(&headers, q.as_deref());
-    let mut args = vec!["add".into(), "--".into()];
-    if let Some(paths) = b.get("paths").and_then(Value::as_array) {
-        for p in paths {
-            if let Some(s) = p.as_str() {
-                args.push(s.to_string());
-            }
-        }
-    } else if let Some(p) = b.get("path").and_then(Value::as_str) {
-        args.push(p.to_string());
+    let b = body.map(|Json(v)| v).unwrap_or(Value::Null);
+    let all = b.get("all").and_then(Value::as_bool).unwrap_or(false);
+    let paths = extract_string_paths(&b);
+    let args = if all || paths.is_empty() {
+        vec!["add".into(), "-A".into()]
     } else {
-        args.push(".".into());
-    }
-    run_git_post(&dir, args).await
-}
-
-async fn git_unstage(headers: HeaderMap, RawQuery(q): RawQuery, Json(b): Json<Value>) -> Response {
-    let dir = extract_directory(&headers, q.as_deref());
-    let mut args = vec!["restore".into(), "--staged".into(), "--".into()];
-    if let Some(p) = b.get("path").and_then(Value::as_str) {
-        args.push(p.to_string());
-    } else {
-        args.push(".".into());
-    }
-    run_git_post(&dir, args).await
-}
-
-async fn git_discard(headers: HeaderMap, RawQuery(q): RawQuery, Json(b): Json<Value>) -> Response {
-    let dir = extract_directory(&headers, q.as_deref());
-    let p = b.get("path").and_then(Value::as_str).unwrap_or(".");
-    run_git_post(&dir, vec!["checkout".into(), "--".into(), p.into()]).await
-}
-
-async fn git_commit(headers: HeaderMap, RawQuery(q): RawQuery, Json(b): Json<Value>) -> Response {
-    let dir = extract_directory(&headers, q.as_deref());
-    let msg = b.get("message").and_then(Value::as_str).unwrap_or("chore: update");
-    run_git_post(&dir, vec!["commit".into(), "-m".into(), msg.into()]).await
-}
-
-async fn git_commit_undo(headers: HeaderMap, RawQuery(q): RawQuery) -> Response {
-    let dir = extract_directory(&headers, q.as_deref());
-    run_git_post(&dir, vec!["reset".into(), "--soft".into(), "HEAD~1".into()]).await
-}
-
-async fn git_fetch(headers: HeaderMap, RawQuery(q): RawQuery) -> Response {
-    let dir = extract_directory(&headers, q.as_deref());
-    run_git_post(&dir, vec!["fetch".into()]).await
-}
-
-async fn git_pull(headers: HeaderMap, RawQuery(q): RawQuery) -> Response {
-    let dir = extract_directory(&headers, q.as_deref());
-    run_git_post(&dir, vec!["pull".into()]).await
-}
-
-async fn git_push(headers: HeaderMap, RawQuery(q): RawQuery) -> Response {
-    let dir = extract_directory(&headers, q.as_deref());
-    run_git_post(&dir, vec!["push".into()]).await
-}
-
-async fn git_branch_checkout(headers: HeaderMap, RawQuery(q): RawQuery, Json(b): Json<Value>) -> Response {
-    let dir = extract_directory(&headers, q.as_deref());
-    let name = b.get("name").and_then(Value::as_str).unwrap_or("main");
-    let create = b.get("create").and_then(Value::as_bool).unwrap_or(false);
-    let args = if create {
-        vec!["checkout".into(), "-b".into(), name.into()]
-    } else {
-        vec!["checkout".into(), name.into()]
+        let mut a = vec!["add".into(), "--".into()];
+        a.extend(paths);
+        a
     };
     run_git_post(&dir, args).await
 }
 
-async fn git_branch_delete(headers: HeaderMap, RawQuery(q): RawQuery, Json(b): Json<Value>) -> Response {
+async fn git_unstage(
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+    body: Option<Json<Value>>,
+) -> Response {
     let dir = extract_directory(&headers, q.as_deref());
-    let name = b.get("name").and_then(Value::as_str).unwrap_or("");
-    run_git_post(&dir, vec!["branch".into(), "-d".into(), name.into()]).await
+    let b = body.map(|Json(v)| v).unwrap_or(Value::Null);
+    let all = b.get("all").and_then(Value::as_bool).unwrap_or(false);
+    let paths = extract_string_paths(&b);
+    match git::git_unstage_paths(FsPath::new(&dir), &paths, all).await {
+        Ok(out) => git_action_ok(&dir, out, None, None),
+        Err(err) => git_action_err(err),
+    }
 }
 
-async fn git_branch_rename(headers: HeaderMap, RawQuery(q): RawQuery, Json(b): Json<Value>) -> Response {
+async fn git_discard(
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+    body: Option<Json<Value>>,
+) -> Response {
     let dir = extract_directory(&headers, q.as_deref());
-    let from = b.get("from").and_then(Value::as_str).unwrap_or("");
-    let to = b.get("to").and_then(Value::as_str).unwrap_or("");
-    run_git_post(&dir, vec!["branch".into(), "-m".into(), from.into(), to.into()]).await
+    let b = body.map(|Json(v)| v).unwrap_or(Value::Null);
+    let paths = extract_string_paths(&b);
+    let untracked = b.get("untracked").and_then(Value::as_bool).unwrap_or(false);
+    match git::git_discard_paths(FsPath::new(&dir), &paths, untracked).await {
+        Ok(out) => git_action_ok(&dir, out, None, None),
+        Err(err) => git_action_err(err),
+    }
 }
 
-async fn git_branch_merge(headers: HeaderMap, RawQuery(q): RawQuery, Json(b): Json<Value>) -> Response {
+async fn git_commit(
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+    Json(b): Json<Value>,
+) -> Response {
     let dir = extract_directory(&headers, q.as_deref());
-    let name = b.get("name").and_then(Value::as_str).unwrap_or("");
-    run_git_post(&dir, vec!["merge".into(), name.into()]).await
+    let msg = b.get("message").and_then(Value::as_str).unwrap_or("").trim();
+    if msg.is_empty() {
+        return git_action_err("Commit message is required".to_string());
+    }
+    let amend = b.get("amend").and_then(Value::as_bool).unwrap_or(false);
+    match git::git_commit_create(FsPath::new(&dir), msg, amend).await {
+        Ok((out, hash)) => git_action_ok(&dir, out, Some(msg), hash),
+        Err(err) => git_action_err(err),
+    }
 }
 
-async fn git_stash_save(headers: HeaderMap, RawQuery(q): RawQuery, Json(b): Json<Value>) -> Response {
+async fn git_commit_undo(headers: HeaderMap, RawQuery(q): RawQuery) -> Response {
     let dir = extract_directory(&headers, q.as_deref());
-    let msg = b.get("message").and_then(Value::as_str).unwrap_or("WIP");
-    run_git_post(&dir, vec!["stash".into(), "push".into(), "-m".into(), msg.into()]).await
+    match git::git_commit_undo_safe(FsPath::new(&dir)).await {
+        Ok(out) => git_action_ok(&dir, out, Some("Last commit undone"), None),
+        Err(err) => git_action_err(err),
+    }
 }
 
-async fn git_stash_apply(headers: HeaderMap, RawQuery(q): RawQuery) -> Response {
+async fn git_fetch(
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+    body: Option<Json<Value>>,
+) -> Response {
     let dir = extract_directory(&headers, q.as_deref());
-    run_git_post(&dir, vec!["stash".into(), "apply".into()]).await
+    let b = body.map(|Json(v)| v).unwrap_or(Value::Null);
+    let mut args = vec!["fetch".to_string()];
+    if b.get("prune").and_then(Value::as_bool).unwrap_or(false) {
+        args.push("--prune".to_string());
+    }
+    if let Some(remote) = b.get("remote").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        args.push(remote.to_string());
+    } else {
+        args.push("--all".to_string());
+    }
+    run_git_post(&dir, args).await
 }
 
-async fn git_stash_pop(headers: HeaderMap, RawQuery(q): RawQuery) -> Response {
+async fn git_pull(
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+    body: Option<Json<Value>>,
+) -> Response {
     let dir = extract_directory(&headers, q.as_deref());
-    run_git_post(&dir, vec!["stash".into(), "pop".into()]).await
+    let b = body.map(|Json(v)| v).unwrap_or(Value::Null);
+    let mut args = vec!["pull".to_string()];
+    if b.get("rebase").and_then(Value::as_bool).unwrap_or(false) {
+        args.push("--rebase".to_string());
+    }
+    if let Some(remote) = b.get("remote").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        args.push(remote.to_string());
+    }
+    if let Some(branch) = b.get("branch").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        args.push(branch.to_string());
+    }
+    run_git_post(&dir, args).await
 }
 
-async fn git_stash_drop(headers: HeaderMap, RawQuery(q): RawQuery) -> Response {
+async fn git_push(
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+    body: Option<Json<Value>>,
+) -> Response {
     let dir = extract_directory(&headers, q.as_deref());
-    run_git_post(&dir, vec!["stash".into(), "drop".into()]).await
+    let b = body.map(|Json(v)| v).unwrap_or(Value::Null);
+    let remote = b.get("remote").and_then(Value::as_str);
+    let branch = b.get("branch").and_then(Value::as_str);
+    let set_upstream = b.get("setUpstream").and_then(Value::as_bool).unwrap_or(false);
+    match git::git_push_opts(FsPath::new(&dir), remote, branch, set_upstream).await {
+        Ok(out) => git_action_ok(&dir, out, None, None),
+        Err(err) => git_action_err(err),
+    }
 }
 
-async fn git_remote_add(headers: HeaderMap, RawQuery(q): RawQuery, Json(b): Json<Value>) -> Response {
+async fn git_branch_checkout(
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+    Json(b): Json<Value>,
+) -> Response {
     let dir = extract_directory(&headers, q.as_deref());
-    let name = b.get("name").and_then(Value::as_str).unwrap_or("origin");
-    let url = b.get("url").and_then(Value::as_str).unwrap_or("");
-    run_git_post(&dir, vec!["remote".into(), "add".into(), name.into(), url.into()]).await
+    let name = b.get("name").and_then(Value::as_str).unwrap_or("").trim();
+    if name.is_empty() {
+        return git_action_err("Branch name is required".to_string());
+    }
+    let create = b.get("create").and_then(Value::as_bool).unwrap_or(false);
+    let start_point = b.get("startPoint").and_then(Value::as_str);
+    match git::git_branch_checkout_opts(FsPath::new(&dir), name, create, start_point).await {
+        Ok(out) => git_action_ok(&dir, out, None, None),
+        Err(err) => git_action_err(err),
+    }
 }
 
-async fn git_remote_remove(headers: HeaderMap, RawQuery(q): RawQuery, Json(b): Json<Value>) -> Response {
+async fn git_branch_delete(
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+    Json(b): Json<Value>,
+) -> Response {
     let dir = extract_directory(&headers, q.as_deref());
-    let name = b.get("name").and_then(Value::as_str).unwrap_or("");
+    let name = b.get("name").and_then(Value::as_str).unwrap_or("").trim();
+    if name.is_empty() {
+        return git_action_err("Branch name is required".to_string());
+    }
+    let force = b.get("force").and_then(Value::as_bool).unwrap_or(false);
+    let flag = if force { "-D" } else { "-d" };
+    run_git_post(&dir, vec!["branch".into(), flag.into(), name.into()]).await
+}
+
+async fn git_branch_rename(
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+    Json(b): Json<Value>,
+) -> Response {
+    let dir = extract_directory(&headers, q.as_deref());
+    let old_name = b
+        .get("oldName")
+        .or_else(|| b.get("from"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let new_name = b
+        .get("newName")
+        .or_else(|| b.get("to"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if old_name.is_empty() || new_name.is_empty() {
+        return git_action_err("Both oldName and newName are required".to_string());
+    }
+    run_git_post(
+        &dir,
+        vec!["branch".into(), "-m".into(), old_name.into(), new_name.into()],
+    )
+    .await
+}
+
+async fn git_branch_merge(
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+    Json(b): Json<Value>,
+) -> Response {
+    let dir = extract_directory(&headers, q.as_deref());
+    let source = b
+        .get("source")
+        .or_else(|| b.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if source.is_empty() {
+        return git_action_err("Source branch is required".to_string());
+    }
+    let no_ff = b.get("noFf").and_then(Value::as_bool).unwrap_or(false);
+    let mut args = vec!["merge".to_string()];
+    if no_ff {
+        args.push("--no-ff".to_string());
+    }
+    args.push(source.to_string());
+    run_git_post(&dir, args).await
+}
+
+async fn git_stash_save(
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+    body: Option<Json<Value>>,
+) -> Response {
+    let dir = extract_directory(&headers, q.as_deref());
+    let b = body.map(|Json(v)| v).unwrap_or(Value::Null);
+    let mut args = vec!["stash".to_string(), "push".to_string()];
+    if b.get("includeUntracked").and_then(Value::as_bool).unwrap_or(false) {
+        args.push("-u".to_string());
+    }
+    if let Some(msg) = b.get("message").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("-m".to_string());
+        args.push(msg.to_string());
+    }
+    run_git_post(&dir, args).await
+}
+
+async fn git_stash_apply(
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+    body: Option<Json<Value>>,
+) -> Response {
+    let dir = extract_directory(&headers, q.as_deref());
+    let b = body.map(|Json(v)| v).unwrap_or(Value::Null);
+    let mut args = vec!["stash".to_string(), "apply".to_string()];
+    if let Some(idx) = b.get("index").and_then(Value::as_u64) {
+        args.push(format!("stash@{{{idx}}}"));
+    }
+    run_git_post(&dir, args).await
+}
+
+async fn git_stash_pop(
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+    body: Option<Json<Value>>,
+) -> Response {
+    let dir = extract_directory(&headers, q.as_deref());
+    let b = body.map(|Json(v)| v).unwrap_or(Value::Null);
+    let mut args = vec!["stash".to_string(), "pop".to_string()];
+    if let Some(idx) = b.get("index").and_then(Value::as_u64) {
+        args.push(format!("stash@{{{idx}}}"));
+    }
+    run_git_post(&dir, args).await
+}
+
+async fn git_stash_drop(
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+    body: Option<Json<Value>>,
+) -> Response {
+    let dir = extract_directory(&headers, q.as_deref());
+    let b = body.map(|Json(v)| v).unwrap_or(Value::Null);
+    let mut args = vec!["stash".to_string(), "drop".to_string()];
+    if let Some(idx) = b.get("index").and_then(Value::as_u64) {
+        args.push(format!("stash@{{{idx}}}"));
+    }
+    run_git_post(&dir, args).await
+}
+
+async fn git_remote_add(
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+    Json(b): Json<Value>,
+) -> Response {
+    let dir = extract_directory(&headers, q.as_deref());
+    let name = b.get("name").and_then(Value::as_str).unwrap_or("").trim();
+    let url = b.get("url").and_then(Value::as_str).unwrap_or("").trim();
+    if name.is_empty() || url.is_empty() {
+        return git_action_err("Remote name and URL are required".to_string());
+    }
+    run_git_post(
+        &dir,
+        vec!["remote".into(), "add".into(), name.into(), url.into()],
+    )
+    .await
+}
+
+async fn git_remote_remove(
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+    Json(b): Json<Value>,
+) -> Response {
+    let dir = extract_directory(&headers, q.as_deref());
+    let name = b.get("name").and_then(Value::as_str).unwrap_or("").trim();
+    if name.is_empty() {
+        return git_action_err("Remote name is required".to_string());
+    }
     run_git_post(&dir, vec!["remote".into(), "remove".into(), name.into()]).await
 }
 
-async fn git_clone(headers: HeaderMap, RawQuery(q): RawQuery, Json(b): Json<Value>) -> Response {
+async fn git_clone(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+    Json(b): Json<Value>,
+) -> Response {
     let dir = extract_directory(&headers, q.as_deref());
     let url = b.get("url").and_then(Value::as_str).unwrap_or("");
-    run_git_post(&dir, vec!["clone".into(), url.into()]).await
+    let parent_dir = b
+        .get("parentDir")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&dir);
+    let name = b.get("name").and_then(Value::as_str);
+    match git::git_clone_repo(url, parent_dir, name).await {
+        Ok(directory) => {
+            let _ = state.engine.ensure_project_v2_ex(&directory, true);
+            loc_env(&dir, json!({ "directory": directory })).into_response()
+        }
+        Err(err) => git_action_err(err),
+    }
 }
 
 async fn pty_list(
@@ -2166,9 +2733,24 @@ async fn session_synthetic(
 async fn session_export(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<impl IntoResponse, ApiError> {
+    RawQuery(q): RawQuery,
+) -> Result<Response, ApiError> {
+    let params = parse_query_params(q.as_deref());
+    let fmt = query_param(&params, "format").unwrap_or("json");
+    if fmt.eq_ignore_ascii_case("markdown") || fmt.eq_ignore_ascii_case("md") {
+        let md = state.engine.export_session_markdown(&id)?;
+        return Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/markdown; charset=utf-8")
+            .header(
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{id}.md\""),
+            )
+            .body(Body::from(md))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()));
+    }
     let exported = state.engine.export_session_v2(&id)?;
-    Ok(Json(DataEnvelope { data: exported }))
+    Ok(Json(DataEnvelope { data: exported }).into_response())
 }
 
 async fn session_import(
@@ -2269,7 +2851,7 @@ async fn websearch_run(
     let Ok(client) = reqwest::Client::builder()
         .http1_only()
         .timeout(Duration::from_secs(15))
-        .user_agent("Mozilla/5.0 OnethyCode-Rust")
+        .user_agent("Mozilla/5.0 OnethyCode")
         .build()
     else {
         return (
@@ -2444,10 +3026,14 @@ async fn debug_locations(headers: HeaderMap, RawQuery(q): RawQuery) -> impl Into
     Json(vec![LocationPublicRef { directory: dir }])
 }
 
-async fn server_pair() -> impl IntoResponse {
-    let code = format!("{:06}", (onethy_storage::v2_store::now_ms().unsigned_abs() % 1_000_000));
-    let expires_at = onethy_storage::v2_store::now_ms() + 300_000;
-    Json(json!({ "code": code, "expiresAt": expires_at }))
+async fn server_pair(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    let port = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|h| h.rsplit(':').next())
+        .and_then(|p| p.parse::<u16>().ok())
+        .unwrap_or(4096);
+    Json(state.engine.pairing.create(port, 300))
 }
 
 async fn mcp_upsert(
@@ -2524,7 +3110,7 @@ async fn session_revert_stage(
         .get("messageID")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let restore_files = body.get("files").and_then(Value::as_bool).unwrap_or(false);
+    let restore_files = body.get("files").and_then(Value::as_bool).unwrap_or(true);
     let revert = state.engine.stage_revert_v2(&id, msg_id, restore_files)?;
     Ok(Json(DataEnvelope { data: revert }))
 }
@@ -2551,6 +3137,39 @@ async fn session_context(
 ) -> Result<impl IntoResponse, ApiError> {
     let msgs = state.engine.session_context_v2(&id)?;
     Ok(Json(DataEnvelope { data: msgs }))
+}
+
+async fn session_context_breakdown(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+) -> Result<impl IntoResponse, ApiError> {
+    let dir = extract_directory(&headers, q.as_deref());
+    let data = state
+        .engine
+        .session_context_breakdown_v2(&id, Some(FsPath::new(&dir)))?;
+    Ok(Json(DataEnvelope { data }))
+}
+
+async fn context_ui_page() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        include_str!("context_ui.html"),
+    )
+}
+
+async fn btw_ui_page() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        include_str!("btw_ui.html"),
+    )
 }
 
 async fn session_inbox_list(
@@ -2789,7 +3408,7 @@ async fn git_commit_get(headers: HeaderMap, RawQuery(q): RawQuery) -> Response {
     let hash = query_param(&params, "hash").unwrap_or("HEAD");
     match git::git_commit_detail(FsPath::new(&dir), hash).await {
         Ok(detail) => loc_env(&dir, detail).into_response(),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+        Err(err) => git_action_err(err),
     }
 }
 
@@ -3038,268 +3657,26 @@ async fn generate_text(
 
 async fn generate_image(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
     Json(body): Json<Value>,
 ) -> Response {
-    let keys = state.engine.saved_keys_map();
-    let requested_provider = body
-        .get("model")
-        .and_then(|m| m.get("providerID"))
-        .and_then(Value::as_str)
-        .map(str::to_ascii_lowercase);
-    let requested_model = body
-        .get("model")
-        .and_then(|m| m.get("id"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty());
-    let prompt = body.get("prompt").and_then(Value::as_str).unwrap_or("");
-    if prompt.trim().is_empty() {
-        return tagged_error(
-            StatusCode::BAD_REQUEST,
-            "InvalidRequestError",
-            &[],
-            "prompt is required for image generation",
-        );
+    let dir = extract_directory(&headers, q.as_deref());
+    match state
+        .engine
+        .generate_images_v2(&body, Some(FsPath::new(&dir)))
+        .await
+    {
+        Ok(data) => Json(DataEnvelope { data }).into_response(),
+        Err(msg) if msg.contains("prompt is required") => {
+            tagged_error(StatusCode::BAD_REQUEST, "InvalidRequestError", &[], msg)
+        }
+        Err(msg) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "_tag": "ProviderRequestError", "message": msg, "error": msg })),
+        )
+            .into_response(),
     }
-
-    let lookup_key = |provider: &str, envs: &[&str]| -> Option<String> {
-        keys.get(provider)
-            .cloned()
-            .or_else(|| envs.iter().find_map(|e| std::env::var(e).ok()))
-            .filter(|k| !k.trim().is_empty())
-    };
-    let openai_key = lookup_key("openai", &["OPENAI_API_KEY"]);
-    let google_key = lookup_key("google", &["GOOGLE_API_KEY", "GEMINI_API_KEY"])
-        .or_else(|| lookup_key("gemini", &["GEMINI_API_KEY"]));
-    let openrouter_key = lookup_key("openrouter", &["OPENROUTER_API_KEY"]);
-
-    let chosen = match requested_provider.as_deref() {
-        Some("google") | Some("gemini") => ("google", google_key.clone()),
-        Some("openrouter") => ("openrouter", openrouter_key.clone()),
-        Some("openai") => ("openai", openai_key.clone()),
-        _ => {
-            if openai_key.is_some() {
-                ("openai", openai_key.clone())
-            } else if google_key.is_some() {
-                ("google", google_key.clone())
-            } else {
-                ("openrouter", openrouter_key.clone())
-            }
-        }
-    };
-    let (provider, Some(api_key)) = chosen else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "error": "No API key configured for image generation (supported: openai, google/gemini, openrouter)"
-            })),
-        )
-            .into_response();
-    };
-
-    let Ok(client) = reqwest::Client::builder()
-        .http1_only()
-        .timeout(Duration::from_secs(90))
-        .build()
-    else {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "http client failed" })),
-        )
-            .into_response();
-    };
-
-    let aspect = body.get("aspect").and_then(Value::as_str);
-    let size = body
-        .get("size")
-        .and_then(Value::as_str)
-        .unwrap_or(match aspect {
-            Some("16:9") | Some("4:3") | Some("3:2") => "1536x1024",
-            Some("9:16") | Some("3:4") | Some("2:3") => "1024x1536",
-            _ => "1024x1024",
-        });
-
-    let images: Vec<Value> = match provider {
-        "openai" => {
-            let model = requested_model.unwrap_or("gpt-image-1");
-            let n = body.get("n").and_then(Value::as_u64).unwrap_or(1).clamp(1, 4);
-            let resp = match client
-                .post("https://api.openai.com/v1/images/generations")
-                .bearer_auth(&api_key)
-                .json(&json!({
-                    "model": model,
-                    "prompt": prompt,
-                    "n": n,
-                    "size": size,
-                    "response_format": "b64_json"
-                }))
-                .send()
-                .await
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    return (
-                        StatusCode::BAD_GATEWAY,
-                        Json(json!({ "error": e.to_string() })),
-                    )
-                        .into_response();
-                }
-            };
-            let status = resp.status();
-            let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-            if !status.is_success() {
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({ "error": format!("openai image api returned {status}: {val}") })),
-                )
-                    .into_response();
-            }
-            val.get("data")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|item| {
-                            item.get("b64_json").and_then(Value::as_str).map(|b64| {
-                                json!({
-                                    "type": "image",
-                                    "data": b64,
-                                    "mime": "image/png",
-                                    "base64": b64,
-                                    "mimeType": "image/png",
-                                })
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        }
-        "google" => {
-            let model = requested_model.unwrap_or("gemini-2.0-flash-preview-image-generation");
-            let url = format!(
-                "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-            );
-            let resp = match client
-                .post(&url)
-                .query(&[("key", api_key.as_str())])
-                .json(&json!({
-                    "contents": [{ "parts": [{ "text": prompt }] }],
-                    "generationConfig": { "responseModalities": ["IMAGE", "TEXT"] }
-                }))
-                .send()
-                .await
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    return (
-                        StatusCode::BAD_GATEWAY,
-                        Json(json!({ "error": e.to_string() })),
-                    )
-                        .into_response();
-                }
-            };
-            let status = resp.status();
-            let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-            if !status.is_success() {
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({ "error": format!("google image api returned {status}: {val}") })),
-                )
-                    .into_response();
-            }
-            val.get("candidates")
-                .and_then(Value::as_array)
-                .map(|cands| {
-                    cands
-                        .iter()
-                        .flat_map(|c| {
-                            c.get("content")
-                                .and_then(|ct| ct.get("parts"))
-                                .and_then(Value::as_array)
-                                .cloned()
-                                .unwrap_or_default()
-                        })
-                        .filter_map(|part| {
-                            let inline = part.get("inlineData")?;
-                            let b64 = inline.get("data").and_then(Value::as_str)?;
-                            let mime = inline
-                                .get("mimeType")
-                                .and_then(Value::as_str)
-                                .unwrap_or("image/png");
-                            Some(json!({
-                                "type": "image",
-                                "data": b64,
-                                "mime": mime,
-                                "base64": b64,
-                                "mimeType": mime,
-                            }))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        }
-        _ => {
-            let model = requested_model.unwrap_or("google/gemini-2.5-flash-image-preview");
-            let resp = match client
-                .post("https://openrouter.ai/api/v1/chat/completions")
-                .bearer_auth(&api_key)
-                .header("HTTP-Referer", "https://onethycode.local")
-                .header("X-Title", "OnethyCode")
-                .json(&json!({
-                    "model": model,
-                    "messages": [{ "role": "user", "content": prompt }],
-                    "modalities": ["image", "text"]
-                }))
-                .send()
-                .await
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    return (
-                        StatusCode::BAD_GATEWAY,
-                        Json(json!({ "error": e.to_string() })),
-                    )
-                        .into_response();
-                }
-            };
-            let status = resp.status();
-            let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-            if !status.is_success() {
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({ "error": format!("openrouter image api returned {status}: {val}") })),
-                )
-                    .into_response();
-            }
-            val.get("choices")
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
-                .and_then(|ch| ch.get("message"))
-                .and_then(|m| m.get("images"))
-                .and_then(Value::as_array)
-                .map(|imgs| {
-                    imgs.iter()
-                        .filter_map(|img| {
-                            let url = img.get("image_url").and_then(|u| u.get("url")).and_then(Value::as_str)?;
-                            let rest = url.strip_prefix("data:")?;
-                            let (meta, b64) = rest.split_once(";base64,")?;
-                            let mime = if meta.is_empty() { "image/png" } else { meta };
-                            Some(json!({
-                                "type": "image",
-                                "data": b64,
-                                "mime": mime,
-                                "base64": b64,
-                                "mimeType": mime,
-                            }))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        }
-    };
-
-    Json(DataEnvelope {
-        data: json!({ "images": images }),
-    })
-    .into_response()
 }
 
 async fn generate_decisions(
@@ -3338,8 +3715,19 @@ async fn media_get(Path(hash): Path<String>) -> Response {
     let file_path = data_dir.join("media").join(&hash);
     match fs::read(&file_path) {
         Ok(bytes) => {
-            let mime = guess_mime(&file_path);
-            ([(header::CONTENT_TYPE, mime)], Body::from(bytes)).into_response()
+            let mime = if file_path.extension().is_some() {
+                guess_mime(&file_path)
+            } else {
+                onethy_core::v2_engine::detect_media_mime(&bytes)
+            };
+            (
+                [
+                    (header::CONTENT_TYPE, mime),
+                    (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+                ],
+                Body::from(bytes),
+            )
+                .into_response()
         }
         Err(_) => (StatusCode::NOT_FOUND, Json(json!({ "error": "media not found" }))).into_response(),
     }
@@ -3469,7 +3857,8 @@ pub async fn serve_web_asset(Path(file): Path<String>) -> Response {
                 return (
                     [
                         (header::CONTENT_TYPE, mime),
-                        (header::CACHE_CONTROL, "no-cache"),
+                        (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
+                        (header::PRAGMA, "no-cache"),
                     ],
                     Body::from(patched),
                 )
@@ -3480,42 +3869,586 @@ pub async fn serve_web_asset(Path(file): Path<String>) -> Response {
 
     if file.starts_with("index-") && file.ends_with(".js") {
         if let Ok(text) = String::from_utf8(bytes.clone()) {
-            let patch = r#"platform:`web`,async openDirectoryPickerDialog(){const r=await fetch("/api/experimental/desktop/pick-directory",{method:"POST"});if(!r.ok)return null;const d=await r.json();return d.path||null},async openFilePickerDialog(o={}){const r=await fetch("/api/experimental/desktop/pick-files",{method:"POST"});if(!r.ok)return null;const d=await r.json();const paths=Array.isArray(d.paths)?d.paths:[];return o&&o.multiple?paths:(paths[0]||null)},openLink(u){if(!u)return;if(/^https?:|^mailto:/i.test(u)){window.open(u,"_blank","noopener,noreferrer");return}fetch("/api/experimental/desktop/open-path",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path:u})})},async openPath(path,app){await fetch("/api/experimental/desktop/open-path",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path,app})})},async revealPath(path){const r=await fetch("/api/experimental/desktop/reveal-path",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path})});return r.ok},async notify(title,body){const r=await fetch("/api/experimental/desktop/notify",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({title,body})});return r.ok},async checkUpdate(){const r=await fetch("/api/experimental/desktop/check-updates");if(!r.ok)return null;return r.json()},async downloadUpdate(){const r=await fetch("/api/experimental/desktop/download-update",{method:"POST"});if(!r.ok)throw new Error("HTTP "+r.status);return r.json()},async readLogs(o={}){const p=new URLSearchParams();if(o.source)p.set("source",o.source);if(o.level)p.set("level",o.level);if(o.search)p.set("search",o.search);if(o.lines)p.set("lines",String(o.lines));const r=await fetch("/api/experimental/logs?"+p.toString());if(!r.ok)throw new Error("HTTP "+r.status);return r.json()},async exportDebugLogs(){const r=await fetch("/api/experimental/logs/export",{method:"POST"});if(!r.ok)throw new Error("HTTP "+r.status);const d=await r.json();return d.path},draftStore:"#;
+            let patch = r#"platform:`web`,async openDirectoryPickerDialog(o={}){const r=await fetch("/api/experimental/desktop/pick-directory",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({title:o&&o.title,multiple:!!(o&&o.multiple)})});if(!r.ok)return null;const d=await r.json();return o&&o.multiple?(Array.isArray(d.paths)?d.paths:(d.path?[d.path]:null)):(d.path||null)},async openFilePickerDialog(o={}){const r=await fetch("/api/experimental/desktop/pick-files",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({title:o&&o.title,multiple:!!(o&&o.multiple)})});if(!r.ok)return null;const d=await r.json();const paths=Array.isArray(d.paths)?d.paths:[];return o&&o.multiple?paths:(paths[0]||null)},async openFilePathPickerDialog(o={}){const r=await fetch("/api/experimental/desktop/pick-files",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({title:o&&o.title,multiple:!!(o&&o.multiple)})});if(!r.ok)return[];const d=await r.json();return Array.isArray(d.paths)?d.paths:[]},openLink(u){if(!u)return;if(/^https?:|^mailto:/i.test(u)){window.open(u,"_blank","noopener,noreferrer");return}fetch("/api/experimental/desktop/open-path",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path:u})})},async openPath(path,app){await fetch("/api/experimental/desktop/open-path",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path,app})})},async revealPath(path){const r=await fetch("/api/experimental/desktop/reveal-path",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path})});return r.ok},async notify(title,body){const r=await fetch("/api/experimental/desktop/notify",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({title,body})});return r.ok},async checkUpdate(){const r=await fetch("/api/experimental/desktop/check-updates");if(!r.ok)return null;return r.json()},async downloadUpdate(){const r=await fetch("/api/experimental/desktop/download-update",{method:"POST"});if(!r.ok)throw new Error("HTTP "+r.status);return r.json()},async readLogs(o={}){const p=new URLSearchParams();if(o.source)p.set("source",o.source);if(o.level)p.set("level",o.level);if(o.search)p.set("search",o.search);if(o.lines)p.set("lines",String(o.lines));const r=await fetch("/api/experimental/logs?"+p.toString());if(!r.ok)throw new Error("HTTP "+r.status);return r.json()},async exportDebugLogs(){const r=await fetch("/api/experimental/logs/export",{method:"POST"});if(!r.ok)throw new Error("HTTP "+r.status);const d=await r.json();return d.path},draftStore:"#;
             let mut patched = text
                 .replace("platform:`web`,draftStore:", patch)
                 .replace("platform:\"web\",draftStore:", patch);
 
-            // Replace the fallback iframe browser tab with OnethyCode's full Native Browser UI.
-            let browser_patterns = [
-                (
-                    "W(Ke,{get when(){return e.auxActiveTab()===`browser`}",
-                    "W(Ke,{get when(){return e.auxActiveTab()===`terminal`}",
-                    r#"W(Ke,{get when(){return e.auxActiveTab()===`browser`},get children(){const f=document.createElement("iframe");f.src="/api/browser/ui";f.title="OnethyCode Native Browser";f.style.cssText="width:100%;height:100%;border:0;flex:1;min-height:0;background:#050811;";return f}}),"#,
-                ),
-                (
-                    "b(E,{get when(){return e.auxActiveTab()===`browser`}",
-                    "b(E,{get when(){return e.auxActiveTab()===`terminal`}",
-                    r#"b(E,{get when(){return e.auxActiveTab()===`browser`},get children(){const f=document.createElement("iframe");f.src="/api/browser/ui";f.title="OnethyCode Native Browser";f.style.cssText="width:100%;height:100%;border:0;flex:1;min-height:0;background:#050811;";return f}}),"#,
-                ),
-            ];
-            for (browser_start, browser_end, native_browser_match) in browser_patterns {
-                if let (Some(a), Some(rel_b)) = (
-                    patched.find(browser_start),
-                    patched
-                        .find(browser_start)
-                        .and_then(|s| patched[s..].find(browser_end)),
-                ) {
+            // Unify the right sidebar: remove the redundant extra OnethyCode aux sidebar (DI/EI)
+            // completely and register ALL OnethyCode side panels (Navegador Nativo, Contexto menu,
+            // Logs do Sistema, Revisão Linha a Linha) directly inside the native `region: "side"`
+            // panel (the exact same sidebar used by BTW, Arquivos, Contexto, Revisão and Terminal).
+            let hz_start = "Hz=e=>{let t=e.sessions,[n,i]=z(),a=/(Mac|iPhone|iPad)/.test(navigator.platform);if(e.add(Ni,";
+            let hz_end = ",Uz=ki(";
+            if let Some(a) = patched.find(hz_start) {
+                if let Some(rel_b) = patched[a..].find(hz_end) {
                     let b = a + rel_b;
-                    patched.replace_range(a..b, native_browser_match);
-                    break;
+                    let native_side_browser = r#"Hz=e=>{let t=e.sessions,i=e.layout,pt=()=>/^pt/i.test(navigator.language||""),lblBrowser=()=>pt()?"Navegador":e.t(`tab.title`),lblLogs=()=>pt()?"Logs do Sistema":"System Logs",lblReview=()=>pt()?"Revisão Linha a Linha":"Line Review",lblCtx=()=>pt()?"Contexto":"Context",openTab=id=>{let s=t.current();s&&i.open(`${e.id}:${id}`,s,{tab:`select`})},openCtx=()=>{let s=t.current();s&&i.open(`context:main`,s,{tab:`select`})};e.add(Ni,()=>{let s=t.current();if(!s)return;return{id:`open`,title:lblBrowser(),group:e.t(`command.category.view`),bind:`ctrl+alt+b`,editable:!0,enabled:!0,run:()=>openTab(`main`)}}),e.add(ji,()=>{let s=t.current();if(!s)return;return{menu:`session.panel`,id:`open`,title:lblBrowser(),icon:`globe`,keybind:`browser.open`,order:15,opened:i.state(`${e.id}:main`,s)!==`closed`,run:()=>openTab(`main`)}}),e.add(ji,()=>{let s=t.current();if(!s)return;return{menu:`session.panel`,id:`context-open`,title:lblCtx(),icon:`status`,order:25,opened:i.state(`context:main`,s)!==`closed`,run:openCtx}}),e.add(ji,()=>{let s=t.current();if(!s)return;return{menu:`session.panel`,id:`logs-open`,title:lblLogs(),icon:`terminal`,order:40,opened:i.state(`${e.id}:logs`,s)!==`closed`,run:()=>openTab(`logs`)}}),e.add(ji,()=>{let s=t.current();if(!s)return;return{menu:`session.panel`,id:`codereview-open`,title:lblReview(),icon:`review`,order:45,opened:i.state(`${e.id}:codereview`,s)!==`closed`,run:()=>openTab(`codereview`)}});let mkTab=(id,icon,titleFn)=>({id,get title(){return titleFn()},label:()=>(()=>{var el=Vz(),sp=el.firstChild;return r(el,W(J,{name:icon,class:`shrink-0`}),sp),r(sp,titleFn),el})(),dom:{tab:`session-side-panel-${id}-tab`,panel:`session-side-panel-${id}-tabpanel`}});let mkFrame=(src,title)=>{const f=document.createElement("iframe");f.src=src;f.title=title;f.allow="clipboard-read; clipboard-write";f.style.cssText="width:100%;height:100%;border:0;flex:1;min-height:0;display:block;background:transparent;";return f};let tabBrowser=mkTab(`main`,`globe`,lblBrowser),tabLogs=mkTab(`logs`,`terminal`,lblLogs),tabReview=mkTab(`codereview`,`review`,lblReview);e.add(ta,()=>({id:`main`,region:`side`,list:x=>x.open.includes(`main`)?[tabBrowser]:[],closed:()=>({icon:`globe`}),render:()=>mkFrame("/api/browser/ui","Navegador OnethyCode")})),e.add(ta,()=>({id:`logs`,region:`side`,list:x=>x.open.includes(`logs`)?[tabLogs]:[],closed:()=>({icon:`terminal`}),render:()=>mkFrame("/api/logs/ui","Logs do Sistema")})),e.add(ta,()=>({id:`codereview`,region:`side`,list:x=>x.open.includes(`codereview`)?[tabReview]:[],closed:()=>({icon:`review`}),render:x=>{const sid=x&&x.session&&x.session.id?encodeURIComponent(x.session.id):"";const dir=x&&x.session&&x.session.directory?encodeURIComponent(x.session.directory):"";return mkFrame(`/api/review/ui?session=${sid}&directory=${dir}`,"Revisão Linha a Linha")}}))}"#;
+                    let native_side_browser = if cfg!(windows) && std::env::var_os("ONETHY_NATIVE_BROWSER_ENGINE").is_some() {
+                        native_side_browser.replace(";let tabBrowser=", r#";let nativeTitles=new Map(),nativeClosing=new Set(),nativeActive=null,nativeFrame=null,nativeSessionKey=null,nativeCall=(action,id)=>fetch(`/api/browser/native-preview/${action}`,{method:`POST`,headers:{"Content-Type":"application/json"},body:JSON.stringify({tab_id:Number(id)})}).then(r=>{if(!r.ok)throw Error(`HTTP ${r.status}`)}).catch(err=>{if(action===`close`)nativeClosing.delete(id);if(action===`select`&&nativeActive===Number(id))nativeActive=null;console.error(`Navegador nativo:`,err)});let nativeStatusBusy=false,nativeForegroundRevision=0,nativeDiagnosticRevision=null;setInterval(async()=>{if(nativeStatusBusy||nativeFrame)return;nativeStatusBusy=true;try{let response=await fetch(`/api/browser/native-preview/status`,{cache:`no-store`});if(!response.ok)return;let status=await response.json(),session=t.current();if(status.running&&status.foregroundRevision!==nativeDiagnosticRevision){nativeDiagnosticRevision=status.foregroundRevision;console.info(`Navegador nativo: estado do painel`,{session:!!session,active:status.active,revision:status.foregroundRevision})}if(session?.location&&i.ready()&&status.running&&Number.isSafeInteger(status.foregroundRevision)&&status.foregroundRevision>nativeForegroundRevision&&Number.isSafeInteger(status.active)&&Array.isArray(status.tabs)&&status.tabs.length){if(!e.tabs.list().some(tab=>tab.session?.key===session.key)){e.tabs.open({server:session.server.id,id:session.id},{focus:false});return}let claim=`${session.key??session.id}:${status.foregroundRevision}`;if(window.__onethyNativePanelClaim!==claim){window.__onethyNativePanelClaim=claim;try{i.open(`${e.id}:main`,session,{tab:`select`});setTimeout(()=>{let current=t.current(),state=i.state(`${e.id}:main`,session),side=i.side.opened(session);console.info(`Navegador nativo: diagnóstico de abertura`,JSON.stringify({session:session.key,current:current?.key,state,side,frame:!!nativeFrame,connected:!!nativeFrame?.isConnected,domFrames:document.querySelectorAll(`iframe`).length}));if(window.__onethyNativePanelClaim===claim&&current?.key===session.key&&state!==`visible`){window.__onethyNativePanelClaim=null;nativeForegroundRevision=0}},1000)}catch(err){if(window.__onethyNativePanelClaim===claim)window.__onethyNativePanelClaim=null;throw err}}nativeForegroundRevision=status.foregroundRevision}}catch(err){console.error(`Navegador nativo: falha ao sincronizar painel`,err)}finally{nativeStatusBusy=false}},1500);window.addEventListener(`message`,ev=>{if(ev.origin!==location.origin||!nativeFrame||ev.source!==nativeFrame.contentWindow||ev.data?.type!==`onethy-native-tabs`||!Array.isArray(ev.data.tabs))return;let session=t.current(),sessionKey=session?.key??session?.id??null,sessionChanged=sessionKey!==nativeSessionKey,live=new Set(ev.data.tabs.map(tab=>String(tab.id)));nativeSessionKey=sessionKey;for(let id of nativeClosing)if(!live.has(id))nativeClosing.delete(id);for(let id of nativeTitles.keys())if(!live.has(id)){nativeClosing.add(id);nativeTitles.delete(id);if(session&&i.state(`${e.id}:native-${id}`,session)!==`closed`)i.close(`${e.id}:native-${id}`,session);nativeClosing.delete(id)}for(let tab of ev.data.tabs){if(!Number.isSafeInteger(tab.id)||tab.id<=0||nativeClosing.has(String(tab.id)))continue;let id=String(tab.id),title=String(tab.title||tab.url||`Nova aba`);if(nativeTitles.get(id)!==title){nativeTitles.set(id,title);const label=document.getElementById(`session-side-panel-native-${id}-tab`);if(label){label.title=title;const text=label.querySelector(`[data-native-tab-title]`);if(text)text.textContent=title}}if(session&&i.state(`${e.id}:native-${tab.id}`,session)===`closed`)i.open(`${e.id}:native-${tab.id}`,session,{tab:`append`,background:true})}if(session&&Number.isSafeInteger(ev.data.active)&&live.has(String(ev.data.active))&&nativeActive!==ev.data.active){nativeActive=ev.data.active;if(!sessionChanged)i.open(`${e.id}:native-${nativeActive}`,session,{tab:`select`})}if(ev.data.active==null)nativeActive=null});e.add(ta,()=>({id:`native-pages`,region:`side`,transient:true,list:x=>x.open.filter(id=>/^native-[1-9][0-9]*$/.test(id)).map(id=>{let tab=mkTab(id,`globe`,()=>nativeTitles.get(id.slice(7))||`Página`),label=tab.label;tab.label=()=>{let node=label(),text=node.lastElementChild;if(text)text.setAttribute(`data-native-tab-title`,``);return node};return tab}),closed:()=>false,close:x=>{let id=x.tab.id.slice(7);if(nativeClosing.has(id))return;nativeClosing.add(id);nativeTitles.delete(id);nativeCall(`close`,id)},render:x=>{let id=x.tab.id.slice(7);if(nativeActive!==Number(id)){nativeActive=Number(id);nativeCall(`select`,id)}if(!nativeFrame)nativeFrame=mkFrame(`/api/browser/native-preview`,`Navegador nativo experimental`);return nativeFrame}}));let tabBrowser="#)
+                            .replace("render:()=>mkFrame(\"/api/browser/ui\",\"Navegador OnethyCode\")", "render:()=>{if(!nativeFrame)nativeFrame=mkFrame(\"/api/browser/native-preview\",\"Navegador nativo experimental\");return nativeFrame}")
+                    } else {
+                        native_side_browser.to_string()
+                    };
+                    patched.replace_range(a..b, &native_side_browser);
                 }
             }
+
+            // Hard-neutralize EI() (extra icon rail) and DI() (extra OnethyCode aux sidebar)
+            // while preserving SolidJS event delegation (`l(['click','input','keydown'])`) and `var OI=...`.
+            if let Some(ei_start) = patched.find("function EI(){") {
+                if let Some(rel_end) = patched[ei_start..].find("l([`click`,`input`,`keydown`]);var OI=t(") {
+                    let di_end = ei_start + rel_end;
+                    patched.replace_range(
+                        ei_start..di_end,
+                        "function EI(){return null}function DI(){return null}",
+                    );
+                }
+            }
+
+            patched = patched
+                .replace(
+                    "r(a,W(H,{get when(){return!m()},get children(){return[W(EI,{}),W(UA,{})]}}),null),r(i,W(H,{get when(){return!m()},get children(){return W(DI,{})}}),null)",
+                    "r(a,W(H,{get when(){return!m()},get children(){return W(UA,{})}}),null)",
+                )
+                .replace(
+                    "e.$$click=()=>g.toggleAuxOpen()",
+                    "e.$$click=()=>{const b=document.querySelector('[data-slot=\"session-review-toggle\"] button');if(b)b.click()}",
+                )
+                .replace(
+                    "onSelect:()=>r.toggleAuxOpen()",
+                    "onSelect:()=>{const b=document.querySelector('[data-slot=\"session-review-toggle\"] button');if(b)b.click()}",
+                )
+                .replace(
+                    "onSelect:()=>{r.setFilesMode(`tree`),r.openAuxTab(`files`)}",
+                    "onSelect:()=>{t.trigger(`file.browse`)}",
+                )
+                .replace(
+                    "onSelect:()=>r.openFilesSearch()",
+                    "onSelect:()=>{t.trigger(`file.browse`)}",
+                )
+                .replace(
+                    "n.platform===`desktop`?await e.onAddProject():u(e=>!e)",
+                    "(n.platform===`desktop`||!!n.openDirectoryPickerDialog)?await e.onAddProject():u(e=>!e)",
+                )
+                .replace(
+                    "i.platform===`desktop`&&A()",
+                    "(i.platform===`desktop`||!!i.revealPath)&&A()",
+                )
+                .replace(
+                    "t.platform===`desktop`&&!!t.revealPath",
+                    "!!t.revealPath",
+                )
+                .replace(
+                    ",{id:`extensions`,labelEn:`Extensions`,labelPt:`Extensions`,icon:OE}",
+                    "",
+                )
+                .replace(
+                    r#"mN=t(`<span class="text-[10.5px] text-v2-text-text-faint">10`)"#,
+                    r#"mN=t(`<span class="text-[10.5px] text-v2-text-text-faint">9`)"#,
+                )
+                .replace(
+                    ",{id:`workbench.customizations.extensions`,title:u(`Manage Extensions`,`Gerenciar Extensões`),category:`OnethyCode`,slash:`extensions`,onSelect:()=>e(`/customizations/extensions`)}",
+                    "",
+                )
+                .replace(
+                    "inboxShowAll:!1}),F=0,I=async e=>{",
+                    "inboxShowAll:!1,archivedLoaded:!1,hookCount:0}),F=0,I=async e=>{",
+                )
+                .replace(
+                    "P(`agentCount`,0),P(`pluginCount`,0)",
+                    "P(`agentCount`,0),P(`pluginCount`,0),P(`hookCount`,0)",
+                )
+                .replace(
+                    "e.sdk.api.plugin.list({location:t}).then(e=>P(`pluginCount`,e.data.length)).catch(()=>void 0)",
+                    r#"e.sdk.api.plugin.list({location:t}).then(e=>P(`pluginCount`,e.data.length)).catch(()=>void 0),fetch("/api/experimental/hooks?directory="+encodeURIComponent(t.directory||"")).then(r=>r.json()).then(d=>P(`hookCount`,Array.isArray(d?.data)?d.data.length:0)).catch(()=>void 0)"#,
+                )
+                .replace(
+                    "hooks:a||void 0,",
+                    "hooks:(N.hookCount||a)||void 0,",
+                )
+                .replace(
+                    "a&&P(`archivedSessions`,a.data)",
+                    "a&&(P(`archivedSessions`,a.data),P(`archivedLoaded`,!0))",
+                )
+                .replace(
+                    "P(`archivedSessions`,[]),P(`loading`,!1)",
+                    "P(`archivedSessions`,[]),P(`archivedLoaded`,!1),P(`loading`,!1)",
+                )
+                .replace(
+                    "!e||t!==`connected`||!n||N.archivedSessions.length>0||I({includeArchived:!0})",
+                    "!e||t!==`connected`||!n||N.archivedLoaded||N.archivedSessions.length>0||I({includeArchived:!0})",
+                )
+                .replace(
+                    "function GA(){let e={enabled:!1,tier:`default`,thinkingRouting:!0,selectedModels:void 0};if(typeof localStorage>`u`)return e;try{let t=localStorage.getItem(WA);if(!t)return e;let n=JSON.parse(t),r=n.tier===`efficiency`||n.tier===`balanced`||n.tier===`intelligence`?n.tier:`default`,i=Array.isArray(n.selectedModels)&&n.selectedModels.every(e=>typeof e==`string`)&&n.selectedModels.length>0?n.selectedModels:void 0;return{enabled:n.enabled===!0,tier:r,thinkingRouting:n.thinkingRouting!==!1,selectedModels:i}}catch{return e}}var[KA,qA]=$e({...GA(),lastDecision:void 0});function JA(){if(typeof localStorage<`u`)try{let e={enabled:KA.enabled,tier:KA.tier,thinkingRouting:KA.thinkingRouting,selectedModels:KA.selectedModels};localStorage.setItem(WA,JSON.stringify(e))}catch{}}",
+                    "function GA(){let e={enabled:!1,tier:`default`,thinkingRouting:!1,selectedModels:void 0};if(typeof localStorage>`u`)return e;try{let t=localStorage.getItem(WA);if(!t)return e;let n=JSON.parse(t),r=n.tier===`efficiency`||n.tier===`balanced`||n.tier===`intelligence`?n.tier:`default`,i=Array.isArray(n.selectedModels)&&n.selectedModels.every(e=>typeof e==`string`)&&n.selectedModels.length>0?n.selectedModels:void 0;return{enabled:n.enabled===!0,tier:r,thinkingRouting:n.v2===1?n.thinkingRouting===!0:!1,selectedModels:i}}catch{return e}}var[KA,qA]=$e({...GA(),lastDecision:void 0});function JA(){if(typeof localStorage<`u`)try{let e={v2:1,enabled:KA.enabled,tier:KA.tier,thinkingRouting:KA.thinkingRouting,selectedModels:KA.selectedModels};localStorage.setItem(WA,JSON.stringify(e))}catch{}}",
+                )
+                .replace(
+                    "disable(){U(()=>{qA(`enabled`,!1),JA()})},toggleEnabled(){U(()=>{qA(`enabled`,!KA.enabled),JA()})},",
+                    "disable(){U(()=>{qA(`enabled`,!1),qA(`lastDecision`,void 0),JA()})},toggleEnabled(){U(()=>{let n=!KA.enabled;qA(`enabled`,n),n||qA(`lastDecision`,void 0),JA()})},",
+                )
+                .replace(
+                    r#"le=e=>{let t=h.activeServer()??d.visible[0]??d.list[0];if(!t)return;let n=Un.key(t);g.unhideProject(pt(e)),h.activeServerCtx()?.projects.touch(e),f.home.setSelection({server:n,directory:e}),m.newDraft({server:n,directory:e},``)}"#,
+                    r#"le=async e=>{let t=h.activeServer()??d.visible[0]??d.list[0];if(!t)return;let n=Un.key(t),ctx=h.activeServerCtx();const added=ctx?await ctx.projects.add(e).catch(()=>void 0):void 0;const dir=added?.worktree||e;g.unhideProject(pt(dir)),ctx?.projects.touch(dir),f.home.setSelection({server:n,directory:dir}),m.newDraft({server:n,directory:dir},``)}"#,
+                )
+                .replace(
+                    r#"we=async()=>{let e=h.activeServer()??y.visible[0]??y.list[0];e?S({server:e,title:T(`Add Project Folder`,`Adicionar Pasta de Projeto`),onSelect:e=>{let t=Array.isArray(e)?e[0]:e;t&&Ce(t)}}):P(`showAddProjectInput`,!N.showAddProjectInput)}"#,
+                    r#"we=async()=>{let e=h.activeServer()??y.visible[0]??y.list[0];e?S({server:e,title:T(`Add Project Folder`,`Adicionar Pasta de Projeto`),onSelect:e=>{let t=Array.isArray(e)?e[0]:e;t&&Ce(t)}}):P(`showAddProjectInput`,!N.showAddProjectInput)},__onethyGitHook=(typeof window!=="undefined"&&(window.__onethyAddProjectForGit=async(keepRoute=!0)=>{let srv=h.activeServer()??y.visible[0]??y.list[0],ctx=h.activeServerCtx();if(!srv||!ctx)return!1;const applyDir=async dir=>{let t=String(dir||"").trim();if(!t)return!1;let added=await ctx.projects.add(t).catch(()=>void 0);let work=added?.worktree||t,sk=Un.key(srv);_.unhideProject(pt(work)),ctx.projects.touch(work),b.home.setSelection({server:sk,directory:work});L({variant:`success`,title:T(`Project opened`,`Projeto aberto`),description:added?.name?.trim()||Wi(work)||work});if(!keepRoute)await x.newDraft({server:sk,directory:work},``);return!0};return await new Promise(resolve=>{S({server:srv,title:T(`Add or Open Project Folder`,`Adicionar ou Abrir Pasta de Projeto`),onSelect:sel=>{let p=Array.isArray(sel)?sel[0]:sel;if(!p){resolve(!1);return}applyDir(p).then(resolve).catch(()=>resolve(!1))}})})}))"#,
+                )
+                .replace(
+                    "routeForPrompt(e,t,n){let r=ui({promptText:e,candidates:t,selectedKeys:KA.selectedModels,tier:KA.tier,thinkingRouting:KA.thinkingRouting,activeProviderID:n?.activeProviderID,favorites:n?.favorites,recents:n?.recents});return r&&qA(`lastDecision`,r),r}",
+                    "routeForPrompt(e,t,n){if(!KA.enabled)return;let r=ui({promptText:e,candidates:t,selectedKeys:KA.selectedModels,tier:KA.tier,thinkingRouting:KA.thinkingRouting,activeProviderID:n?.activeProviderID,favorites:n?.favorites,recents:n?.recents});return r&&qA(`lastDecision`,r),r}",
+                );
 
             if patched.len() != text.len() {
                 return (
                     [
                         (header::CONTENT_TYPE, mime),
+                        (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
+                        (header::PRAGMA, "no-cache"),
+                    ],
+                    Body::from(patched),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    if file.starts_with("host-apis-") && file.ends_with(".js") {
+        if let Ok(text) = String::from_utf8(bytes.clone()) {
+            let patched = text.replace(
+                "if(He(t.platform,r.server)===`native`&&t.platform===`desktop`){",
+                r#"if(typeof t.openDirectoryPickerDialog==="function"&&(z.local(r.server)||/^(127\.0\.0\.1|localhost|\[::1\])$/i.test((r.server?.http?.url??"").replace(/^https?:\/\//i,"").split(/[/:]/)[0]))){"#,
+            );
+            if patched.len() != text.len() {
+                return (
+                    [
+                        (header::CONTENT_TYPE, mime),
+                        (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
+                        (header::PRAGMA, "no-cache"),
+                    ],
+                    Body::from(patched),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    if file.starts_with("current-tool-state-") && file.ends_with(".js") {
+        if let Ok(text) = String::from_utf8(bytes.clone()) {
+            let patched = text.replace(
+                "if(e.name===`patch`)return n;if(e.name===`read`&&e.state.status===`completed`&&E(f(e)))return!0;if(e.name!==`edit`&&e.name!==`write`)return;if(!n)return!1;let r=p(e).files;return!Array.isArray(r)||r.length===0||!r.every(e=>!!e&&typeof e==`object`&&`status`in e&&e.status===`deleted`)",
+                "if([`edit`,`edit_file`,`write`,`write_file`,`patch`,`apply_patch`,`delete_file`].includes(e.name))return!0;if((e.name===`read`||e.name===`read_file`)&&e.state.status===`completed`&&E(f(e)))return!0",
+            );
+            if patched.len() != text.len() {
+                return (
+                    [
+                        (header::CONTENT_TYPE, mime),
+                        (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
+                        (header::PRAGMA, "no-cache"),
+                    ],
+                    Body::from(patched),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    if file.starts_with("promise-") && file.ends_with(".js") {
+        if let Ok(text) = String::from_utf8(bytes.clone()) {
+            let patched = text.replace(
+                "function N(e,t){if(!t||t.length===0)return[...e];let n=new Set(t),r=e.filter(e=>n.has(A(e.providerID,e.id)));return r.length>0?r:[...e]}",
+                "function N(e,t){if(!t||t.length===0)return[...e];let n=new Set(t);return e.filter(e=>n.has(A(e.providerID,e.id)))}",
+            );
+            if patched.len() != text.len() {
+                return (
+                    [
+                        (header::CONTENT_TYPE, mime),
+                        (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
+                        (header::PRAGMA, "no-cache"),
+                    ],
+                    Body::from(patched),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    if file.starts_with("server-unavailable-panel-") && file.ends_with(".js") {
+        if let Ok(text) = String::from_utf8(bytes.clone()) {
+            let patched = text.replace(
+                "flex flex-wrap items-center justify-between gap-2.5 p-3 rounded-lg bg-v2-surface-surface-raised border border-v2-border-border-base shrink-0",
+                "onethy-fusion-auto-strip hidden",
+            );
+            if patched.len() != text.len() {
+                return (
+                    [
+                        (header::CONTENT_TYPE, mime),
+                        (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
+                        (header::PRAGMA, "no-cache"),
+                    ],
+                    Body::from(patched),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    if file.starts_with("current-") && !file.starts_with("current-tool-state-") && file.ends_with(".js") {
+        if let Ok(text) = String::from_utf8(bytes.clone()) {
+            let patched = text
+                .replace(
+                    "[`edit`,`write`,`patch`,`apply_patch`].includes(e.name)?`edit`:",
+                    "[`edit`,`edit_file`,`write`,`write_file`,`patch`,`apply_patch`,`delete_file`].includes(e.name)?`edit`:",
+                )
+                .replace(
+                    "function ks(e){return e.queryClient.fetchQuery(Os(e.scope,e.project)).then(t=>e.setGlobalStore(`project`,t.map(t=>Ss(t,e.queryClient.getQueryData(bs(e.scope,t.id))))))}",
+                    "function ks(e){return e.queryClient.fetchQuery({...Os(e.scope,e.project),staleTime:0}).then(t=>e.setGlobalStore(`project`,t.map(t=>Ss(t,e.queryClient.getQueryData(bs(e.scope,t.id))))))}",
+                )
+                .replace(
+                    "function y(e){return u.api.location.get({location:{directory:e}}).then(async e=>(await f.project.refresh(),r.touch(e.project.id),h().find(t=>t.id===e.project.id))).catch(e=>{$o({variant:`error`,title:a.t(`common.requestFailed`),description:us(e,a.t)})})}",
+                    r#"function y(e){return u.api.location.get({location:{directory:e}}).then(async res=>{await f.project.refresh();const pid=res?.project?.id,canon=res?.project?.canonical||res?.directory||e;pid&&r.touch(pid);return h().find(t=>t.id===pid)||h().find(t=>R(t.worktree)===R(canon))||(pid?{id:pid,canonical:canon,worktree:canon,name:canon.split(/[/\\]/).filter(Boolean).pop()||canon,time:{created:Date.now(),updated:Date.now(),active:Date.now()},sandboxes:[],worktrees:[{directory:canon}]}:void 0)}).catch(e=>{$o({variant:`error`,title:a.t(`common.requestFailed`),description:us(e,a.t)})})}"#,
+                );
+            if patched.len() != text.len() {
+                return (
+                    [
+                        (header::CONTENT_TYPE, mime),
+                        (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
+                        (header::PRAGMA, "no-cache"),
+                    ],
+                    Body::from(patched),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    if file.starts_with("view-") && file.ends_with(".js") {
+        if let Ok(text) = String::from_utf8(bytes.clone()) {
+            if text.contains("No open project workspace") {
+                let patched = text
+                    .replace(
+                        r#"return(()=>{var e=Le(),t=e.firstChild,r=t.nextSibling;return n(e,h(y,{size:28,class:`text-v2-icon-icon-muted`}),t),n(t,()=>M(`No open project workspace`,`Nenhum projeto aberto`)),n(r,()=>M(`Select or open a project in the sidebar to manage commits, branches, stashes, worktrees, and remotes.`,`Selecione ou abra um projeto na barra lateral para gerenciar commits, branches, stashes, worktrees e remotes.`)),e})()"#,
+                        r#"return(()=>{var el=Le(),t=el.firstChild,r=t.nextSibling;n(el,h(y,{size:28,class:`text-v2-icon-icon-muted`}),t);n(t,()=>M(`No open project workspace`,`Nenhum projeto aberto`));n(r,()=>M(`Select or open a project to manage commits, branches, stashes, worktrees, and remotes.`,`Selecione ou adicione um projeto para gerenciar commits, branches, stashes, worktrees e remotes.`));const btn=document.createElement("button");btn.type="button";btn.className="mt-3 inline-flex h-8 items-center gap-2 rounded-[6px] bg-v2-text-text-base px-3.5 text-[12px] font-medium text-v2-background-bg-base hover:opacity-90 cursor-pointer";btn.innerHTML=`<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 10v6"/><path d="M9 13h6"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg><span>${M("Add Project","Adicionar projeto")}</span>`;btn.onclick=()=>void window.__onethyAddProjectForGit?.(!0);el.appendChild(btn);return el})()"#,
+                    )
+                    .replace(
+                        r#"n(s,()=>M(`Initialize Git Repository`,`Inicializar Repositório Git`)),n(t,h(f,{get when(){return oe()},children:e=>(()=>{var t=Be();return n(t,e),t})()}),null),d(()=>o.disabled=Q()),t})()"#,
+                        r#"n(s,()=>M(`Initialize Git Repository`,`Inicializar Repositório Git`)),(()=>{const btn=document.createElement("button");btn.type="button";btn.className="mt-2 inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-v2-border-border-base bg-v2-background-bg-layer-01 px-3 text-[12px] font-medium text-v2-text-text-base hover:bg-v2-overlay-simple-overlay-hover cursor-pointer";btn.innerHTML=`<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 10v6"/><path d="M9 13h6"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg><span>${M("Open Another Project","Abrir / Adicionar outro projeto")}</span>`;btn.onclick=()=>void window.__onethyAddProjectForGit?.(!0);t.appendChild(btn)})(),n(t,h(f,{get when(){return oe()},children:e=>(()=>{var t=Be();return n(t,e),t})()}),null),d(()=>o.disabled=Q()),t})()"#,
+                    )
+                    .replace(
+                        r#"n(b,h(T,{placement:`bottom`,get value(){return M(`Refresh`,`Atualizar`)},get children(){var e=we();return e.$$click=()=>void Hn(),n(e,h(C,{name:`refresh`,size:`small`,class:`size-3.5`})),d(()=>e.disabled=Q()),e}}),null)"#,
+                        r#"(()=>{const btn=document.createElement("button");btn.type="button";btn.className="inline-flex h-7 items-center gap-1.5 rounded-[5px] border border-v2-border-border-base bg-v2-background-bg-layer-01 px-2 text-[11.5px] font-medium text-v2-text-text-base hover:bg-v2-overlay-simple-overlay-hover cursor-pointer";btn.title=M("Add or switch project folder","Adicionar ou trocar pasta de projeto");btn.innerHTML=`<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 10v6"/><path d="M9 13h6"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg><span>${M("Project","+ Projeto")}</span>`;btn.onclick=()=>void window.__onethyAddProjectForGit?.(!0);b.appendChild(btn)})(),n(b,h(T,{placement:`bottom`,get value(){return M(`Refresh`,`Atualizar`)},get children(){var e=we();return e.$$click=()=>void Hn(),n(e,h(C,{name:`refresh`,size:`small`,class:`size-3.5`})),d(()=>e.disabled=Q()),e}}),null)"#,
+                    );
+                if patched.len() != text.len() {
+                    return (
+                        [
+                            (header::CONTENT_TYPE, mime),
+                            (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
+                            (header::PRAGMA, "no-cache"),
+                        ],
+                        Body::from(patched),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
+
+    if file.starts_with("route-") && file.ends_with(".js") {
+        if let Ok(text) = String::from_utf8(bytes.clone()) {
+            let mut patched = text.clone();
+            if patched.contains("CustomizationsRoute") {
+                patched = patched
+                    .replace(
+                        ",{id:`extensions`,titleEn:`Extensions`,titlePt:`Extensões`,descEn:`Manage installed extensions, update checks, and runtime modules.`,descPt:`Gerencie extensões instaladas, atualizações e módulos de runtime.`,icon:_}",
+                        "",
+                    )
+                    .replace(
+                        "a(o,{get when(){return t()===`extensions`},get children(){return a(Rn,{})}})",
+                        "a(o,{get when(){return t()===`extensions`},get children(){return a(Me,{})}})",
+                    )
+                    .replace(
+                        "let n=await e.sdk.api.file.list({path:X,location:t}).then(e=>e.data.filter(e=>e.type===`file`&&e.path.endsWith(`.json`))).catch(()=>[])",
+                        r#"let __gh=await fetch("/api/experimental/hooks?directory="+encodeURIComponent(t?.directory||"")).then(r=>r.json()).then(d=>Array.isArray(d?.data)?d.data:[]).catch(()=>[]),n=await e.sdk.api.file.list({path:X,location:t}).then(e=>e.data.filter(e=>e.type===`file`&&e.path.endsWith(`.json`))).catch(()=>[])"#,
+                    )
+                    .replace(
+                        "f(`hooks`,a),f(`logLines`,",
+                        "f(`hooks`,[...a,...__gh.filter(x=>!a.some(y=>y.id===x.id))]),f(`logLines`,",
+                    );
+            }
+            if patched.contains("pd.register({name:`edit`") {
+                patched = patched
+                    .replace(
+                        "function sd(e){return e.state.status!==`error`&&(e.name===`edit`||e.name===`write`||e.name===`patch`)}",
+                        "function sd(e){return e.state.status!==`error`&&[`edit`,`edit_file`,`write`,`write_file`,`patch`,`apply_patch`,`delete_file`].includes(e.name)}",
+                    )
+                    .replace(
+                        "e.name===`patch`||e.name===`edit`||e.name===`write`",
+                        "[`patch`,`apply_patch`,`edit`,`edit_file`,`write`,`write_file`,`delete_file`].includes(e.name)",
+                    )
+                    .replace(
+                        "(e.name===`edit`||e.name===`write`||e.name===`patch`)&&n",
+                        "[`edit`,`edit_file`,`write`,`write_file`,`patch`,`apply_patch`,`delete_file`].includes(e.name)&&n",
+                    )
+                    .replace(
+                        "let t=e.tools[0]?.name;return t===`edit`||t===`write`?t:`patch`",
+                        "let t=e.tools[0]?.name;return t===`edit`||t===`edit_file`?`edit`:t===`write`||t===`write_file`?`write`:`patch`",
+                    )
+                    .replace(
+                        "if(e.tool===`read`||e.tool===`edit`||e.tool===`write`)return xn(n.path??``)",
+                        "if([`read`,`read_file`,`edit`,`edit_file`,`write`,`write_file`,`delete_file`].includes(e.tool))return xn(n.path??``)",
+                    )
+                    .replace(
+                        "[`edit`,`ui.messagePart.title.edit`],[`write`,`ui.messagePart.title.write`]",
+                        "[`edit`,`ui.messagePart.title.edit`],[`edit_file`,`ui.messagePart.title.edit`],[`write`,`ui.messagePart.title.write`],[`write_file`,`ui.messagePart.title.write`],[`delete_file`,`Excluir`],[`apply_patch`,`ui.tool.patch`]",
+                    )
+                    .replace(
+                        "case`edit`:return t.t(`ui.messagePart.title.edit`);case`write`:return t.t(`ui.messagePart.title.write`);case`patch`:return t.t(`ui.tool.patch`);",
+                        "case`edit`:case`edit_file`:return t.t(`ui.messagePart.title.edit`);case`write`:case`write_file`:return t.t(`ui.messagePart.title.write`);case`patch`:case`apply_patch`:return t.t(`ui.tool.patch`);case`delete_file`:return`Excluir`;",
+                    )
+                    .replace(
+                        "pd.register({name:`generate_image`,render(e){return M(O,{get when(){return!(e.status===`completed`&&(e.images?.length??0)>0)},get children(){return M(no,h(e,{icon:`glasses`,get trigger(){return{title:`Image generation`,subtitle:Fu(e.input).prompt}},hideDetails:!0}))}})}})",
+                        "pd.register({name:`generate_image`,render(e){return M(O,{get when(){return!(e.status===`completed`&&(e.images?.length??0)>0)},get children(){return M(no,h(e,{icon:`glasses`,get trigger(){return{title:`Image generation`,subtitle:Fu(e.input).prompt}},hideDetails:!0}))}})}}),[`edit_file`,`write_file`,`delete_file`,`apply_patch`].forEach(n=>{let fn=pd.render(`patch`);fn&&pd.register({name:n,render:fn})})",
+                    );
+            }
+            if patched.len() != text.len() {
+                return (
+                    [
+                        (header::CONTENT_TYPE, mime),
+                        (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
+                        (header::PRAGMA, "no-cache"),
+                    ],
+                    Body::from(patched),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    if file.starts_with("tab-") && file.ends_with(".js") {
+        if let Ok(text) = String::from_utf8(bytes.clone()) {
+            if text.contains("session-usage-content") {
+                let replacement = r#"export default function ContextTab(props){const f=document.createElement("iframe");const build=()=>{const id=props&&props.session&&props.session.id?props.session.id:"";return id?"/api/context/ui?session="+encodeURIComponent(id):"/api/context/ui"};let last=build();f.src=last;f.title="Contexto";f.style.cssText="width:100%;height:100%;border:0;flex:1;min-height:0;display:block;background:#111111;";let seen=false;const iv=setInterval(()=>{if(f.isConnected)seen=true;else if(seen){clearInterval(iv);return}const next=build();if(next!==last){last=next;f.src=next}},500);return f}"#;
+                return (
+                    [
+                        (header::CONTENT_TYPE, mime),
                         (header::CACHE_CONTROL, "no-cache"),
+                    ],
+                    Body::from(replacement),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    if file.starts_with("list-") && file.ends_with(".js") {
+        if let Ok(text) = String::from_utf8(bytes.clone()) {
+            let patched = text
+                .replace(
+                    "var R=e=>e.provider.id===`opencode`&&(!e.cost||e.cost.input===0);",
+                    "var R=e=>e.id.endsWith(`:free`)||e.id===`openrouter/free`||e.provider.id===`opencode`&&(!e.cost||e.cost.input===0);",
+                )
+                .replace(
+                    "let h=e=>{let t=L(e),n=d().get(t);return n===`hide`?!1:n===`show`||c().has(t)||u().has(t)?!0:!Number.isFinite(o().get(t)??NaN)}",
+                    "let h=e=>{let t=L(e),n=d().get(t);if(n===`hide`)return!1;if(n===`show`)return!0;let k=/-\\d{4}-\\d{2}-\\d{2}$/.exec(e.modelID);return!(k&&a().some(x=>x.provider.id===e.providerID&&x.id===e.modelID.slice(0,k.index)))}",
+                );
+            if patched.len() != text.len() {
+                return (
+                    [
+                        (header::CONTENT_TYPE, mime),
+                        (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
+                        (header::PRAGMA, "no-cache"),
+                    ],
+                    Body::from(patched),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    if file.starts_with("server-unavailable-panel-") && file.ends_with(".css") {
+        if let Ok(text) = String::from_utf8(bytes.clone()) {
+            if text.contains(".model-dialog") {
+                let extra_css = r#"
+[data-component=dialog-v2]:has(.model-dialog) [data-slot=dialog-container]{width:min(100vw - 24px,600px)!important;max-height:min(660px,calc(100vh - 40px))!important;border:1px solid var(--v2-border-border-base)!important;box-shadow:0 20px 50px rgba(0,0,0,.45)!important}
+.model-dialog [data-component=search-list] [data-slot=search-list-header]{padding-inline:10px 10px!important;padding-block:12px 4px!important}
+.model-dialog [data-component=search-list] [data-slot=search-list-row]{height:34px!important;padding-inline:8px 6px!important;gap:8px!important;border:1px solid transparent;transition:background-color .1s ease,border-color .1s ease}
+.model-dialog [data-component=search-list] [data-slot=search-list-row][aria-current=true]{background:color-mix(in srgb,var(--v2-overlay-simple-overlay-hover) 65%,transparent);border-color:var(--v2-border-border-muted)}
+.onethy-mdl-top{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px 8px;border-bottom:1px solid var(--v2-border-border-muted);background:var(--v2-surface-surface-raised)}
+.onethy-mdl-top-left{display:flex;align-items:center;gap:7px;min-width:0}
+.onethy-mdl-top-title{font-size:13px;font-weight:600;color:var(--v2-text-text-base);letter-spacing:-.01em}
+.onethy-mdl-top-sub{font-size:11px;color:var(--v2-text-text-faint);font-family:var(--v2-font-family-mono,monospace);white-space:nowrap}
+.onethy-mdl-top-actions{display:flex;align-items:center;gap:5px;flex-shrink:0}
+.onethy-mdl-act{display:inline-flex;align-items:center;gap:4px;height:24px;padding:0 8px;border-radius:6px;border:1px solid var(--v2-border-border-base);background:var(--v2-background-bg-base);color:var(--v2-text-text-muted);font-size:11px;font-weight:500;cursor:pointer;transition:all .12s ease}
+.onethy-mdl-act:hover{color:var(--v2-text-text-base);background:var(--v2-overlay-simple-overlay-hover);border-color:var(--v2-border-border-strong)}
+.onethy-mdl-filters{display:flex;align-items:center;gap:5px;padding:6px 10px;border-bottom:1px solid var(--v2-border-border-muted);overflow-x:auto;scrollbar-width:none;flex-shrink:0}
+.onethy-mdl-filters::-webkit-scrollbar{display:none}
+.onethy-mdl-sep{width:1px;height:14px;background:var(--v2-border-border-muted);flex-shrink:0;margin:0 2px}
+.onethy-mdl-chip{display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 8px;border-radius:999px;border:1px solid var(--v2-border-border-muted);background:transparent;color:var(--v2-text-text-muted);font-size:11px;font-weight:500;white-space:nowrap;cursor:pointer;flex-shrink:0;transition:all .12s ease}
+.onethy-mdl-chip:hover{color:var(--v2-text-text-base);background:var(--v2-overlay-simple-overlay-hover)}
+.onethy-mdl-chip[data-selected=true]{background:var(--v2-text-text-base);color:var(--v2-background-bg-base);border-color:var(--v2-text-text-base);font-weight:600}
+.onethy-mdl-chip-cnt{font-size:10px;opacity:.75;font-family:var(--v2-font-family-mono,monospace)}
+.onethy-mdl-sec-badge{margin-inline-start:auto;font-size:10.5px;font-family:var(--v2-font-family-mono,monospace);color:var(--v2-text-text-faint);background:var(--v2-surface-surface-raised);border:1px solid var(--v2-border-border-muted);border-radius:999px;padding:0 6px;line-height:16px;flex-shrink:0}
+.onethy-mdl-meta{display:inline-flex;align-items:center;gap:4px;margin-inline-start:auto;flex-shrink:0}
+.onethy-mdl-tag{display:inline-flex;align-items:center;gap:3px;height:19px;padding:0 5.5px;border-radius:4px;font-size:10px;font-weight:500;line-height:1;border:1px solid var(--v2-border-border-muted);color:var(--v2-text-text-muted);background:var(--v2-surface-surface-raised);white-space:nowrap}
+.onethy-mdl-tag--think{color:#a78bfa;border-color:rgba(167,139,250,.28);background:rgba(139,92,246,.1)}
+.onethy-mdl-tag--vis{color:#38bdf8;border-color:rgba(56,189,248,.25);background:rgba(14,165,233,.09)}
+.onethy-mdl-tag--ctx{font-family:var(--v2-font-family-mono,monospace);font-variant-numeric:tabular-nums;color:var(--v2-text-text-faint);background:transparent}
+.onethy-mdl-star{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:5px;color:var(--v2-icon-icon-muted);opacity:.35;cursor:pointer;transition:opacity .12s,color .12s,background-color .12s}
+[data-slot=search-list-row]:hover .onethy-mdl-star,[data-slot=search-list-row][data-active] .onethy-mdl-star{opacity:.85}
+.onethy-mdl-star:hover{opacity:1!important;background:var(--v2-overlay-simple-overlay-hover);color:var(--v2-text-text-base)}
+.onethy-mdl-star[data-fav=true]{opacity:1!important;color:#f59e0b}
+.onethy-mdl-foot{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding:8px 10px;border-top:1px solid var(--v2-border-border-muted);background:var(--v2-surface-surface-raised);flex-wrap:wrap}
+.onethy-mdl-foot-toggles{display:none!important}
+.onethy-mdl-top-actions .onethy-mdl-act:nth-child(2){display:none}
+.onethy-mdl-foot-toggles{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;flex:1}
+.onethy-mdl-pill{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 9px;border-radius:7px;border:1px solid var(--v2-border-border-base);background:var(--v2-background-bg-base);color:var(--v2-text-text-muted);font-size:11.5px;font-weight:500;cursor:pointer;transition:all .14s ease}
+.onethy-mdl-pill:hover{color:var(--v2-text-text-base);border-color:var(--v2-border-border-strong)}
+.onethy-mdl-pill[data-on=auto]{background:rgba(16,185,129,.12);color:#34d399;border-color:rgba(16,185,129,.35)}
+.onethy-mdl-pill[data-on=think]{background:rgba(139,92,246,.13);color:#a78bfa;border-color:rgba(167,139,250,.38)}
+.onethy-dot{width:6px;height:6px;border-radius:999px;background:currentColor;opacity:.45;flex-shrink:0}
+.onethy-mdl-pill[data-on] .onethy-dot{opacity:1;box-shadow:0 0 6px currentColor}
+.onethy-hub{width:318px;max-width:calc(100vw - 24px);padding:6px;display:flex;flex-direction:column;gap:8px}
+.onethy-hub-sec{display:flex;flex-direction:column;gap:7px;padding:8px 9px;border-radius:8px;border:1px solid var(--v2-border-border-muted);background:color-mix(in srgb,var(--v2-surface-surface-raised) 65%,transparent)}
+.onethy-hub-head{display:flex;align-items:center;justify-content:space-between;gap:8px;cursor:pointer}
+.onethy-hub-title-wrap{display:flex;align-items:flex-start;gap:7px;min-width:0;flex:1}
+.onethy-hub-ic{width:22px;height:22px;border-radius:6px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;background:var(--v2-background-bg-base);border:1px solid var(--v2-border-border-muted);color:var(--v2-icon-icon-muted);margin-top:1px}
+.onethy-hub-ic[data-tone=auto]{color:#34d399;border-color:rgba(16,185,129,.35);background:rgba(16,185,129,.1)}
+.onethy-hub-ic[data-tone=think]{color:#a78bfa;border-color:rgba(167,139,250,.35);background:rgba(139,92,246,.11)}
+.onethy-hub-ic[data-tone=perm]{color:#38bdf8;border-color:rgba(56,189,248,.3);background:rgba(14,165,233,.09)}
+.onethy-hub-t{font-size:12px;font-weight:600;color:var(--v2-text-text-base);line-height:1.25}
+.onethy-hub-d{font-size:10.5px;color:var(--v2-text-text-faint);line-height:1.3;margin-top:1px}
+.onethy-sw{position:relative;width:32px;height:18px;border-radius:999px;border:1px solid var(--v2-border-border-base);background:var(--v2-background-bg-base);flex-shrink:0;cursor:pointer;transition:all .15s ease;padding:0}
+.onethy-sw::after{content:"";position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:999px;background:var(--v2-text-text-faint);transition:transform .15s ease,background-color .15s ease}
+.onethy-sw[data-on=true]{background:rgba(16,185,129,.25);border-color:rgba(16,185,129,.55)}
+.onethy-sw[data-on=true]::after{transform:translateX(14px);background:#34d399}
+.onethy-sw[data-tone=think][data-on=true]{background:rgba(139,92,246,.26);border-color:rgba(167,139,250,.58)}
+.onethy-sw[data-tone=think][data-on=true]::after{background:#a78bfa}
+.onethy-tier-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px}
+.onethy-tier-btn{display:flex;flex-direction:column;align-items:flex-start;gap:1px;padding:6px 8px;border-radius:6px;border:1px solid var(--v2-border-border-muted);background:var(--v2-background-bg-base);color:var(--v2-text-text-muted);text-align:left;cursor:pointer;transition:all .12s ease}
+.onethy-tier-btn:hover{border-color:var(--v2-border-border-strong);color:var(--v2-text-text-base)}
+.onethy-tier-btn[data-active=true]{background:rgba(16,185,129,.12);border-color:rgba(16,185,129,.45);color:var(--v2-text-text-base)}
+.onethy-tier-lbl{font-size:11.5px;font-weight:600;line-height:1.2}
+.onethy-tier-sub{font-size:10px;color:var(--v2-text-text-faint);line-height:1.2}
+.onethy-tier-btn[data-active=true] .onethy-tier-lbl{color:#34d399}
+.onethy-seg{display:flex;flex-wrap:wrap;gap:4px}
+.onethy-seg-btn{flex:1 1 auto;min-width:48px;height:24px;padding:0 7px;border-radius:6px;border:1px solid var(--v2-border-border-muted);background:var(--v2-background-bg-base);color:var(--v2-text-text-muted);font-size:11px;font-weight:500;cursor:pointer;transition:all .12s ease;text-align:center}
+.onethy-seg-btn:hover{color:var(--v2-text-text-base);border-color:var(--v2-border-border-strong)}
+.onethy-seg-btn[data-active=true]{background:rgba(56,189,248,.14);border-color:rgba(56,189,248,.45);color:#38bdf8;font-weight:600}
+.onethy-seg-btn[data-active=auto]{background:rgba(139,92,246,.16);border-color:rgba(167,139,250,.48);color:#a78bfa;font-weight:600}
+.onethy-seg-btn[data-active=perm]{background:rgba(16,185,129,.13);border-color:rgba(16,185,129,.42);color:#34d399;font-weight:600}
+.onethy-hub-link{display:flex;align-items:center;justify-content:space-between;width:100%;padding:5px 7px;border-radius:6px;border:1px dashed var(--v2-border-border-base);background:transparent;color:var(--v2-text-text-muted);font-size:11px;font-weight:500;cursor:pointer;transition:all .12s ease}
+.onethy-hub-link:hover{background:var(--v2-overlay-simple-overlay-hover);color:var(--v2-text-text-base);border-style:solid}
+.onethy-opt-col{display:flex;flex-direction:column;gap:1px;min-width:0;padding:1px 0}
+.onethy-opt-name{font-size:12px;font-weight:500;color:var(--v2-text-text-base);line-height:1.25}
+.onethy-opt-desc{font-size:10.5px;color:var(--v2-text-text-faint);line-height:1.25;white-space:normal}
+.onethy-think-pill-on{background:rgba(139,92,246,.14)!important;color:#a78bfa!important;border:1px solid rgba(167,139,250,.38)!important}
+[data-action=composer-model],[data-action=composer-fusion],[data-action=composer-effort],[data-action=composer-autopilot]{border-radius:7px!important}
+"#;
+                let mut patched = text;
+                patched.push_str(extra_css);
+                return (
+                    [
+                        (header::CONTENT_TYPE, mime),
+                        (header::CACHE_CONTROL, "no-cache"),
+                    ],
+                    Body::from(patched),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    if file.starts_with("server-unavailable-panel-") && file.ends_with(".js") {
+        if let Ok(text) = String::from_utf8(bytes.clone()) {
+            let patched = text
+                .replace(
+                    "let s=a.thinkingRouting()&&t!==void 0&&e.mode()===`normal`?xt(bt(t),Object.keys(o.variants??{})):void 0;",
+                    "let s=a.thinkingRouting()&&!r.variant.current()&&t!==void 0&&e.mode()===`normal`?xt(bt(t),Object.keys(o.variants??{})):void 0;",
+                )
+                .replace(
+                    "P=e=>e.source.type===`git`?e.source.repository:e.source.path,",
+                    "P=e=>e?.source?.type===`git`?e.source.repository:e?.source?.path??e?.path??e?.value??``,",
+                )
+                .replace(
+                    "models:e=>{let t=e.trim();return[...t?r().filter(e=>ua(t,[e.name,e.id,e.provider.name])):i()].sort((e,t)=>e.name.localeCompare(t.name))}",
+                    r#"models:e=>{let t=e.trim(),rk=m=>{let l=(m.id||"").toLowerCase(),sn=/-\d{4}-\d{2}-\d{2}$/.test(l)?1:0,sc=l.startsWith("gpt-6.3")?960:l.startsWith("gpt-6.2")?950:l.startsWith("gpt-6.1")?940:l.startsWith("gpt-6")?930:l.startsWith("gpt-5.6")?910:l.startsWith("gpt-5")?885:l.includes("opus-4.6")||l.includes("4.6-opus")?955:l.includes("sonnet-4.6")||l.includes("4.6-sonnet")?945:l.includes("opus-4.5")||l.includes("4.5-opus")?935:l.includes("sonnet-4.5")||l.includes("4.5-sonnet")?925:l.includes("opus-4")||l.includes("sonnet-4")?905:l.includes("haiku-4.5")?875:l.startsWith("gemini-3")?945:l.startsWith("gemini-2.5-pro")?920:l.startsWith("gemini-2.5-flash")?880:l.startsWith("o3")||l.startsWith("o4")?895:l.startsWith("gpt-4.1")||l.startsWith("gpt-4o")?820:750;return[sn,-sc,-Object.keys(m.variants||{}).length,-(m.limit?.context||0)]};return[...t?r().filter(e=>ua(t,[e.name,e.id,e.provider.name])):i()].sort((a,b)=>{let ra=rk(a),rb=rk(b);for(let k=0;k<ra.length;k++)if(ra[k]!==rb[k])return ra[k]-rb[k];return a.name.localeCompare(b.name)})}"#,
+                )
+                .replace(
+                    "[m,h]=W({search:``,flyout:``,keyboard:!0,navigated:!1,warm:!1,position:{left:0,top:0}})",
+                    "[m,h]=W({search:``,flyout:``,prov:`all`,cap:`all`,keyboard:!0,navigated:!1,warm:!1,position:{left:0,top:0}})",
+                )
+                .replace(
+                    "let T=C(()=>{let e=s.groups(s.models(m.search));return m.search.trim()?e:io({groups:e,favorites:s.favorites(),recent:s.recent(),titles:{favorite:r.t(`dialog.model.favorites`),recent:r.t(`dialog.model.recent`)}})})",
+                    r#"let __matchCap=(x,cp)=>cp==="all"?!0:cp==="reasoning"?Object.keys(x.variants||{}).length>0:cp==="vision"?!!x.capabilities?.input?.image:cp==="fast"?/flash|mini|haiku|lite|nano|fast|instant/i.test(x.id+" "+x.name):cp==="free"?_n(x):!0,__fmtCtx=n=>!n||n<=0?"":n>=1e6?(n%1e6===0?`${n/1e6}M`:`${(n/1e6).toFixed(1).replace(/\.0$/,"")}M`):`${Math.round(n/1e3)}k`,T=C(()=>{let base=s.models(m.search).filter(x=>(m.prov==="all"||x.provider.id===m.prov)&&__matchCap(x,m.cap)),e=s.groups(base);return m.search.trim()||m.prov!=="all"||m.cap!=="all"?e:io({groups:e,favorites:s.favorites(),recent:s.recent(),titles:{favorite:r.t(`dialog.model.favorites`),recent:r.t(`dialog.model.recent`)}})})"#,
+                )
+                .replace(
+                    "header:e=>(()=>{var t=qa(),n=t.firstChild;return E(n,()=>e.group.title??c.name(e.item.provider)),E(t,g(f,{get when(){return N(()=>!e.group.title)()&&c.workspace(e.item.provider)},children:e=>g(rn,{class:`shrink-0`,get children(){return e()}})}),null),t})()",
+                    r##"header:e=>(()=>{var t=qa(),n=t.firstChild;t.className="flex w-full min-w-0 items-center gap-2";const ic=document.createElement("span");ic.className="inline-flex size-4 shrink-0 items-center justify-center text-v2-icon-icon-base";if(e.group.category==="favorite"){ic.innerHTML=`<svg width="13" height="13" viewBox="0 0 24 24" fill="#f59e0b" stroke="#f59e0b" stroke-width="1.8"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>`;t.insertBefore(ic,n)}else if(e.group.category==="recent"){ic.innerHTML=`<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>`;t.insertBefore(ic,n)}else{E(t,g(dn,{get provider(){return e.item.provider},class:"size-3.5 shrink-0"}),n)}n.className="min-w-0 truncate font-semibold text-[12px] text-v2-text-text-base";E(n,()=>e.group.title??c.name(e.item.provider));E(t,g(f,{get when(){return N(()=>!e.group.title)()&&c.workspace(e.item.provider)},children:e=>g(rn,{class:`shrink-0`,get children(){return e()}})}),null);const cnt=document.createElement("span");cnt.className="onethy-mdl-sec-badge";d(()=>{cnt.textContent=String(e.group.items.length)});t.appendChild(cnt);return t})()"##,
+                )
+                .replace(
+                    "E(o,g(f,{get when(){return p(n())},children:e=>g(oa,{get usage(){return e()}})}),null),E(o,g(f,{get when(){return a()},get children(){var e=Va(),t=e.firstChild;return E(t,()=>I(n())??r.t(`common.default`)),E(e,g(q,{name:`chevron-right`,size:`small`}),null),e}}),null),o})()}",
+                    r#"E(o,g(f,{get when(){return p(n())},children:e=>g(oa,{get usage(){return e()}})}),null),(()=>{const meta=document.createElement("span");meta.className="onethy-mdl-meta";d(()=>{const it=n(),vars=M(it),eff=I(it),hasVis=!!it.capabilities?.input?.image,ctx=__fmtCtx(it.limit?.context),fav=F(it);meta.innerHTML="";if(vars.length>0){const tg=document.createElement("span");tg.className="onethy-mdl-tag onethy-mdl-tag--think";tg.title=i("Reasoning supported (Left/Right arrows to change effort)","Suporta raciocínio (setas Esq/Dir alteram esforço)");tg.innerHTML=`<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/></svg><span>${eff||"Think"}</span>`;meta.appendChild(tg)}if(hasVis){const vg=document.createElement("span");vg.className="onethy-mdl-tag onethy-mdl-tag--vis";vg.title=i("Vision / Image input","Entrada multimodal / Visão");vg.innerHTML=`<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>`;meta.appendChild(vg)}if(ctx){const cg=document.createElement("span");cg.className="onethy-mdl-tag onethy-mdl-tag--ctx";cg.title=`Contexto: ${(it.limit?.context||0).toLocaleString()} tokens`;cg.textContent=ctx;meta.appendChild(cg)}const st=document.createElement("span");st.className="onethy-mdl-star";st.setAttribute("role","button");st.setAttribute("data-fav",fav?"true":"false");st.title=fav?i("Remove from favorites","Remover dos favoritos"):i("Pin to favorites","Fixar nos favoritos");st.innerHTML=`<svg width="12" height="12" viewBox="0 0 24 24" fill="${fav?"currentColor":"none"}" stroke="currentColor" stroke-width="2"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>`;st.onclick=ev=>{ev.stopPropagation();s.toggleFavorite(it)};meta.appendChild(st)});o.appendChild(meta);return null})(),E(o,g(f,{get when(){return a()&&M(n()).length>0},get children(){var e=Va(),t=e.firstChild;return E(t,()=>``),E(e,g(q,{name:`chevron-right`,size:`small`}),null),e}}),null),o})()}"#,
+                )
+                .replace(
+                    "g(wt,{class:`command-palette-body`,get children(){return[",
+                    r#"g(wt,{class:`command-palette-body`,get children(){return[(()=>{const wrap=document.createElement("div");wrap.className="shrink-0";const top=document.createElement("div");top.className="onethy-mdl-top";const left=document.createElement("div");left.className="onethy-mdl-top-left";left.innerHTML=`<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="shrink-0 text-v2-icon-icon-base"><rect x="4" y="4" width="16" height="16" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>`;const ttl=document.createElement("span");ttl.className="onethy-mdl-top-title";ttl.textContent=i("Models","Modelos");const sub=document.createElement("span");sub.className="onethy-mdl-top-sub";d(()=>{const all=s.all(),pCnt=new Set(all.map(x=>x.provider.id)).size;sub.textContent=i(`${all.length} models · ${pCnt} providers`,`${all.length} modelos · ${pCnt} provedores`)});left.append(ttl,sub);const acts=document.createElement("div");acts.className="onethy-mdl-top-actions";const mkBtn=(svg,lbl,fn)=>{const b=document.createElement("button");b.type="button";b.className="onethy-mdl-act";b.innerHTML=`${svg}<span>${lbl}</span>`;b.onclick=()=>fn();return b};acts.append(mkBtn(`<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3"><path d="M12 5v14M5 12h14"/></svg>`,i("Connect","Conectar"),ae),mkBtn(`<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>`,"Fusion",oe),mkBtn(`<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>`,i("Manage","Gerenciar"),re));top.append(left,acts);const bar=document.createElement("div");bar.className="onethy-mdl-filters";d(()=>{const all=s.models(""),pMap=new Map();for(const it of all){const cur=pMap.get(it.provider.id);if(cur)cur.count++;else pMap.set(it.provider.id,{id:it.provider.id,name:c.name(it.provider),count:1})}const pList=[...pMap.values()];bar.innerHTML="";const mkChip=(label,cnt,sel,fn)=>{const b=document.createElement("button");b.type="button";b.className="onethy-mdl-chip";b.setAttribute("data-selected",sel?"true":"false");b.innerHTML=cnt!==null?`<span>${label}</span><span class="onethy-mdl-chip-cnt">${cnt}</span>`:`<span>${label}</span>`;b.onclick=()=>fn();return b};bar.appendChild(mkChip(i("All","Todos"),all.length,m.prov==="all"&&m.cap==="all",()=>h({prov:"all",cap:"all",flyout:"",keyboard:!0,navigated:!1})));if(pList.length>1){for(const pv of pList){bar.appendChild(mkChip(pv.name,pv.count,m.prov===pv.id,()=>h({prov:m.prov===pv.id?"all":pv.id,flyout:"",keyboard:!0,navigated:!1})))}}const sep=document.createElement("span");sep.className="onethy-mdl-sep";bar.appendChild(sep);const caps=[["reasoning",i("Reasoning","Raciocínio")],["vision",i("Vision","Visão")],["fast",i("Fast","Rápidos")]];if(all.some(x=>_n(x)))caps.push(["free",i("Free","Grátis")]);for(const[cid,clbl]of caps){const cCnt=all.filter(x=>(m.prov==="all"||x.provider.id===m.prov)&&__matchCap(x,cid)).length;if(cCnt>0||m.cap===cid){bar.appendChild(mkChip(clbl,cCnt,m.cap===cid,()=>h({cap:m.cap===cid?"all":cid,flyout:"",keyboard:!0,navigated:!1})))}}});wrap.append(top,bar);return wrap})(),"#,
+                )
+                .replace(
+                    r#"(()=>{var e=Ka(),t=e.firstChild,r=t.firstChild;return t.$$click=()=>{R.toggleEnabled(),R.enabled()&&n.close()},E(t,g(fa,{class:`size-3.5 shrink-0`}),r),E(r,(()=>{var e=N(()=>!!R.enabled());return()=>e()?i(`Auto Mode (Omni Fusion · {{tier}}) ACTIVE — click to disable`,`Auto Mode (Omni Fusion · {{tier}}) ATIVO — clique para desativar`,{tier:R.tierLabel(void 0,a())}):i(`Enable Auto Mode (Omni Fusion) — automatic selection by complexity`,`Ativar Auto Mode (Omni Fusion) — seleção automática por complexidade`)})()),E(e,g(J,{size:`small`,variant:`neutral`,onClick:oe,get children(){var e=Ga(),t=e.firstChild;return E(e,g(q,{name:`dot-grid`,size:`small`}),t),e}}),null),d(e=>O(t,{"bg-v2-state-bg-success text-v2-state-fg-success font-semibold":R.enabled(),"text-v2-text-text-muted hover:text-v2-text-text-base hover:bg-v2-overlay-simple-overlay-hover":!R.enabled()},e)),e})()"#,
+                    r#"(()=>{const foot=document.createElement("div");foot.className="onethy-mdl-foot";const left=document.createElement("div");left.className="onethy-mdl-foot-toggles";const bAuto=document.createElement("button");bAuto.type="button";bAuto.className="onethy-mdl-pill";bAuto.title=i("Automatically pick the best model per task","Escolhe automaticamente o melhor modelo por tarefa");bAuto.onclick=()=>{R.toggleEnabled(),R.enabled()&&n.close()};const bThink=document.createElement("button");bThink.type="button";bThink.className="onethy-mdl-pill";bThink.title=i("Automatically adjust reasoning effort per message","Ajusta o nível de raciocínio automaticamente em cada mensagem");bThink.onclick=()=>{const next=!R.thinkingRouting();R.setThinkingRouting(next);next&&e.model.variant.set(void 0)};const bPool=document.createElement("button");bPool.type="button";bPool.className="onethy-mdl-act";bPool.innerHTML=`<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg><span>${i("Pool","Configurar Pool")}</span>`;bPool.onclick=()=>oe();d(()=>{const onA=!!R.enabled(),onT=!!R.thinkingRouting();if(onA)bAuto.setAttribute("data-on","auto");else bAuto.removeAttribute("data-on");bAuto.innerHTML=`<span class="onethy-dot"></span><span>${onA?i("Auto Mode: ON","Auto Mode: ON")+" · "+R.tierLabel(void 0,a()):i("Auto Mode: OFF","Auto Mode: OFF")}</span>`;if(onT)bThink.setAttribute("data-on","think");else bThink.removeAttribute("data-on");bThink.innerHTML=`<span class="onethy-dot"></span><span>${onT?i("Auto Thinking: ON","Auto Pensamento: ON"):i("Auto Thinking: OFF","Auto Pensamento: OFF")}</span>`});left.append(bAuto,bThink);foot.append(left,bPool);return foot})()"#,
+                )
+                .replace(
+                    "g(X.RadioGroup,{get value(){return e.current},get onChange(){return e.onSelect},get children(){return g(u,{get each(){return e.options},children:e=>g(X.RadioItem,{get value(){return e.id},class:`capitalize`,closeOnSelect:!0,get children(){return e.label}})})}})",
+                    r#"g(X.RadioGroup,{get value(){return e.current},get onChange(){return e.onSelect},get children(){return g(u,{get each(){return e.options},children:it=>g(X.RadioItem,{get value(){return it.id},closeOnSelect:!0,get children(){const k=String(it.id||"").toLowerCase(),descMap={omni:"Assistente completo (código, arquivos e web)",build:"Implementação direta e alterações no projeto",plan:"Planejamento e análise sem alterar arquivos",browser:"Navegação e automação no navegador",explore:"Busca e leitura rápida pelo código",code:"Foco em programação e refatoração",debug:"Diagnóstico de erros, logs e correções",review:"Revisão técnica de código e diffs",general:"Assistente geral para tarefas variadas",research:"Pesquisa profunda em arquivos e documentação",architect:"Design de arquitetura e decisões técnicas"};const desc=descMap[k];if(!desc){const sp=document.createElement("span");sp.className="capitalize";sp.textContent=it.label;return sp}const box=document.createElement("div");box.className="onethy-opt-col";const nm=document.createElement("span");nm.className="onethy-opt-name capitalize";nm.textContent=it.label;const ds=document.createElement("span");ds.className="onethy-opt-desc";ds.textContent=desc;box.append(nm,ds);return box}})})}})"#,
+                )
+                .replace(
+                    r#"function vc(e){let{tr:t}=Yt(),n=tn(),r=C(()=>e.loading&&e.preview?e.preview.variants:e.model.variant.list()),i=C(()=>e.loading&&e.preview?e.preview.variant||`default`:e.model.variant.current()??`default`),a=C(()=>[`default`,...r().filter(e=>e!=="default")]),o=()=>i()!=="default";return g(Y,{placement:`top`,get value(){return[N(()=>t(`Reasoning Effort`,`Esforço de Raciocínio`)),g(qt,{get keys(){return e.keybind},variant:`neutral`})]},get children(){return g(X,{gutter:6,modal:!1,placement:`top-start`,get children(){return[g(X.Trigger,{as:J,"data-action":`composer-effort`,variant:`ghost-muted`,size:`normal`,style:{height:`28px`},get class(){return`gap-1 ![font-weight:460] ${o()?`!bg-v2-state-bg-info !text-v2-state-fg-info border border-v2-state-border-info`:``}`},get"aria-label"(){return t(`Reasoning Effort`,`Esforço de Raciocínio`)},get children(){return[g(q,{name:`outline-brain`,size:`small`,get class(){return o()?`shrink-0 text-v2-state-fg-info`:`shrink-0 text-v2-icon-icon-muted`}}),(()=>{var e=nc();return E(e,(()=>{var e=N(()=>!!(i()==="default"&&n.thinkingRouting()));return()=>e()?t(`Auto`,`Auto`):gc(i(),t)})()),e})(),(()=>{var e=rc();return E(e,g(q,{name:`chevron-down`})),e})()]}}),g(X.Portal,{get children(){return g(X.Content,{style:{"min-width":`236px`},get children(){return[g(X.RadioGroup,{get value(){return i()},onChange:t=>{e.loading||(t!=="default"&&n.enabled()&&n.thinkingRouting()&&n.setThinkingRouting(!1),e.model.variant.set(t==="default"?void 0:t))},get children(){return g(u,{get each(){return a()},children:e=>g(X.RadioItem,{value:e,closeOnSelect:!0,get children(){var n=sc(),r=n.firstChild;return E(r,()=>gc(e,t)),E(n,g(f,{when:e!=="default",get children(){var t=oc();return E(t,e),t}}),null),n}})})}}),g(f,{get when(){return r().length===0},get children(){return[g(X.Separator,{}),(()=>{var e=ic();return E(e,()=>t(`Current model exposes only default effort.`,`O modelo atual usa apenas o nível de esforço padrão.`)),e})(),g(X.Item,{get onSelect(){return e.onChooseModel},get children(){var e=ac();return E(e,()=>t(`Switch to reasoning model...`,`Trocar para modelo com raciocínio...`)),e}})]}}),g(X.Separator,{}),g(X.Item,{onSelect:()=>n.toggleThinkingRouting(),get children(){var e=tc(),r=e.firstChild;return E(e,g(q,{get name(){return n.thinkingRouting()?`circle-check`:`outline-brain`},size:`small`,get class(){return n.thinkingRouting()?`text-v2-text-text-accent`:`text-v2-icon-icon-muted`}}),r),E(r,(()=>{var e=N(()=>!!n.thinkingRouting());return()=>e()?t(`Auto Thinking Routing: On`,`Roteamento de Raciocínio: Ligado`):t(`Auto Thinking Routing: Off`,`Roteamento de Raciocínio: Desligado`)})()),e}})]}})}})]}})}})}"#,
+                    r#"function vc(e){let{tr:t}=Yt(),n=tn(),r=C(()=>e.loading&&e.preview?e.preview.variants:e.model.variant.list()),i=C(()=>e.loading&&e.preview?e.preview.variant||`default`:e.model.variant.current()??`default`),a=C(()=>[`default`,...r().filter(e=>e!=="default")]),isAuto=()=>i()==="default"&&n.thinkingRouting(),o=()=>i()!=="default",effDesc=v=>{let k=v.toLowerCase();return k==="default"?t("Uses model default behavior","Usa o comportamento padrão do modelo"):k==="none"||k==="off"?t("Disables extra reasoning","Desativa raciocínio extra"):k==="minimal"||k==="low"?t("Fast, direct answers","Respostas rápidas e diretas"):k==="medium"?t("Balanced for daily coding","Equilíbrio ideal para o dia a dia"):k==="high"?t("Deep analysis & complex fixes","Análise detalhada e código complexo"):k==="xhigh"||k==="max"?t("Maximum reasoning depth","Raciocínio profundo para arquitetura"):""};return g(Y,{placement:`top`,get value(){return[N(()=>isAuto()?t("Auto Thinking: ON (effort scales by prompt)","Auto Pensamento: ATIVO (ajusta conforme a pergunta)"):t(`Reasoning Effort`,`Esforço de Raciocínio`)),g(qt,{get keys(){return e.keybind},variant:`neutral`})]},get children(){return g(X,{gutter:6,modal:!1,placement:`top-start`,get children(){return[g(X.Trigger,{as:J,"data-action":`composer-effort`,variant:`ghost-muted`,size:`normal`,style:{height:`28px`},get class(){return`gap-1 ![font-weight:460] ${isAuto()?`onethy-think-pill-on`:o()?`!bg-v2-state-bg-info !text-v2-state-fg-info border border-v2-state-border-info`:``}`},get"aria-label"(){return t(`Reasoning Effort`,`Esforço de Raciocínio`)},get children(){return[g(q,{name:`outline-brain`,size:`small`,get class(){return isAuto()?`shrink-0`:o()?`shrink-0 text-v2-state-fg-info`:`shrink-0 text-v2-icon-icon-muted`}}),(()=>{var el=nc();return E(el,()=>isAuto()?t(`Auto reasoning`,`Raciocínio automático`):gc(i(),t)),el})(),(()=>{var el=rc();return E(el,g(q,{name:`chevron-down`})),el})()]}}),g(X.Portal,{get children(){return g(X.Content,{style:{"min-width":`276px`},get children(){return[(()=>{const box=document.createElement("div");box.style.cssText="padding:6px 6px 4px";const sec=document.createElement("div");sec.className="onethy-hub-sec";const head=document.createElement("div");head.className="onethy-hub-head";const tw=document.createElement("div");tw.className="onethy-hub-title-wrap";const ic=document.createElement("span");ic.className="onethy-hub-ic";ic.setAttribute("data-tone","think");ic.innerHTML=`<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/></svg>`;const txt=document.createElement("div");txt.innerHTML=`<div class="onethy-hub-t">${t("Auto Thinking","Auto Pensamento")}</div><div class="onethy-hub-d">${t("Auto-scales effort per message","Ajusta o raciocínio automaticamente")}</div>`;tw.append(ic,txt);const sw=document.createElement("button");sw.type="button";sw.className="onethy-sw";sw.setAttribute("data-tone","think");const flip=()=>{const next=!n.thinkingRouting();n.setThinkingRouting(next);next&&!e.loading&&e.model.variant.set(void 0)};head.onclick=ev=>{ev.stopPropagation();flip()};sw.onclick=ev=>{ev.stopPropagation();flip()};d(()=>{sw.setAttribute("data-on",n.thinkingRouting()?"true":"false")});head.append(tw,sw);sec.appendChild(head);box.appendChild(sec);return box})(),g(X.Separator,{}),g(X.RadioGroup,{get value(){return isAuto()?``:i()},onChange:val=>{e.loading||(n.thinkingRouting()&&n.setThinkingRouting(!1),e.model.variant.set(val==="default"?void 0:val))},get children(){return g(u,{get each(){return a()},children:val=>g(X.RadioItem,{value:val,closeOnSelect:!0,get children(){const col=document.createElement("div");col.className="onethy-opt-col";const row=document.createElement("div");row.style.cssText="display:flex;align-items:center;justify-content:space-between;gap:8px";const nm=document.createElement("span");nm.className="onethy-opt-name";nm.textContent=gc(val,t);row.appendChild(nm);if(val!=="default"){const tg=document.createElement("span");tg.className="font-mono text-[10px] text-v2-text-text-faint";tg.textContent=val;row.appendChild(tg)}col.appendChild(row);const ds=effDesc(val);if(ds){const sub=document.createElement("span");sub.className="onethy-opt-desc";sub.textContent=ds;col.appendChild(sub)}return col}})})}}),g(f,{get when(){return r().length===0},get children(){return[g(X.Separator,{}),(()=>{var el=ic();return E(el,()=>t(`Current model exposes only default effort.`,`O modelo atual usa apenas o nível de esforço padrão.`)),el})(),g(X.Item,{get onSelect(){return e.onChooseModel},get children(){var el=ac();return E(el,()=>t(`Switch to reasoning model...`,`Trocar para modelo com raciocínio...`)),el}})]}})]}})}})]}})}})}"#,
+                )
+                .replace(
+                    r#"o=t=>{e.permissions.setAutoApproveDefault(t);let n=i();n&&e.permissions.autoApproveOverride(n)!==void 0&&e.permissions.setAutoApproveOverride(n,void 0),U({variant:`default`,title:t?r(`Autopilot enabled (Allow all permissions)`,`Autopilot ativado (Permitir ações automaticamente)`):r(`Interactive mode (Ask before sensitive actions)`,`Modo interativo (Pedir aprovação antes de ações)`)})};"#,
+                    r#"o=t=>{e.permissions.setAutoApproveDefault(t);let n=i();n&&e.permissions.autoApproveOverride(n)!==void 0&&e.permissions.setAutoApproveOverride(n,void 0),fetch("/api/config",{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({permissionMode:t?"autopilot":"interactive"})}).catch(()=>void 0),U({variant:`default`,title:t?r(`Autopilot enabled (Allow all permissions)`,`Autopilot ativado (Permitir ações automaticamente)`):r(`Interactive mode (Ask before sensitive actions)`,`Modo interativo (Pedir aprovação antes de ações)`)})};"#,
+                )
+                .replace(
+                    r#"function bc(e){let t=tn(),{tr:n,locale:r}=Yt(),i=C(()=>e.model.list().map(e=>({providerID:e.provider.id,id:e.id,name:e.name,providerName:e.provider.name,variants:Object.keys(e.variants??{})}))),a=n=>{t.setTier(n);let r=t.routeForPrompt(``,i());r&&e.model.set({providerID:r.providerID,modelID:r.modelID})},o=()=>{if(t.enabled()){t.disable();return}t.enable();let n=t.routeForPrompt(``,i());n&&e.model.set({providerID:n.providerID,modelID:n.modelID})},s=()=>t.enabled()?`${t.modeName(i())===`Omni Fusion`?`Fusion`:`Auto`} · ${t.tierLabel(void 0,r())}`:`Auto`;return g(Y,{placement:`top`,get value(){return N(()=>!!t.enabled())()?n(`Auto Mode active ({{summary}}) — click to adjust tier or models`,`Auto Mode ativo ({{summary}}) — clique para ajustar nível ou modelos`,{summary:t.allowedSummary(i(),r())}):n(`Enable Auto Mode / Omni Fusion (automatic model and effort routing)`,`Ativar Auto Mode / Omni Fusion (roteamento automático de modelo e esforço)`)},get children(){return g(X,{gutter:6,modal:!1,placement:`top-start`,get children(){return[g(X.Trigger,{as:J,"data-action":`composer-fusion`,variant:`ghost-muted`,size:`normal`,style:{height:`28px`},get class(){return`max-w-[240px] justify-start gap-1 ![font-weight:460] ${t.enabled()?`!bg-v2-state-bg-success !text-v2-state-fg-success border border-v2-state-border-success`:``}`},"aria-label":`Auto Mode / Omni Fusion`,get children(){return[g(fa,{class:`size-3.5 shrink-0`}),(()=>{var e=nc();return E(e,s),e})(),(()=>{var e=rc();return E(e,g(q,{name:`chevron-down`})),e})()]}}),g(X.Portal,{get children(){return g(X.Content,{style:{"min-width":`256px`},get children(){return[g(X.Item,{onSelect:o,get children(){var e=tc(),r=e.firstChild;return E(e,g(fa,{class:`size-3.5 text-v2-icon-icon-muted`}),r),E(r,(()=>{var e=N(()=>!!t.enabled());return()=>e()?n(`Disable Auto Mode`,`Desativar Auto Mode`):n(`Enable Auto Mode (Omni Fusion)`,`Ativar Auto Mode (Omni Fusion)`)})()),e}}),g(X.Separator,{}),g(X.RadioGroup,{get value(){return N(()=>!!t.enabled())()?t.tier():``},onChange:e=>{(e==="default"||e===`efficiency`||e===`balanced`||e===`intelligence`)&&a(e)},get children(){return[g(X.RadioItem,{value:`default`,closeOnSelect:!0,get children(){var e=tc(),t=e.firstChild;return E(e,g(fa,{class:`size-3.5 text-v2-icon-icon-muted`}),t),E(t,()=>n(`Auto (by complexity)`,`Auto (por complexidade)`)),e}}),g(X.RadioItem,{value:`efficiency`,closeOnSelect:!0,get children(){var e=tc(),t=e.firstChild;return E(e,g(fa,{class:`size-3.5 text-v2-state-fg-success`}),t),E(t,()=>n(`Efficiency (Fast & Economical)`,`Eficiência (Rápido & Econômico)`)),e}}),g(X.RadioItem,{value:`balanced`,closeOnSelect:!0,get children(){var e=tc(),t=e.firstChild;return E(e,g(q,{name:`outline-sliders`,size:`small`,class:`text-v2-state-fg-info`}),t),E(t,()=>n(`Balanced (General Purpose)`,`Balanceado (Uso Geral)`)),e}}),g(X.RadioItem,{value:`intelligence`,closeOnSelect:!0,get children(){var e=tc(),t=e.firstChild;return E(e,g(q,{name:`outline-brain`,size:`small`,class:`text-v2-text-text-accent`}),t),E(t,()=>n(`High Intelligence (Reasoning)`,`Alta Inteligência (Raciocínio)`)),e}})]}}),g(X.Separator,{}),g(X.Item,{get onSelect(){return e.onOpenMatrix},get children(){var e=tc(),t=e.firstChild;return E(e,g(q,{name:`dot-grid`,size:`small`,class:`text-v2-icon-icon-muted`}),t),E(t,()=>n(`Configure Pool (Fusion Matrix)...`,`Configurar Pool (Fusion Matrix)...`)),e}})]}})}})]}})}})}"#,
+                    r#"function bc(e){let t=tn(),pr=re(),sv=$t(),{tr:n,locale:r}=Yt(),i=C(()=>e.model.list().map(m=>({providerID:m.provider.id,id:m.id,name:m.name,providerName:m.provider.name,variants:Object.keys(m.variants??{})}))),pk=C(()=>{let sc=sv.activeServerCtx();if(!sc)return;let dr=sv.activeDirectory(),pid=sv.activeSession()?.projectID??(dr?sc.projects.forDirectory(dr)?.id:void 0)??`global`;return ue(sc.sdk.scope,pid)}),isAp=()=>pr.permissions.autoApproves(pk()),setAp=v=>{pr.permissions.setAutoApproveDefault(v);let k=pk();k&&pr.permissions.autoApproveOverride(k)!==void 0&&pr.permissions.setAutoApproveOverride(k,void 0);fetch("/api/config",{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({permissionMode:v?"autopilot":"interactive"})}).catch(()=>void 0);U({variant:`default`,title:v?n("Autopilot enabled","Autopilot ativado"):n("Interactive mode (Ask)","Modo Interativo (Perguntar)")})},a=tier=>{t.setTier(tier);let res=t.routeForPrompt(``,i());res&&e.model.set({providerID:res.providerID,modelID:res.modelID})},o=()=>{if(t.enabled()){t.disable();return}t.enable();let res=t.routeForPrompt(``,i());res&&e.model.set({providerID:res.providerID,modelID:res.modelID})},s=()=>t.enabled()?n(`Automatic model`,`Modelo automático`):n(`Manual model`,`Modelo manual`);return g(Y,{placement:`top`,get value(){return t.enabled()?n(`Auto Mode active ({{summary}}) — click to configure`,`Auto Mode ativo ({{summary}}) — clique para configurar`,{summary:t.allowedSummary(i(),r())}):t.thinkingRouting()?n(`Auto Thinking active — click to configure`,`Auto Pensamento ativo — clique para configurar`):n(`Quick Chat Controls: Auto Mode, Auto Thinking & Permissions`,`Controles Rápidos: Auto Mode, Auto Pensamento e Permissões`)},get children(){return g(X,{gutter:6,modal:!1,placement:`top-start`,get children(){return[g(X.Trigger,{as:J,"data-action":`composer-fusion`,variant:`ghost-muted`,size:`normal`,style:{height:`28px`},get class(){return`max-w-[210px] justify-start gap-1 ![font-weight:460] ${t.enabled()?`!bg-v2-state-bg-success !text-v2-state-fg-success border border-v2-state-border-success`:t.thinkingRouting()?`onethy-think-pill-on`:``}`},"aria-label":`Auto Mode e Raciocínio`,get children(){return[g(fa,{class:`size-3.5 shrink-0`}),(()=>{var el=nc();return E(el,s),el})(),(()=>{var el=rc();return E(el,g(q,{name:`chevron-down`})),el})()]}}),g(X.Portal,{get children(){return g(X.Content,{style:{padding:`2px`},get children(){return[(()=>{const hub=document.createElement("div");hub.className="onethy-hub";const s1=document.createElement("div");s1.className="onethy-hub-sec";const h1=document.createElement("div");h1.className="onethy-hub-head";const tw1=document.createElement("div");tw1.className="onethy-hub-title-wrap";const ic1=document.createElement("span");ic1.className="onethy-hub-ic";ic1.setAttribute("data-tone","auto");ic1.innerHTML=`<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>`;const t1=document.createElement("div");t1.innerHTML=`<div class="onethy-hub-t">${n("Automatic model","Modelo automático")}</div><div class="onethy-hub-d">${n("Automatically picks the best model per task","Escolhe o melhor modelo conforme a dificuldade")}</div>`;tw1.append(ic1,t1);const sw1=document.createElement("button");sw1.type="button";sw1.className="onethy-sw";h1.onclick=ev=>{ev.stopPropagation();o()};sw1.onclick=ev=>{ev.stopPropagation();o()};h1.append(tw1,sw1);const grid=document.createElement("div");grid.className="onethy-tier-grid";const tiers=[["default",n("Automatic","Automático"),n("By complexity","Por complexidade")],["efficiency",n("Fast","Rápido"),n("Light & economical","Leve e econômico")],["balanced",n("Balanced","Balanceado"),n("Daily coding","Uso geral")],["intelligence",n("Intelligence","Inteligência"),n("Heavy reasoning","Raciocínio pesado")]];const tBtns=tiers.map(([id,lbl,sub])=>{const b=document.createElement("button");b.type="button";b.className="onethy-tier-btn";b.innerHTML=`<span class="onethy-tier-lbl">${lbl}</span><span class="onethy-tier-sub">${sub}</span>`;b.onclick=ev=>{ev.stopPropagation();a(id)};grid.appendChild(b);return[id,b]});const poolBtn=document.createElement("button");poolBtn.type="button";poolBtn.className="onethy-hub-link";poolBtn.onclick=ev=>{ev.stopPropagation();poolBtn.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:!0}));e.onOpenMatrix?.()};s1.append(h1,grid,poolBtn);const s2=document.createElement("div");s2.className="onethy-hub-sec";const h2=document.createElement("div");h2.className="onethy-hub-head";const tw2=document.createElement("div");tw2.className="onethy-hub-title-wrap";const ic2=document.createElement("span");ic2.className="onethy-hub-ic";ic2.setAttribute("data-tone","think");ic2.innerHTML=`<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/></svg>`;const t2=document.createElement("div");t2.innerHTML=`<div class="onethy-hub-t">${n("Auto Thinking","Auto Pensamento")}</div><div class="onethy-hub-d">${n("Adjusts reasoning depth automatically","Ajusta o nível de raciocínio automaticamente")}</div>`;tw2.append(ic2,t2);const sw2=document.createElement("button");sw2.type="button";sw2.className="onethy-sw";sw2.setAttribute("data-tone","think");const flipThink=()=>{const next=!t.thinkingRouting();t.setThinkingRouting(next);next&&e.model.variant.set(void 0)};h2.onclick=ev=>{ev.stopPropagation();flipThink()};sw2.onclick=ev=>{ev.stopPropagation();flipThink()};h2.append(tw2,sw2);const effBar=document.createElement("div");effBar.className="onethy-seg";s2.append(h2,effBar);const s3=document.createElement("div");s3.className="onethy-hub-sec";const h3=document.createElement("div");h3.className="onethy-hub-head";h3.style.cursor="default";const tw3=document.createElement("div");tw3.className="onethy-hub-title-wrap";const ic3=document.createElement("span");ic3.className="onethy-hub-ic";ic3.setAttribute("data-tone","perm");ic3.innerHTML=`<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>`;const t3=document.createElement("div");const t3Sub=document.createElement("div");t3Sub.className="onethy-hub-d";t3.innerHTML=`<div class="onethy-hub-t">${n("Execution Mode","Modo de Execução")}</div>`;t3.appendChild(t3Sub);tw3.append(ic3,t3);h3.appendChild(tw3);const permBar=document.createElement("div");permBar.className="onethy-seg";const bAp=document.createElement("button");bAp.type="button";bAp.className="onethy-seg-btn";bAp.textContent=n("Autopilot","Autopilot");bAp.onclick=ev=>{ev.stopPropagation();setAp(!0)};const bAsk=document.createElement("button");bAsk.type="button";bAsk.className="onethy-seg-btn";bAsk.textContent=n("Ask","Perguntar");bAsk.onclick=ev=>{ev.stopPropagation();setAp(!1)};permBar.append(bAp,bAsk);s3.append(h3,permBar);d(()=>{const enA=!!t.enabled(),trT=t.tier(),enT=!!t.thinkingRouting(),curV=e.model.variant.current()??"default",vars=["default",...e.model.variant.list().filter(v=>v!=="default")],ap=!!isAp();sw1.setAttribute("data-on",enA?"true":"false");for(const[id,b]of tBtns)b.setAttribute("data-active",enA&&trT===id?"true":"false");poolBtn.innerHTML=`<span>${n("Allowed models","Modelos permitidos")}</span><span class="font-mono text-[10px]">${t.allowedSummary(i(),r())}</span>`;sw2.setAttribute("data-on",enT?"true":"false");effBar.innerHTML="";for(const v of vars){const b=document.createElement("button");b.type="button";b.className="onethy-seg-btn";b.textContent=gc(v,n);const act=v==="default"?(enT?"auto":curV==="default"?"true":"false"):(!enT&&curV===v?"true":"false");if(act!=="false")b.setAttribute("data-active",act);b.onclick=ev=>{ev.stopPropagation();t.thinkingRouting()&&t.setThinkingRouting(!1);e.model.variant.set(v==="default"?void 0:v)};effBar.appendChild(b)}bAp.setAttribute("data-active",ap?"perm":"false");bAsk.setAttribute("data-active",!ap?"true":"false");t3Sub.textContent=ap?n("Auto-approves tools and shell commands","Aprova ferramentas e comandos automaticamente"):n("Asks confirmation before sensitive actions","Pede confirmação antes de ações sensíveis")});hub.append(s1);return hub})()]}})}})]}})}})}"#,
+                );
+            if patched.len() != text.len() {
+                return (
+                    [
+                        (header::CONTENT_TYPE, mime),
+                        (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
+                        (header::PRAGMA, "no-cache"),
+                    ],
+                    Body::from(patched),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    if file.starts_with("manage-") && file.ends_with(".js") {
+        if let Ok(text) = String::from_utf8(bytes.clone()) {
+            let patched = text
+                .replace(
+                    "t(a,()=>e.name),o.$$click=e=>e.stopPropagation()",
+                    r#"t(a,()=>e.name),(()=>{const sub=document.createElement("div");sub.className="flex items-center gap-1.5 text-[11px] text-v2-text-text-faint font-mono mt-0.5";const ctx=e.limit?.context?e.limit.context>=1e6?`${(e.limit.context/1e6).toFixed(1).replace(/\.0$/,"")}M ctx`:`${Math.round(e.limit.context/1e3)}k ctx`:"";const tags=[e.id];if(ctx)tags.push(ctx);if(Object.keys(e.variants||{}).length>0)tags.push("Think");if(e.capabilities?.input?.image)tags.push("Visão");sub.textContent=tags.join(" · ");i.appendChild(sub)})(),o.$$click=e=>e.stopPropagation()"#,
+                )
+                .replace(
+                    "R=t=>L(t).every(t=>e.model.visible({modelID:t.id,providerID:t.provider.id}))",
+                    "R=t=>L(t).every(t=>e.model.visible({modelID:t.id,providerID:t.provider.id})),__visibleCount=t=>L(t).filter(t=>e.model.visible({modelID:t.id,providerID:t.provider.id})).length",
+                )
+                .replace(
+                    "action:e=>m(l,{class:`me-6`,get checked(){return R(e.category)},onChange:t=>z(e.category,t),hideLabel:!0,get children(){return e.items[0].provider.name}})",
+                    r#"action:ge=>{const box=document.createElement("div");box.className="flex items-center gap-2.5 me-5";const cnt=document.createElement("span");cnt.className="font-mono text-[11px] text-v2-text-text-faint";t(cnt,()=>`${__visibleCount(ge.category)}/${L(ge.category).length}`);box.appendChild(cnt);t(box,m(l,{get checked(){return R(ge.category)},onChange:v=>z(ge.category,v),hideLabel:!0,get children(){return ge.items[0].provider.name}}));return box}"#,
+                );
+            if patched.len() != text.len() {
+                return (
+                    [
+                        (header::CONTENT_TYPE, mime),
+                        (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
+                        (header::PRAGMA, "no-cache"),
                     ],
                     Body::from(patched),
                 )
@@ -3585,7 +4518,7 @@ async fn mcp_client_ws(
                                         "resources": {}
                                     },
                                     "serverInfo": {
-                                        "name": "OnethyCode-Rust",
+                                        "name": "OnethyCode",
                                         "version": env!("CARGO_PKG_VERSION")
                                     }
                                 }
@@ -3675,16 +4608,39 @@ async fn ssh_disconnect(State(state): State<AppState>, Json(body): Json<Value>) 
     StatusCode::NO_CONTENT
 }
 
-async fn desktop_pick_directory() -> impl IntoResponse {
-    let selected = tokio::task::spawn_blocking(pick_directory_native)
+async fn desktop_pick_directory(body: Option<Json<Value>>) -> impl IntoResponse {
+    let payload = body.map(|Json(v)| v).unwrap_or(Value::Null);
+    let title = payload
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Selecionar pasta do projeto")
+        .to_string();
+    let multiple = payload
+        .get("multiple")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let result = tokio::task::spawn_blocking(move || pick_directory_native(&title, multiple))
         .await
         .ok()
-        .flatten();
-    Json(json!({ "path": selected }))
+        .unwrap_or_else(|| json!({ "path": Value::Null }));
+    Json(result)
 }
 
-async fn desktop_pick_files() -> impl IntoResponse {
-    let selected = tokio::task::spawn_blocking(pick_files_native)
+async fn desktop_pick_files(body: Option<Json<Value>>) -> impl IntoResponse {
+    let payload = body.map(|Json(v)| v).unwrap_or(Value::Null);
+    let title = payload
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let multiple = payload
+        .get("multiple")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let selected = tokio::task::spawn_blocking(move || pick_files_native(title.as_deref(), multiple))
         .await
         .unwrap_or_default();
     Json(json!({ "paths": selected }))
@@ -3739,44 +4695,36 @@ async fn desktop_register_deeplink() -> impl IntoResponse {
     Json(json!({ "ok": ok }))
 }
 
-fn pick_directory_native() -> Option<String> {
-    #[cfg(windows)]
-    {
-        let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.ShowNewFolderButton = $true; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }";
-        let out = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-STA", "-Command", script])
-            .output()
-            .ok()?;
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        (!path.is_empty()).then_some(path)
+fn pick_directory_native(title: &str, multiple: bool) -> Value {
+    let dialog = rfd::FileDialog::new().set_title(title);
+    if multiple {
+        let paths: Vec<String> = dialog
+            .pick_folders()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        let first = paths.first().cloned();
+        return json!({ "path": first, "paths": paths });
     }
-    #[cfg(not(windows))]
-    {
-        None
-    }
+    let path = dialog.pick_folder().map(|p| p.to_string_lossy().to_string());
+    json!({ "path": path })
 }
 
-fn pick_files_native() -> Vec<String> {
-    #[cfg(windows)]
-    {
-        let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Multiselect = $true; if ($d.ShowDialog() -eq 'OK') { $d.FileNames | ForEach-Object { Write-Output $_ } }";
-        let Ok(out) = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-STA", "-Command", script])
-            .output()
-        else {
-            return Vec::new();
-        };
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .collect()
+fn pick_files_native(title: Option<&str>, multiple: bool) -> Vec<String> {
+    let mut dialog = rfd::FileDialog::new();
+    if let Some(t) = title {
+        dialog = dialog.set_title(t);
     }
-    #[cfg(not(windows))]
-    {
-        Vec::new()
-    }
+    let files = if multiple {
+        dialog.pick_files().unwrap_or_default()
+    } else {
+        dialog.pick_file().into_iter().collect()
+    };
+    files
+        .into_iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect()
 }
 
 fn open_path_native(target: &str, app: Option<&str>) {

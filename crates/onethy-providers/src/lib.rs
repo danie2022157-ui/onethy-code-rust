@@ -39,6 +39,13 @@ pub enum StreamDelta {
         name: String,
         arguments: Value,
     },
+    Usage {
+        input_tokens: u64,
+        output_tokens: u64,
+        reasoning_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+    },
     Done,
 }
 
@@ -60,7 +67,7 @@ impl ConfiguredProvider {
     pub fn new(config: ProviderConfig) -> Self {
         let client = reqwest::Client::builder()
             .http1_only()
-            .connect_timeout(std::time::Duration::from_secs(15))
+            .connect_timeout(std::time::Duration::from_secs(10))
             .tcp_keepalive(std::time::Duration::from_secs(30))
             .pool_idle_timeout(std::time::Duration::from_secs(30))
             .build()
@@ -221,6 +228,12 @@ pub fn build_openai_payload_for(
         .filter(|s| !s.is_empty());
     let is_openrouter = provider_id.eq_ignore_ascii_case("openrouter")
         || base_url.to_ascii_lowercase().contains("openrouter.ai");
+    if is_openrouter
+        || provider_id.eq_ignore_ascii_case("openai")
+        || is_copilot_request(provider_id, base_url)
+    {
+        payload["stream_options"] = json!({ "include_usage": true });
+    }
     if effort == Some("none") {
         // Explicitly disabled
     } else if let Some(eff) = effort {
@@ -414,6 +427,10 @@ pub fn build_gemini_payload(request: &CompletionRequest) -> Value {
 }
 
 pub fn build_openai_responses_payload(request: &CompletionRequest) -> Value {
+    build_openai_responses_payload_for(request, false)
+}
+
+pub fn build_openai_responses_payload_for(request: &CompletionRequest, is_codex: bool) -> Value {
     let mut input: Vec<Value> = Vec::new();
     for msg in &request.messages {
         match msg.role {
@@ -510,6 +527,9 @@ pub fn build_openai_responses_payload(request: &CompletionRequest) -> Value {
         "input": input,
         "stream": true
     });
+    if is_codex {
+        payload["store"] = json!(false);
+    }
     if !tools.is_empty() {
         payload["tools"] = Value::Array(tools);
     }
@@ -684,6 +704,9 @@ fn handle_openai_responses_event(
                 }));
             }
             pending_tools.clear();
+            if let Some(usage) = val.pointer("/response/usage").and_then(extract_responses_usage) {
+                emitted.push(Ok(usage));
+            }
             emitted.push(Ok(StreamDelta::Done));
         }
         Some("response.failed") | Some("error") => {
@@ -722,21 +745,115 @@ pub fn parse_openai_responses_sse_lines(lines: &[&str]) -> Vec<StreamDelta> {
     deltas
 }
 
+pub fn is_jwt_token(token: &str) -> bool {
+    let t = token.trim();
+    t.starts_with("eyJ") && t.split('.').count() == 3
+}
+
+/// Matches OpenAI's ChatGPT OAuth Codex allowlist from legacy `openai.ts`:
+/// only `gpt-<major>[.<minor>]` chat models where `major > 5 || (major == 5 && minor > 5)`,
+/// excluding `gpt-5.6` and `-pro` reasoning models.
+pub fn is_codex_compatible_model(model_id: &str) -> bool {
+    let lower = model_id.trim().to_ascii_lowercase();
+    if lower == "gpt-5.6" || lower.ends_with("-pro") || lower.ends_with("-healthcare") {
+        return false;
+    }
+    let Some(rest) = lower.strip_prefix("gpt-") else {
+        return false;
+    };
+    let major_digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let Ok(major) = major_digits.parse::<u32>() else {
+        return false;
+    };
+    let after_major = &rest[major_digits.len()..];
+    let minor = if let Some(mrest) = after_major.strip_prefix('.') {
+        let minor_digits: String = mrest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        minor_digits.parse::<u32>().unwrap_or(0)
+    } else {
+        0
+    };
+    major > 5 || (major == 5 && minor > 5)
+}
+
+/// Image models supported on the ChatGPT Codex OAuth plan (matches legacy `openai.ts`).
+pub fn is_codex_compatible_image_model(model_id: &str) -> bool {
+    model_id.trim().eq_ignore_ascii_case("gpt-image-2")
+}
+
+fn sanitize_url_for_log(url: &str) -> String {
+    url.split('?').next().unwrap_or(url).to_string()
+}
+
+pub fn decode_jwt_payload(token: &str) -> Option<Value> {
+    use base64::Engine;
+    let payload_b64 = token.trim().split('.').nth(1)?;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64))
+        .ok()?;
+    serde_json::from_slice::<Value>(&decoded).ok()
+}
+
+pub fn extract_chatgpt_account_id(token: &str) -> Option<String> {
+    let claims = decode_jwt_payload(token)?;
+    claims
+        .get("chatgpt_account_id")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            claims
+                .pointer("/https:~1~1api.openai.com~1auth/chatgpt_account_id")
+                .and_then(Value::as_str)
+        })
+        .or_else(|| claims.pointer("/organizations/0/id").and_then(Value::as_str))
+        .map(ToString::to_string)
+        .filter(|s| !s.trim().is_empty())
+}
+
+pub fn is_jwt_expired(token: &str, now_secs: i64) -> bool {
+    decode_jwt_payload(token)
+        .and_then(|c| c.get("exp").and_then(Value::as_i64))
+        .is_some_and(|exp| exp > 0 && exp <= now_secs)
+}
+
+fn is_copilot_request(provider_id: &str, base_url: &str) -> bool {
+    provider_id.eq_ignore_ascii_case("github-copilot")
+        || base_url.to_ascii_lowercase().contains("githubcopilot.com")
+}
+
+fn copilot_request_flags(request: &CompletionRequest) -> (bool, bool) {
+    let has_vision = request.messages.iter().any(|m| {
+        m.parts
+            .iter()
+            .any(|p| matches!(p, ContentPart::Image { .. }))
+    });
+    let is_agent = request
+        .messages
+        .last()
+        .is_some_and(|m| m.role != MessageRole::User);
+    (is_agent, has_vision)
+}
+
 fn provider_extra_headers(provider_id: &str, base_url: &str) -> Vec<(&'static str, &'static str)> {
     let mut headers = Vec::new();
     let base_lower = base_url.to_ascii_lowercase();
     let id_lower = provider_id.to_ascii_lowercase();
 
-    if id_lower == "opencode" || base_lower.contains("opencode.ai") {
+    if is_copilot_request(provider_id, base_url) {
         headers.push(("User-Agent", "opencode/latest/1.4.0/desktop"));
-        headers.push(("x-opencode-client", "desktop"));
+        headers.push(("Openai-Intent", "conversation-edits"));
+        headers.push(("X-GitHub-Api-Version", "2026-08-01"));
+        headers.push(("X-Interaction-Type", "conversation-agent"));
+    } else if base_lower.contains("chatgpt.com/backend-api/codex") {
+        headers.push(("User-Agent", "opencode/latest/1.4.0/desktop"));
+        headers.push(("originator", "opencode"));
+        headers.push(("x-codex-beta-features", "remote_compaction_v2"));
     } else {
-        headers.push(("User-Agent", "OnethyCode/2.3.0 (Rust)"));
+        headers.push(("User-Agent", "OnethyCode/2.3.0"));
     }
 
     let needs_attribution = matches!(
         id_lower.as_str(),
-        "openrouter" | "nvidia" | "kilo" | "llmgateway" | "zenmux"
+        "openrouter" | "kilo" | "llmgateway" | "zenmux"
     ) || base_lower.contains("openrouter.ai");
     if needs_attribution {
         headers.push(("HTTP-Referer", "https://onethycode.dev/"));
@@ -890,6 +1007,96 @@ struct OpenAiToolAccumulator {
     args_json: String,
 }
 
+fn extract_openai_usage(usage: &Value) -> Option<StreamDelta> {
+    let input = usage.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let output = usage.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let reasoning = usage
+        .pointer("/completion_tokens_details/reasoning_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_read = usage
+        .pointer("/prompt_tokens_details/cached_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_write = usage
+        .pointer("/prompt_tokens_details/cache_write_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if input == 0 && output == 0 && reasoning == 0 && cache_read == 0 && cache_write == 0 {
+        return None;
+    }
+    Some(StreamDelta::Usage {
+        input_tokens: input,
+        output_tokens: output,
+        reasoning_tokens: reasoning,
+        cache_read_tokens: cache_read,
+        cache_write_tokens: cache_write,
+    })
+}
+
+fn extract_responses_usage(usage: &Value) -> Option<StreamDelta> {
+    let input = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let output = usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let reasoning = usage
+        .pointer("/output_tokens_details/reasoning_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_read = usage
+        .pointer("/input_tokens_details/cached_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if input == 0 && output == 0 && reasoning == 0 && cache_read == 0 {
+        return None;
+    }
+    Some(StreamDelta::Usage {
+        input_tokens: input,
+        output_tokens: output,
+        reasoning_tokens: reasoning,
+        cache_read_tokens: cache_read,
+        cache_write_tokens: 0,
+    })
+}
+
+fn extract_anthropic_usage(usage: &Value) -> Option<StreamDelta> {
+    let input = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let output = usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let cache_read = usage
+        .get("cache_read_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_write = usage
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if input == 0 && output == 0 && cache_read == 0 && cache_write == 0 {
+        return None;
+    }
+    Some(StreamDelta::Usage {
+        input_tokens: input,
+        output_tokens: output,
+        reasoning_tokens: 0,
+        cache_read_tokens: cache_read,
+        cache_write_tokens: cache_write,
+    })
+}
+
+fn extract_gemini_usage(usage: &Value) -> Option<StreamDelta> {
+    let input = usage.get("promptTokenCount").and_then(Value::as_u64).unwrap_or(0);
+    let output = usage.get("candidatesTokenCount").and_then(Value::as_u64).unwrap_or(0);
+    let reasoning = usage.get("thoughtsTokenCount").and_then(Value::as_u64).unwrap_or(0);
+    let cache_read = usage.get("cachedContentTokenCount").and_then(Value::as_u64).unwrap_or(0);
+    if input == 0 && output == 0 && reasoning == 0 && cache_read == 0 {
+        return None;
+    }
+    Some(StreamDelta::Usage {
+        input_tokens: input,
+        output_tokens: output,
+        reasoning_tokens: reasoning,
+        cache_read_tokens: cache_read,
+        cache_write_tokens: 0,
+    })
+}
+
 pub fn parse_openai_sse_lines(lines: &[&str]) -> Vec<StreamDelta> {
     let mut deltas = Vec::new();
     let mut pending_tools: BTreeMap<usize, OpenAiToolAccumulator> = BTreeMap::new();
@@ -1018,39 +1225,94 @@ impl LlmProvider for ConfiguredProvider {
         request: CompletionRequest,
     ) -> Result<BoxStream<'static, Result<StreamDelta, ProviderError>>, ProviderError> {
         let api_key = self.resolve_api_key()?;
-        let base = self.config.base_url.trim_end_matches('/');
+        let is_codex = self.config.id.eq_ignore_ascii_case("openai")
+            && api_key.as_deref().is_some_and(is_jwt_token);
+        if is_codex {
+            let now_secs = chrono::Utc::now().timestamp();
+            if api_key
+                .as_deref()
+                .is_some_and(|k| is_jwt_expired(k, now_secs))
+            {
+                return Err(ProviderError::Api {
+                    status: 401,
+                    body: "oauth_token_expired".to_string(),
+                });
+            }
+            if !is_codex_compatible_model(&request.model) {
+                return Err(ProviderError::Api {
+                    status: 400,
+                    body: format!(
+                        "codex_model_not_supported: The '{}' model is not supported when using Codex with a ChatGPT account.",
+                        request.model
+                    ),
+                });
+            }
+        }
+        let base_owned = if is_codex {
+            "https://chatgpt.com/backend-api/codex".to_string()
+        } else {
+            self.config.base_url.trim_end_matches('/').to_string()
+        };
+        let base = base_owned.as_str();
+        let is_copilot = is_copilot_request(&self.config.id, base);
+        let (copilot_agent, copilot_vision) = if is_copilot {
+            copilot_request_flags(&request)
+        } else {
+            (false, false)
+        };
+        let codex_account_id = if is_codex {
+            api_key.as_deref().and_then(extract_chatgpt_account_id)
+        } else {
+            None
+        };
+        let effective_kind = if is_codex {
+            ProviderKind::OpenAiResponses
+        } else {
+            self.config.kind
+        };
 
         let extra_headers = provider_extra_headers(&self.config.id, base);
-        let resp = match self.config.kind {
+        let apply_provider_headers = |mut builder: reqwest::RequestBuilder| {
+            for (name, val) in &extra_headers {
+                builder = builder.header(*name, *val);
+            }
+            if is_copilot {
+                builder = builder.header("x-initiator", if copilot_agent { "agent" } else { "user" });
+                if copilot_vision {
+                    builder = builder.header("Copilot-Vision-Request", "true");
+                }
+            }
+            if let Some(acct) = &codex_account_id {
+                builder = builder.header("chatgpt-account-id", acct);
+            }
+            builder
+        };
+        let (resp, request_url) = match effective_kind {
             ProviderKind::OpenAiCompatible => {
                 let url = format!("{base}/chat/completions");
                 let payload = build_openai_payload_for(&request, &self.config.id, base);
-                send_request_with_retry(|| {
-                    let mut builder = self.client.post(&url).json(&payload);
-                    for (name, val) in &extra_headers {
-                        builder = builder.header(*name, *val);
-                    }
+                let resp = send_request_with_retry(|| {
+                    let mut builder = apply_provider_headers(self.client.post(&url).json(&payload));
                     if let Some(key) = &api_key {
                         builder = builder.bearer_auth(key);
                     }
                     builder
                 })
-                .await?
+                .await?;
+                (resp, url)
             }
             ProviderKind::OpenAiResponses => {
                 let url = format!("{base}/responses");
-                let payload = build_openai_responses_payload(&request);
-                send_request_with_retry(|| {
-                    let mut builder = self.client.post(&url).json(&payload);
-                    for (name, val) in &extra_headers {
-                        builder = builder.header(*name, *val);
-                    }
+                let payload = build_openai_responses_payload_for(&request, is_codex);
+                let resp = send_request_with_retry(|| {
+                    let mut builder = apply_provider_headers(self.client.post(&url).json(&payload));
                     if let Some(key) = &api_key {
                         builder = builder.bearer_auth(key);
                     }
                     builder
                 })
-                .await?
+                .await?;
+                (resp, url)
             }
             ProviderKind::Anthropic => {
                 let key = api_key.ok_or_else(|| ProviderError::MissingApiKey(self.config.id.clone()))?;
@@ -1060,19 +1322,25 @@ impl LlmProvider for ConfiguredProvider {
                     format!("{base}/v1/messages")
                 };
                 let payload = build_anthropic_payload(&request);
-                send_request_with_retry(|| {
-                    let mut builder = self
-                        .client
-                        .post(&url)
-                        .header("x-api-key", &key)
-                        .header("anthropic-version", "2023-06-01")
-                        .json(&payload);
-                    for (name, val) in &extra_headers {
-                        builder = builder.header(*name, *val);
+                let resp = send_request_with_retry(|| {
+                    let mut builder = apply_provider_headers(
+                        self.client
+                            .post(&url)
+                            .header("anthropic-version", "2023-06-01")
+                            .json(&payload),
+                    );
+                    if is_copilot {
+                        // GitHub Copilot serves Claude /v1/messages with Bearer auth, not x-api-key.
+                        builder = builder
+                            .bearer_auth(&key)
+                            .header("anthropic-beta", "interleaved-thinking-2025-05-14");
+                    } else {
+                        builder = builder.header("x-api-key", &key);
                     }
                     builder
                 })
-                .await?
+                .await?;
+                (resp, url)
             }
             ProviderKind::Gemini => {
                 let key = api_key.ok_or_else(|| ProviderError::MissingApiKey(self.config.id.clone()))?;
@@ -1081,27 +1349,31 @@ impl LlmProvider for ConfiguredProvider {
                     request.model
                 );
                 let payload = build_gemini_payload(&request);
-                send_request_with_retry(|| {
-                    let mut builder = self.client.post(&url).json(&payload);
-                    for (name, val) in &extra_headers {
-                        builder = builder.header(*name, *val);
-                    }
-                    builder
+                let resp = send_request_with_retry(|| {
+                    apply_provider_headers(self.client.post(&url).json(&payload))
                 })
-                .await?
+                .await?;
+                (resp, url)
             }
         };
 
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
+            tracing::error!(
+                "[llm] HTTP {} provider={} model={} url={}",
+                status.as_u16(),
+                self.config.id,
+                request.model,
+                sanitize_url_for_log(&request_url)
+            );
             return Err(ProviderError::Api {
                 status: status.as_u16(),
                 body,
             });
         }
 
-        let kind = self.config.kind;
+        let kind = effective_kind;
         let bytes_stream = resp.bytes_stream();
         let buffer = String::new();
         let openai_tools: BTreeMap<usize, OpenAiToolAccumulator> = BTreeMap::new();
@@ -1166,6 +1438,9 @@ impl LlmProvider for ConfiguredProvider {
                                         stream::iter(vec![Err(err)]),
                                         (inner, buf, oai_tools, ant_tools, resp_tools, think),
                                     ));
+                                }
+                                if let Some(usage) = val.get("usage").and_then(extract_openai_usage) {
+                                    emitted.push(Ok(usage));
                                 }
                                 if let Some(choice) = val.get("choices").and_then(|c| c.get(0)) {
                                     if let Some(delta) = choice.get("delta") {
@@ -1255,11 +1530,24 @@ impl LlmProvider for ConfiguredProvider {
                                             }));
                                         }
                                     }
+                                    Some("message_start") => {
+                                        if let Some(usage) = val.pointer("/message/usage").and_then(extract_anthropic_usage) {
+                                            emitted.push(Ok(usage));
+                                        }
+                                    }
+                                    Some("message_delta") => {
+                                        if let Some(usage) = val.get("usage").and_then(extract_anthropic_usage) {
+                                            emitted.push(Ok(usage));
+                                        }
+                                    }
                                     Some("message_stop") => emitted.push(Ok(StreamDelta::Done)),
                                     _ => {}
                                 }
                             }
                             ProviderKind::Gemini => {
+                                if let Some(usage) = val.get("usageMetadata").and_then(extract_gemini_usage) {
+                                    emitted.push(Ok(usage));
+                                }
                                 if let Some(parts) = val
                                     .get("candidates")
                                     .and_then(|c| c.get(0))
@@ -1451,11 +1739,7 @@ mod tests {
         let or_headers = provider_extra_headers("openrouter", "https://openrouter.ai/api/v1");
         assert!(or_headers.contains(&("HTTP-Referer", "https://onethycode.dev/")));
         assert!(or_headers.contains(&("X-Title", "OnethyCode")));
-        assert!(or_headers.contains(&("User-Agent", "OnethyCode/2.3.0 (Rust)")));
-
-        let oc_headers = provider_extra_headers("opencode", "https://opencode.ai/inference/openai/v1");
-        assert!(oc_headers.contains(&("User-Agent", "opencode/latest/1.4.0/desktop")));
-        assert!(oc_headers.contains(&("x-opencode-client", "desktop")));
+        assert!(or_headers.contains(&("User-Agent", "OnethyCode/2.3.0")));
 
         let req = CompletionRequest {
             model: "openrouter/free".to_string(),
@@ -1683,6 +1967,131 @@ mod tests {
         assert_eq!(
             parse_openai_responses_sse_lines(&resp_events),
             vec![StreamDelta::ReasoningDelta("Step 1".to_string())]
+        );
+    }
+
+    #[test]
+    fn handles_openai_codex_jwt_and_github_copilot_headers() {
+        use base64::Engine;
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            json!({
+                "exp": 1_700_000_000i64,
+                "https://api.openai.com/auth": {
+                    "chatgpt_account_id": "acct_123"
+                }
+            })
+            .to_string(),
+        );
+        let jwt = format!("eyJhbGciOiJSUzI1NiJ9.{payload}.sig");
+        assert!(is_jwt_token(&jwt));
+        assert!(!is_jwt_token("sk-proj-123456"));
+        assert_eq!(
+            extract_chatgpt_account_id(&jwt).as_deref(),
+            Some("acct_123")
+        );
+        assert!(is_jwt_expired(&jwt, 1_800_000_000));
+        assert!(!is_jwt_expired(&jwt, 1_600_000_000));
+
+        let req = CompletionRequest {
+            model: "gpt-5.6-sol".to_string(),
+            system_prompt: "sys".to_string(),
+            messages: vec![],
+            tools: vec![],
+            reasoning_effort: Some("low".to_string()),
+            supports_reasoning: true,
+        };
+        let codex_body = build_openai_responses_payload_for(&req, true);
+        assert_eq!(codex_body["store"], false);
+        assert_eq!(codex_body["instructions"], "sys");
+        assert!(codex_body.get("max_output_tokens").is_none());
+
+        let cp_headers = provider_extra_headers("github-copilot", "https://api.githubcopilot.com");
+        assert!(cp_headers.contains(&("Openai-Intent", "conversation-edits")));
+        assert!(cp_headers.contains(&("X-GitHub-Api-Version", "2026-08-01")));
+        assert!(cp_headers.contains(&("X-Interaction-Type", "conversation-agent")));
+
+        let codex_headers =
+            provider_extra_headers("openai", "https://chatgpt.com/backend-api/codex");
+        assert!(codex_headers.contains(&("originator", "opencode")));
+        assert!(codex_headers.contains(&("x-codex-beta-features", "remote_compaction_v2")));
+
+        // Codex model allowlist matches legacy openai.ts
+        assert!(is_codex_compatible_model("gpt-5.6-sol"));
+        assert!(is_codex_compatible_model("gpt-6-luna"));
+        assert!(is_codex_compatible_model("gpt-6.3-astra"));
+        assert!(!is_codex_compatible_model("gpt-5.6"));
+        assert!(!is_codex_compatible_model("gpt-5.5"));
+        assert!(!is_codex_compatible_model("gpt-5.5-pro"));
+        assert!(!is_codex_compatible_model("gpt-6-luna-healthcare"));
+        assert!(!is_codex_compatible_model("gpt-5.4-mini"));
+        assert!(!is_codex_compatible_model("chat-latest"));
+        assert!(!is_codex_compatible_model("omni-moderation-latest"));
+        assert!(is_codex_compatible_image_model("gpt-image-2"));
+        assert!(!is_codex_compatible_image_model("gpt-image-2.5-flare"));
+        assert_eq!(
+            sanitize_url_for_log("https://generativelanguage.googleapis.com/v1beta/models/g:stream?alt=sse&key=SECRET"),
+            "https://generativelanguage.googleapis.com/v1beta/models/g:stream"
+        );
+
+        assert_eq!(
+            extract_openai_usage(&json!({
+                "prompt_tokens": 1200,
+                "completion_tokens": 300,
+                "prompt_tokens_details": { "cached_tokens": 900 },
+                "completion_tokens_details": { "reasoning_tokens": 120 }
+            })),
+            Some(StreamDelta::Usage {
+                input_tokens: 1200,
+                output_tokens: 300,
+                reasoning_tokens: 120,
+                cache_read_tokens: 900,
+                cache_write_tokens: 0,
+            })
+        );
+        assert_eq!(
+            extract_responses_usage(&json!({
+                "input_tokens": 2000,
+                "output_tokens": 400,
+                "input_tokens_details": { "cached_tokens": 1500 },
+                "output_tokens_details": { "reasoning_tokens": 200 }
+            })),
+            Some(StreamDelta::Usage {
+                input_tokens: 2000,
+                output_tokens: 400,
+                reasoning_tokens: 200,
+                cache_read_tokens: 1500,
+                cache_write_tokens: 0,
+            })
+        );
+        assert_eq!(
+            extract_anthropic_usage(&json!({
+                "input_tokens": 500,
+                "output_tokens": 100,
+                "cache_read_input_tokens": 400,
+                "cache_creation_input_tokens": 50
+            })),
+            Some(StreamDelta::Usage {
+                input_tokens: 500,
+                output_tokens: 100,
+                reasoning_tokens: 0,
+                cache_read_tokens: 400,
+                cache_write_tokens: 50,
+            })
+        );
+        assert_eq!(
+            extract_gemini_usage(&json!({
+                "promptTokenCount": 800,
+                "candidatesTokenCount": 150,
+                "cachedContentTokenCount": 600,
+                "thoughtsTokenCount": 40
+            })),
+            Some(StreamDelta::Usage {
+                input_tokens: 800,
+                output_tokens: 150,
+                reasoning_tokens: 40,
+                cache_read_tokens: 600,
+                cache_write_tokens: 0,
+            })
         );
     }
 }

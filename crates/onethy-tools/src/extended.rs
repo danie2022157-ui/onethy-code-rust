@@ -137,14 +137,191 @@ impl Tool for PatchTool {
         }
 
         if let Some(patch_text) = args.get("patchText").and_then(Value::as_str) {
+            let summary = apply_patch_text(patch_text, &ctx.workspace_dir)?;
             return Ok(ToolExecutionResult {
-                output: format!("Received patch payload ({} bytes); use `files` array or `edit` for deterministic changes.", patch_text.len()),
+                output: summary,
                 is_error: false,
             });
         }
 
         Err(ToolError::InvalidArgs("missing `files` or `patchText`".to_string()))
     }
+}
+
+fn apply_patch_text(patch_text: &str, workspace_dir: &std::path::Path) -> Result<String, ToolError> {
+    let lines: Vec<&str> = patch_text.lines().collect();
+    let mut i = 0usize;
+    let mut applied = Vec::new();
+
+    while i < lines.len() {
+        let line = lines[i].trim_end_matches('\r');
+        if line == "*** Begin Patch" || line == "*** End Patch" || line.is_empty() {
+            i += 1;
+            continue;
+        }
+        if let Some(raw_path) = line.strip_prefix("*** Add File:") {
+            let rel = raw_path.trim();
+            let target = resolve_workspace_path(workspace_dir, rel)?;
+            i += 1;
+            let mut body_lines = Vec::new();
+            while i < lines.len() {
+                let l = lines[i].trim_end_matches('\r');
+                if l.starts_with("*** ") {
+                    break;
+                }
+                if let Some(content_line) = l.strip_prefix('+') {
+                    body_lines.push(content_line);
+                } else {
+                    body_lines.push(l);
+                }
+                i += 1;
+            }
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|e| ToolError::Execution(e.to_string()))?;
+            }
+            let mut content = body_lines.join("\n");
+            if !content.is_empty() {
+                content.push('\n');
+            }
+            fs::write(&target, content).map_err(|e| ToolError::Execution(e.to_string()))?;
+            applied.push(format!("A {rel}"));
+            continue;
+        }
+        if let Some(raw_path) = line.strip_prefix("*** Delete File:") {
+            let rel = raw_path.trim();
+            let target = resolve_workspace_path(workspace_dir, rel)?;
+            if target.exists() {
+                fs::remove_file(&target).map_err(|e| ToolError::Execution(e.to_string()))?;
+            }
+            applied.push(format!("D {rel}"));
+            i += 1;
+            continue;
+        }
+        if let Some(raw_path) = line.strip_prefix("*** Update File:") {
+            let rel = raw_path.trim();
+            let target = resolve_workspace_path(workspace_dir, rel)?;
+            i += 1;
+            let mut move_to: Option<String> = None;
+            if i < lines.len() {
+                if let Some(dest) = lines[i].trim_end_matches('\r').strip_prefix("*** Move to:") {
+                    move_to = Some(dest.trim().to_string());
+                    i += 1;
+                }
+            }
+            let mut hunks: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+            let mut cur_old: Vec<String> = Vec::new();
+            let mut cur_new: Vec<String> = Vec::new();
+            let mut in_hunk = false;
+            while i < lines.len() {
+                let l = lines[i].trim_end_matches('\r');
+                if l.starts_with("*** ") && l != "*** End of File" {
+                    break;
+                }
+                if l == "*** End of File" {
+                    i += 1;
+                    continue;
+                }
+                if l.starts_with("@@") {
+                    if in_hunk && (!cur_old.is_empty() || !cur_new.is_empty()) {
+                        hunks.push((std::mem::take(&mut cur_old), std::mem::take(&mut cur_new)));
+                    }
+                    in_hunk = true;
+                    i += 1;
+                    continue;
+                }
+                if !in_hunk && (l.starts_with('-') || l.starts_with('+') || l.starts_with(' ')) {
+                    in_hunk = true;
+                }
+                if in_hunk {
+                    if let Some(rem) = l.strip_prefix('-') {
+                        cur_old.push(rem.to_string());
+                    } else if let Some(add) = l.strip_prefix('+') {
+                        cur_new.push(add.to_string());
+                    } else if let Some(ctx_line) = l.strip_prefix(' ') {
+                        cur_old.push(ctx_line.to_string());
+                        cur_new.push(ctx_line.to_string());
+                    } else {
+                        cur_old.push(l.to_string());
+                        cur_new.push(l.to_string());
+                    }
+                }
+                i += 1;
+            }
+            if in_hunk && (!cur_old.is_empty() || !cur_new.is_empty()) {
+                hunks.push((cur_old, cur_new));
+            }
+
+            let original = fs::read_to_string(&target).map_err(|e| {
+                ToolError::Execution(format!("failed to read `{rel}` for patch: {e}"))
+            })?;
+            let uses_crlf = original.contains("\r\n");
+            let ends_nl = original.ends_with('\n');
+            let mut file_lines: Vec<String> = original
+                .split('\n')
+                .map(|s| s.strip_suffix('\r').unwrap_or(s).to_string())
+                .collect();
+            if ends_nl && file_lines.last().is_some_and(String::is_empty) {
+                file_lines.pop();
+            }
+
+            for (old_chunk, new_chunk) in hunks {
+                if old_chunk.is_empty() {
+                    file_lines.extend(new_chunk);
+                    continue;
+                }
+                let pos = find_chunk_pos(&file_lines, &old_chunk).ok_or_else(|| {
+                    ToolError::Execution(format!(
+                        "patch hunk did not match in `{rel}` (first line: {:?})",
+                        old_chunk.first().map(String::as_str).unwrap_or("")
+                    ))
+                })?;
+                file_lines.splice(pos..pos + old_chunk.len(), new_chunk);
+            }
+
+            let sep = if uses_crlf { "\r\n" } else { "\n" };
+            let mut next = file_lines.join(sep);
+            if ends_nl && !next.is_empty() {
+                next.push_str(sep);
+            }
+            if let Some(dest_rel) = move_to {
+                let dest = resolve_workspace_path(workspace_dir, &dest_rel)?;
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent).map_err(|e| ToolError::Execution(e.to_string()))?;
+                }
+                fs::write(&dest, next).map_err(|e| ToolError::Execution(e.to_string()))?;
+                if dest != target && target.exists() {
+                    let _ = fs::remove_file(&target);
+                }
+                applied.push(format!("M {dest_rel}"));
+            } else {
+                fs::write(&target, next).map_err(|e| ToolError::Execution(e.to_string()))?;
+                applied.push(format!("M {rel}"));
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    if applied.is_empty() {
+        return Err(ToolError::InvalidArgs(
+            "patchText did not contain any recognized `*** Add File:`, `*** Update File:`, or `*** Delete File:` sections".to_string(),
+        ));
+    }
+    Ok(format!("Success. Updated the following files:\n{}", applied.join("\n")))
+}
+
+fn find_chunk_pos(haystack: &[String], needle: &[String]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    if let Some(pos) = haystack.windows(needle.len()).position(|w| w == needle) {
+        return Some(pos);
+    }
+    haystack.windows(needle.len()).position(|w| {
+        w.iter()
+            .zip(needle.iter())
+            .all(|(a, b)| a.trim_end() == b.trim_end())
+    })
 }
 
 struct TerminalTool;
@@ -210,20 +387,29 @@ impl Tool for WebFetchTool {
         let format = args.get("format").and_then(Value::as_str).unwrap_or("text");
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(20))
-            .user_agent("OnethyCode-Rust/0.1")
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
             .build()
             .map_err(|e| ToolError::Execution(e.to_string()))?;
         let resp = client
             .get(url)
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.7")
+            .header("Accept-Language", "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7")
             .send()
             .await
             .map_err(|e| ToolError::Execution(e.to_string()))?;
         let status = resp.status();
         let body = resp.text().await.map_err(|e| ToolError::Execution(e.to_string()))?;
         let text = if format == "html" { body } else { strip_html_tags(&body) };
+        if !status.is_success() {
+            let summary = format!("HTTP {status} fetching {url}\n{}", truncate_output(text));
+            return Ok(ToolExecutionResult {
+                output: truncate_output(summary),
+                is_error: true,
+            });
+        }
         Ok(ToolExecutionResult {
             output: truncate_output(text),
-            is_error: !status.is_success(),
+            is_error: false,
         })
     }
 }
@@ -248,7 +434,7 @@ impl Tool for WebSearchTool {
         let query = first_str(&args, &["query", "q"])?;
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(15))
-            .user_agent("Mozilla/5.0 OnethyCode-Rust")
+            .user_agent("Mozilla/5.0 OnethyCode")
             .build()
             .map_err(|e| ToolError::Execution(e.to_string()))?;
         let resp = client
@@ -328,23 +514,30 @@ impl Tool for SkillTool {
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
         let name = first_str(&args, &["name", "skill"])?;
         let custom_root = onethy_storage::default_config_dir();
-        let skills = onethy_storage::v2_store::WindowsCustomizations::list_skills_v2(
+        match onethy_storage::v2_store::WindowsCustomizations::find_skill_v2(
             &custom_root,
             Some(&ctx.workspace_dir),
-        );
-        if let Some(found) = skills
-            .into_iter()
-            .find(|s| s.name.eq_ignore_ascii_case(name) || s.id.eq_ignore_ascii_case(name))
-        {
-            return Ok(ToolExecutionResult {
+            name,
+        ) {
+            Ok(found) => Ok(ToolExecutionResult {
                 output: truncate_output(found.content),
                 is_error: false,
-            });
+            }),
+            Err(suggestions) => {
+                let msg = if suggestions.is_empty() {
+                    format!("Skill `{name}` not found.")
+                } else {
+                    format!(
+                        "Skill `{name}` not found. Similar skills: {}",
+                        suggestions.join(", ")
+                    )
+                };
+                Ok(ToolExecutionResult {
+                    output: msg,
+                    is_error: true,
+                })
+            }
         }
-        Ok(ToolExecutionResult {
-            output: format!("Skill `{name}` not found."),
-            is_error: true,
-        })
     }
 }
 
@@ -373,7 +566,13 @@ impl Tool for SubagentTool {
         let prompt = first_str(&args, &["prompt", "description"])?;
         let bridge = require_bridge(ctx, "subagent")?;
         let output = bridge
-            .run_subagent(ctx.session_id.as_deref(), agent, prompt, &ctx.workspace_dir)
+            .run_subagent(
+                ctx.session_id.as_deref(),
+                agent,
+                prompt,
+                &ctx.workspace_dir,
+                ctx.active_model.as_ref(),
+            )
             .await
             .map_err(ToolError::Execution)?;
         Ok(ToolExecutionResult {
@@ -426,7 +625,7 @@ impl Tool for WebBrowserTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "web_browser".to_string(),
-            description: "Control OnethyCode's native Rust CDP browser (open, navigate, back, forward, reload, stop, tabs, new_tab, switch_tab, close_tab, close, snapshot, find, click, hover, drag, fill, type, fill_form, select, press, scroll, wait, evaluate, console, network, storage, viewport, screenshot, pdf, dialog, handoff).".to_string(),
+            description: "Control OnethyCode's native CDP browser (open, navigate, back, forward, reload, stop, tabs, new_tab, switch_tab, close_tab, close, snapshot, find, click, hover, drag, fill, type, fill_form, select, press, scroll, wait, evaluate, console, network, storage, viewport, screenshot, pdf, dialog, handoff).".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -630,12 +829,47 @@ impl Tool for GenerateImageTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "generate_image".to_string(),
-            description: "Generate an image using connected OpenAI/Google credentials and save it to disk.".to_string(),
+            description: "Generate or edit images using a connected image generation model (OpenAI gpt-image/dall-e, Google Gemini/Imagen, OpenRouter, xAI Grok, or free fallback) and display them directly inline in the chat. Optionally saves generated image(s) to `outputPath`.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "prompt": { "type": "string" },
-                    "output_path": { "type": "string" }
+                    "prompt": {
+                        "type": "string",
+                        "description": "Detailed visual description of the image to generate or edit instructions."
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "Optional image model ref ('provider/model' or model ID). When omitted, automatically selects the best connected image model."
+                    },
+                    "aspect": {
+                        "type": "string",
+                        "enum": ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"],
+                        "description": "Optional aspect ratio (default '1:1')."
+                    },
+                    "resolution": {
+                        "type": "string",
+                        "enum": ["1K", "2K", "4K"],
+                        "description": "Optional size tier."
+                    },
+                    "count": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 4,
+                        "description": "Number of images to generate (1..4, default 1)."
+                    },
+                    "referenceImages": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional local image file paths to use as edit sources or style/subject references."
+                    },
+                    "outputPath": {
+                        "type": "string",
+                        "description": "Optional workspace-relative or absolute file path where the generated image should also be saved."
+                    },
+                    "output_path": {
+                        "type": "string",
+                        "description": "Alias for outputPath."
+                    }
                 },
                 "required": ["prompt"]
             }),
@@ -644,15 +878,14 @@ impl Tool for GenerateImageTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
-        let prompt = first_str(&args, &["prompt"])?;
-        let out_path = args.get("output_path").and_then(Value::as_str);
+        let _prompt = first_str(&args, &["prompt"])?;
         let bridge = require_bridge(ctx, "generate_image")?;
-        let saved = bridge
-            .generate_image(prompt, out_path, &ctx.workspace_dir)
+        let res = bridge
+            .generate_image(args, &ctx.workspace_dir)
             .await
             .map_err(ToolError::Execution)?;
         Ok(ToolExecutionResult {
-            output: saved,
+            output: serde_json::to_string(&res).unwrap_or_default(),
             is_error: false,
         })
     }
@@ -1074,6 +1307,16 @@ impl Tool for OmniHealTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+        if dirs::home_dir().is_some_and(|h| h == ctx.workspace_dir) {
+            return Ok(ToolExecutionResult {
+                output: json!({
+                    "passed": false,
+                    "error": "Workspace is the user home directory; open a project directory or pass an explicit command."
+                })
+                .to_string(),
+                is_error: true,
+            });
+        }
         let explicit = args.get("command").and_then(Value::as_str);
         let (cmd_label, result) = if let Some(cmd) = explicit {
             let res = if cfg!(windows) {
@@ -1083,7 +1326,14 @@ impl Tool for OmniHealTool {
             };
             (cmd.to_string(), res)
         } else if ctx.workspace_dir.join("Cargo.toml").is_file() {
-            let res = run_process("cargo", &["check", "--workspace"], &ctx.workspace_dir).await?;
+            let check_target = std::env::temp_dir().join("onethy-heal-target");
+            let check_target_str = check_target.to_string_lossy().to_string();
+            let res = run_process(
+                "cargo",
+                &["check", "--workspace", "--target-dir", &check_target_str],
+                &ctx.workspace_dir,
+            )
+            .await?;
             ("cargo check --workspace".to_string(), res)
         } else if ctx.workspace_dir.join("package.json").is_file() {
             let res = run_process("bun", &["test"], &ctx.workspace_dir).await?;
@@ -1309,10 +1559,37 @@ impl Tool for OmniIntelligenceTool {
         let query = first_str(&args, &["query"])?;
         let root = ctx.workspace_dir.canonicalize().unwrap_or_else(|_| ctx.workspace_dir.clone());
         let mut hits = Vec::new();
-        for entry in ignore::WalkBuilder::new(&root).build().flatten() {
+        let mut scanned = 0usize;
+        let walker = ignore::WalkBuilder::new(&root)
+            .max_depth(Some(6))
+            .filter_entry(|e| {
+                let name = e.file_name().to_string_lossy();
+                !matches!(
+                    name.as_ref(),
+                    "node_modules"
+                        | "target"
+                        | ".git"
+                        | "AppData"
+                        | ".cargo"
+                        | ".rustup"
+                        | ".gemini"
+                        | ".cache"
+                        | "dist"
+                        | "build"
+                )
+            })
+            .build();
+        for entry in walker.flatten() {
             if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
                 continue;
             }
+            if scanned >= 2_000 {
+                break;
+            }
+            if entry.metadata().map(|m| m.len() > 512 * 1024).unwrap_or(true) {
+                continue;
+            }
+            scanned += 1;
             let Ok(text) = fs::read_to_string(entry.path()) else {
                 continue;
             };
@@ -1329,9 +1606,51 @@ impl Tool for OmniIntelligenceTool {
 }
 
 fn strip_html_tags(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+    let lower = input.to_ascii_lowercase();
+    let mut cleaned = String::with_capacity(input.len());
+    let mut idx = 0usize;
+    let bytes = input.as_bytes();
+    let lower_bytes = lower.as_bytes();
+    while idx < bytes.len() {
+        if lower_bytes[idx..].starts_with(b"<!--") {
+            if let Some(end_rel) = lower[idx + 4..].find("-->") {
+                idx += 4 + end_rel + 3;
+                cleaned.push(' ');
+                continue;
+            }
+            break;
+        }
+        let mut skipped_block = false;
+        for (open, close) in [
+            ("<script", "</script>"),
+            ("<style", "</style>"),
+            ("<noscript", "</noscript>"),
+        ] {
+            if lower_bytes[idx..].starts_with(open.as_bytes()) {
+                let next_byte = lower_bytes.get(idx + open.len()).copied();
+                if matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
+                    if let Some(end_rel) = lower[idx..].find(close) {
+                        idx += end_rel + close.len();
+                    } else {
+                        idx = bytes.len();
+                    }
+                    cleaned.push(' ');
+                    skipped_block = true;
+                    break;
+                }
+            }
+        }
+        if skipped_block {
+            continue;
+        }
+        let ch = input[idx..].chars().next().unwrap_or(' ');
+        cleaned.push(ch);
+        idx += ch.len_utf8();
+    }
+
+    let mut out = String::with_capacity(cleaned.len());
     let mut in_tag = false;
-    for ch in input.chars() {
+    for ch in cleaned.chars() {
         match ch {
             '<' => in_tag = true,
             '>' => {
@@ -1342,7 +1661,15 @@ fn strip_html_tags(input: &str) -> String {
             _ => {}
         }
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    let decoded = out
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'");
+    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[allow(dead_code)]
@@ -1372,6 +1699,7 @@ mod tests {
             always_allowed: Arc::new(RwLock::new(BTreeSet::new())),
             approval: None,
             session_id: None,
+            active_model: None,
             bridge: None,
         };
         let registry = crate::ToolRegistry::new();

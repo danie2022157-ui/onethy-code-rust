@@ -263,7 +263,7 @@ impl LogHub {
             .collect();
 
         let mut content = format!(
-            "# OnethyCode Rust Diagnostic Bundle\n# version={} os={} pid={} data_dir={} lines={}\n# generated={}\n\n",
+            "# OnethyCode Diagnostic Bundle\n# version={} os={} pid={} data_dir={} lines={}\n# generated={}\n\n",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::process::id(),
@@ -559,7 +559,7 @@ mod tests {
         let bundle = h.export_bundle().unwrap();
         assert!(Path::new(&bundle).is_file());
         let bundle_txt = fs::read_to_string(&bundle).unwrap();
-        assert!(bundle_txt.contains("OnethyCode Rust Diagnostic Bundle"));
+        assert!(bundle_txt.contains("OnethyCode Diagnostic Bundle"));
 
         h.clear();
         assert!(h.read(None, None, None, 10).1.is_empty());

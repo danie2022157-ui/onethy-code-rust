@@ -1,0 +1,822 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Contexto</title>
+<style>
+  :root {
+    --bg: #111111;
+    --surface: #181818;
+    --surface-hover: #202022;
+    --line: rgba(255, 255, 255, 0.08);
+    --line-strong: rgba(255, 255, 255, 0.14);
+    --text: #ececee;
+    --text-sec: #a1a1aa;
+    --text-dim: #71717a;
+    --text-faint: #52525b;
+    --ring: #e4e4e7;
+    /* Muted OpenCode category palette */
+    --c-files: #7c8bb8;
+    --c-shell: #5b8f6a;
+    --c-checkpoint: #6c7d96;
+    --c-reasoning: #a68a56;
+    --c-messages: #8e8e98;
+    --c-warnings: #b45f66;
+    --c-tools: #7c8bb8;
+    --c-system: #a1a1aa;
+    --c-skills: #8b83a8;
+    --c-mcp: #5b8f6a;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    width: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font: 12px/1.4 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+  .shell {
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  /* Header */
+  .header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 12px 16px 10px;
+    background: var(--bg);
+  }
+  .header-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .ring-wrap {
+    width: 18px;
+    height: 18px;
+    flex: 0 0 18px;
+    display: grid;
+    place-items: center;
+  }
+  .pct {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+  }
+  .meta {
+    color: var(--text-dim);
+    font-size: 12px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-variant-numeric: tabular-nums;
+  }
+  .sep {
+    margin: 0 5px;
+    color: var(--text-faint);
+  }
+  .header-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex: 0 0 auto;
+  }
+  .ghost-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 7px;
+    border-radius: 4px;
+    border: 0;
+    background: transparent;
+    color: var(--text-dim);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: color .12s, background .12s;
+  }
+  .ghost-btn:hover {
+    color: var(--text);
+    background: rgba(255, 255, 255, 0.06);
+  }
+  .ghost-btn.active {
+    color: var(--text);
+    background: rgba(255, 255, 255, 0.1);
+  }
+  .ghost-icon {
+    width: 24px;
+    padding: 0;
+    justify-content: center;
+  }
+  /* Thin segmented bar right under header */
+  .strip-bar {
+    height: 2px;
+    width: 100%;
+    background: rgba(255, 255, 255, 0.07);
+    display: flex;
+    overflow: hidden;
+    flex: 0 0 2px;
+  }
+  .strip-seg {
+    height: 100%;
+    transition: width .2s ease;
+  }
+  /* Scrollable content */
+  .body {
+    flex: 1;
+    overflow-y: auto;
+    padding: 14px 16px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+  }
+  .body::-webkit-scrollbar { width: 6px; }
+  .body::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.12);
+    border-radius: 99px;
+  }
+  .section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 8px;
+  }
+  .section-title {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-sec);
+  }
+  .section-total {
+    font-size: 11.5px;
+    color: var(--text-dim);
+    font-variant-numeric: tabular-nums;
+  }
+  /* Treemap */
+  .treemap {
+    display: flex;
+    gap: 3px;
+    height: 98px;
+    width: 100%;
+  }
+  .tm-card {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    padding: 9px 10px;
+    border-radius: 4px;
+    border: 1px solid color-mix(in srgb, var(--cat-color) 32%, transparent);
+    background: color-mix(in srgb, var(--cat-color) 16%, #141416);
+    min-width: 60px;
+    overflow: hidden;
+    cursor: default;
+    transition: border-color .14s, background .14s, opacity .14s;
+  }
+  .tm-card:hover,
+  .tm-card.highlighted {
+    border-color: color-mix(in srgb, var(--cat-color) 65%, transparent);
+    background: color-mix(in srgb, var(--cat-color) 24%, #141416);
+  }
+  .dimmed { opacity: 0.35; }
+  .tm-top {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 500;
+    color: rgba(244, 244, 245, 0.88);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .tm-top svg {
+    color: color-mix(in srgb, var(--cat-color) 90%, #fff 10%);
+    flex: 0 0 auto;
+    opacity: 0.9;
+  }
+  .tm-bottom {
+    display: flex;
+    align-items: baseline;
+    gap: 5px;
+    font-variant-numeric: tabular-nums;
+  }
+  .tm-pct {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .tm-tok {
+    font-size: 10.5px;
+    color: var(--text-sec);
+  }
+  .tm-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    flex: 0 0 18%;
+    min-width: 82px;
+  }
+  .tm-stack .tm-card {
+    flex: 1 1 0;
+    padding: 6px 8px;
+    min-height: 0;
+  }
+  .tm-stack .tm-card.small-empty {
+    background: color-mix(in srgb, #6c7d96 10%, #141416);
+    border-color: rgba(255, 255, 255, 0.06);
+  }
+  /* Plain OpenCode timeline tabs */
+  .tabs {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .tab {
+    border: 0;
+    background: transparent;
+    padding: 0;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-faint);
+    cursor: pointer;
+    transition: color .12s;
+  }
+  .tab:hover { color: var(--text-sec); }
+  .tab.active { color: var(--text); }
+  /* Added over time chart */
+  .chart-wrap {
+    padding: 6px 0 0;
+  }
+  .chart-grid {
+    position: relative;
+    height: 62px;
+    display: flex;
+    align-items: flex-end;
+    gap: 2px;
+    padding-bottom: 1px;
+    background-image: radial-gradient(rgba(255, 255, 255, 0.08) 1px, transparent 1px);
+    background-size: 10px 10px;
+    border-bottom: 1px solid var(--line);
+  }
+  .bar-col {
+    flex: 1 1 0;
+    min-width: 2px;
+    max-width: 20px;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    cursor: pointer;
+  }
+  .bar-col:hover .bar-seg { filter: brightness(1.3); }
+  .bar-seg {
+    width: 100%;
+    transition: height .18s ease, opacity .14s ease;
+  }
+  .chart-foot {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-top: 6px;
+    font-size: 10.5px;
+    color: var(--text-dim);
+    font-variant-numeric: tabular-nums;
+  }
+  /* Flat borderless breakdown rows */
+  .rows {
+    display: flex;
+    flex-direction: column;
+    border-top: 1px solid var(--line);
+  }
+  .row {
+    display: grid;
+    grid-template-columns: minmax(140px, 1fr) minmax(80px, 150px) 46px 38px;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 2px;
+    border-bottom: 1px solid var(--line);
+    font-size: 12px;
+    transition: background .12s, opacity .14s;
+  }
+  .row:hover { background: rgba(255, 255, 255, 0.03); }
+  .row-label {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .row-label svg {
+    flex: 0 0 auto;
+    color: var(--text-dim);
+  }
+  .row-track {
+    height: 3px;
+    border-radius: 99px;
+    background: rgba(255, 255, 255, 0.08);
+    overflow: hidden;
+  }
+  .row-fill {
+    height: 100%;
+    border-radius: 99px;
+    background: var(--cat-color);
+    transition: width .2s ease;
+  }
+  .row-tok {
+    text-align: right;
+    font-weight: 500;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+  }
+  .row-pct {
+    text-align: right;
+    color: var(--text-dim);
+    font-variant-numeric: tabular-nums;
+  }
+  /* Raw JSON view */
+  .raw-head {
+    display: flex;
+    justify-content: flex-end;
+    margin-bottom: 8px;
+  }
+  .raw-pre {
+    margin: 0;
+    padding: 12px;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    color: #d4d4d8;
+    font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    white-space: pre-wrap;
+    word-break: break-word;
+    overflow: auto;
+  }
+  .tooltip {
+    position: fixed;
+    z-index: 60;
+    pointer-events: none;
+    display: none;
+    padding: 7px 10px;
+    border-radius: 5px;
+    border: 1px solid var(--line-strong);
+    background: #1c1c1e;
+    color: var(--text);
+    font-size: 11px;
+    line-height: 1.45;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+    font-variant-numeric: tabular-nums;
+  }
+  .tooltip-row {
+    display: flex;
+    justify-content: space-between;
+    gap: 14px;
+    color: var(--text-sec);
+  }
+  .tooltip-dot {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-radius: 99px;
+    margin-right: 5px;
+    vertical-align: middle;
+  }
+  .empty {
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 28px;
+    text-align: center;
+    color: var(--text-dim);
+    font-size: 12px;
+  }
+  .note-empty {
+    padding: 16px 2px;
+    color: var(--text-faint);
+    font-size: 11.5px;
+    border-bottom: 1px solid var(--line);
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="header">
+    <div class="header-left">
+      <div class="ring-wrap">
+        <svg width="18" height="18" viewBox="0 0 20 20">
+          <circle cx="10" cy="10" r="7.5" fill="none" stroke="rgba(255,255,255,0.16)" stroke-width="2"></circle>
+          <circle id="ring-arc" cx="10" cy="10" r="7.5" fill="none" stroke="#e4e4e7" stroke-width="2"
+                  stroke-linecap="round" stroke-dasharray="47.12" stroke-dashoffset="47.12"
+                  transform="rotate(-90 10 10)"></circle>
+        </svg>
+      </div>
+      <span id="hdr-pct" class="pct">0%</span>
+      <span id="hdr-meta" class="meta">0 / 200k</span>
+    </div>
+    <div class="header-actions">
+      <button id="btn-raw" class="ghost-btn" type="button">Bruto</button>
+      <button id="btn-dl" class="ghost-btn ghost-icon" type="button" title="Baixar JSON do contexto">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 3v12"></path><path d="m7 10 5 5 5-5"></path><path d="M5 21h14"></path>
+        </svg>
+      </button>
+    </div>
+  </div>
+  <div id="strip-bar" class="strip-bar"></div>
+  <div id="content" class="body">
+    <div class="empty">Carregando contexto…</div>
+  </div>
+</div>
+<div id="tooltip" class="tooltip"></div>
+
+<script>
+(function () {
+  const CATS = [
+    { key: "files", label: "Arquivos", color: "#7c8bb8", icon: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><path d="M14 2v6h6"></path>' },
+    { key: "shell", label: "Shell", color: "#5b8f6a", icon: '<rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="m7 9 3 3-3 3"></path><path d="M13 15h4"></path>' },
+    { key: "checkpoint", label: "Checkpoint", color: "#6c7d96", icon: '<path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"></path><path d="M4 22v-7"></path>' },
+    { key: "reasoning", label: "Raciocínio", color: "#a68a56", icon: '<circle cx="12" cy="12" r="9"></circle><path d="M12 8v4"></path><path d="M12 16h.01"></path>' },
+    { key: "messages", label: "Mensagens", color: "#8e8e98", icon: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>' },
+    { key: "warnings", label: "Avisos", color: "#b45f66", icon: '<path d="M12 9v4"></path><path d="M12 17h.01"></path><circle cx="12" cy="12" r="9"></circle>' },
+  ];
+
+  const CFG_ROWS = [
+    { key: "toolsCatalog", label: "Catálogo de ferramentas", color: "#7c8bb8", icon: '<path d="M4 7h16"></path><path d="M4 12h10"></path><path d="M4 17h14"></path>' },
+    { key: "system", label: "Sistema", color: "#a1a1aa", icon: '<rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M7 9h10"></path><path d="M7 13h6"></path>' },
+    { key: "skills", label: "Skills", color: "#8b83a8", icon: '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>' },
+    { key: "mcpInstructions", label: "Instruções MCP", color: "#5b8f6a", icon: '<path d="M12 2v6"></path><path d="m6 12 6-4 6 4"></path><circle cx="6" cy="18" r="2"></circle><circle cx="18" cy="18" r="2"></circle><path d="M6 12v4"></path><path d="M18 12v4"></path>' },
+  ];
+
+  let showRaw = false;
+  let chartMode = "added";
+  let hoverCat = null;
+  let currentData = null;
+  let lastSessionId = null;
+  let sessionsCache = [];
+
+  const elPct = document.getElementById("hdr-pct");
+  const elMeta = document.getElementById("hdr-meta");
+  const elArc = document.getElementById("ring-arc");
+  const elStrip = document.getElementById("strip-bar");
+  const elContent = document.getElementById("content");
+  const elTooltip = document.getElementById("tooltip");
+  const btnRaw = document.getElementById("btn-raw");
+  const btnDl = document.getElementById("btn-dl");
+
+  function fmtTok(n) {
+    n = Number(n || 0);
+    if (n >= 1000000) return (n / 1000000).toFixed(1).replace(/\.0$/, "") + "M";
+    if (n >= 10000) return Math.round(n / 1000) + "k";
+    if (n >= 1000) return (n / 1000).toFixed(1).replace(/\.0$/, "") + "k";
+    return String(n);
+  }
+
+  function fmtPct(val) {
+    if (!val || val <= 0) return "0%";
+    if (val < 0.1) return "<0.1%";
+    if (val < 1) return val.toFixed(1) + "%";
+    return Math.round(val) + "%";
+  }
+
+  function icon(paths, size = 12) {
+    return '<svg width="' + size + '" height="' + size + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' + paths + '</svg>';
+  }
+
+  function detectSessionId() {
+    const qs = new URLSearchParams(window.location.search);
+    if (qs.get("session")) return qs.get("session");
+    try {
+      const p = window.parent && window.parent.location ? window.parent.location.pathname : "";
+      const m = p.match(/\/(?:session|s)\/(ses_[A-Za-z0-9]+)/);
+      if (m) return m[1];
+    } catch (_) {}
+    return sessionsCache.length > 0 ? sessionsCache[0].id : null;
+  }
+
+  function renderHeader(data) {
+    const s = data.summary || {};
+    const pct = Math.max(0, Math.min(100, Number(s.percent || 0)));
+    const circ = 47.12;
+    elArc.style.strokeDashoffset = String(circ * (1 - pct / 100));
+    elArc.style.stroke = pct >= 90 ? "#b45f66" : "#e4e4e7";
+    elPct.textContent = Math.round(pct) + "%";
+    let html = fmtTok(s.used) + " / " + fmtTok(s.limit);
+    if (typeof s.cacheHitPercent === "number") {
+      html += '<span class="sep">·</span>Acerto de cache ' + s.cacheHitPercent.toFixed(2) + "%";
+    }
+    elMeta.innerHTML = html;
+
+    const denom = Math.max(1, Number(s.limit || s.used || 0));
+    const cats = data.categories || {};
+    elStrip.innerHTML = CATS.map(c => {
+      const v = Number(cats[c.key] || 0);
+      const w = (v / denom) * 100;
+      if (w <= 0) return "";
+      return '<div class="strip-seg" style="width:' + w.toFixed(2) + '%;background:' + c.color + '"></div>';
+    }).join("");
+  }
+
+  function renderTreemap(data) {
+    const cats = data.categories || {};
+    const total = Math.max(1, Number((data.summary || {}).used || 0));
+    const active = CATS
+      .map(c => ({ ...c, val: Number(cats[c.key] || 0) }))
+      .filter(c => c.val > 0)
+      .sort((a, b) => b.val - a.val);
+
+    if (active.length === 0) {
+      return '<div class="note-empty">Nenhum token de conversa registrado ainda nesta sessão.</div>';
+    }
+
+    const major = active.slice(0, 3);
+    const minor = active.slice(3, 5);
+    let html = '<div class="treemap">';
+    for (const c of major) {
+      const pct = (c.val / total) * 100;
+      const dim = hoverCat && hoverCat !== c.key ? " dimmed" : "";
+      const hi = hoverCat === c.key ? " highlighted" : "";
+      html += '<div class="tm-card' + dim + hi + '" data-cat="' + c.key + '" style="flex:' + Math.max(1, c.val) + ' 1 0;--cat-color:' + c.color + '">'
+        + '<div class="tm-top">' + icon(c.icon, 12) + '<span>' + c.label + '</span></div>'
+        + '<div class="tm-bottom"><span class="tm-pct">' + fmtPct(pct) + '</span><span class="tm-tok">' + fmtTok(c.val) + '</span></div>'
+        + '</div>';
+    }
+    if (minor.length > 0) {
+      html += '<div class="tm-stack">';
+      for (const c of minor) {
+        const pct = (c.val / total) * 100;
+        const dim = hoverCat && hoverCat !== c.key ? " dimmed" : "";
+        const hi = hoverCat === c.key ? " highlighted" : "";
+        html += '<div class="tm-card' + dim + hi + '" data-cat="' + c.key + '" style="--cat-color:' + c.color + '">'
+          + '<div class="tm-top">' + icon(c.icon, 11) + '<span>' + c.label + '</span></div>'
+          + '<div class="tm-bottom"><span class="tm-pct" style="font-size:11.5px">' + fmtPct(pct) + '</span><span class="tm-tok">' + fmtTok(c.val) + '</span></div>'
+          + '</div>';
+      }
+      if (minor.length === 1) {
+        html += '<div class="tm-card small-empty"></div>';
+      }
+      html += '</div>';
+    }
+    html += '</div>';
+    return html;
+  }
+
+  function renderChart(data) {
+    const tl = Array.isArray(data.timeline) ? data.timeline : [];
+    const s = data.summary || {};
+    if (tl.length === 0) {
+      return '<div class="note-empty">Sem histórico de mensagens ainda.</div>';
+    }
+    const maxVal = Math.max(1, ...tl.map(t => {
+      if (chartMode === "total") return Number(t.total || 0);
+      if (chartMode === "cache") return Number(t.cacheRead || 0) + Number(t.cacheWrite || 0);
+      return Number(t.added || 0);
+    }));
+
+    let bars = '<div class="chart-grid">';
+    tl.forEach((item, pos) => {
+      const idx = item.index;
+      if (chartMode === "cache") {
+        const cr = Number(item.cacheRead || 0);
+        const cw = Number(item.cacheWrite || 0);
+        const hR = (cr / maxVal) * 100;
+        const hW = (cw / maxVal) * 100;
+        bars += '<div class="bar-col" data-idx="' + idx + '">'
+          + (hW > 0 ? '<div class="bar-seg" style="height:' + hW.toFixed(1) + '%;background:#8b83a8"></div>' : "")
+          + (hR > 0 ? '<div class="bar-seg" style="height:' + hR.toFixed(1) + '%;background:#d4d4d8"></div>' : '<div class="bar-seg" style="height:2px;background:rgba(255,255,255,0.12)"></div>')
+          + '</div>';
+      } else if (chartMode === "total") {
+        const tot = Number(item.total || 0);
+        const h = Math.max(3, (tot / maxVal) * 100);
+        const col = pos === 0 ? "#e4e4e7" : "#7c8bb8";
+        bars += '<div class="bar-col" data-idx="' + idx + '"><div class="bar-seg" style="height:' + h.toFixed(1) + '%;background:' + col + '"></div></div>';
+      } else {
+        const bd = item.breakdown || {};
+        let segs = "";
+        if (pos === 0 && Number(item.added || 0) > 0) {
+          const h = Math.max(4, (Number(item.added || 0) / maxVal) * 100);
+          segs = '<div class="bar-seg" style="height:' + h.toFixed(1) + '%;background:#f4f4f5"></div>';
+        } else {
+          for (const c of CATS) {
+            const v = Number(bd[c.key] || 0);
+            if (v <= 0) continue;
+            const h = Math.max(1.5, (v / maxVal) * 100);
+            const op = hoverCat && hoverCat !== c.key ? "opacity:0.25;" : "";
+            segs += '<div class="bar-seg" style="height:' + h.toFixed(1) + '%;background:' + c.color + ';' + op + '"></div>';
+          }
+        }
+        if (!segs) segs = '<div class="bar-seg" style="height:2px;background:rgba(255,255,255,0.12)"></div>';
+        bars += '<div class="bar-col" data-idx="' + idx + '">' + segs + '</div>';
+      }
+    });
+    bars += '</div>';
+
+    const first = tl[0];
+    const last = tl[tl.length - 1];
+    const peak = s.peakAdded > 0 ? "pico · " + fmtTok(s.peakAdded) : "";
+    return '<div class="chart-wrap">' + bars
+      + '<div class="chart-foot">'
+      + '<span>#' + first.index + ' · ' + fmtTok(first.added) + '</span>'
+      + '<span>' + peak + '</span>'
+      + '<span>#' + last.index + ' · ' + fmtTok(last.total) + '</span>'
+      + '</div></div>';
+  }
+
+  function renderRows(items, denom, linkHover) {
+    const safeDenom = Math.max(1, Number(denom || 0));
+    return '<div class="rows">' + items.map(it => {
+      const pct = (it.val / safeDenom) * 100;
+      const barW = Math.min(100, Math.max(it.val > 0 ? 1.5 : 0, pct));
+      const dim = linkHover && hoverCat && hoverCat !== it.key ? " dimmed" : "";
+      const attr = linkHover ? ' data-cat="' + it.key + '"' : "";
+      return '<div class="row' + dim + '"' + attr + ' style="--cat-color:' + it.color + '">'
+        + '<div class="row-label">' + icon(it.icon, 13) + '<span>' + it.label + '</span></div>'
+        + '<div class="row-track"><div class="row-fill" style="width:' + barW.toFixed(1) + '%"></div></div>'
+        + '<div class="row-tok">' + fmtTok(it.val) + '</div>'
+        + '<div class="row-pct">' + fmtPct(pct) + '</div>'
+        + '</div>';
+    }).join("") + '</div>';
+  }
+
+  function applyHoverState() {
+    elContent.querySelectorAll("[data-cat]").forEach(el => {
+      const cat = el.getAttribute("data-cat");
+      el.classList.toggle("dimmed", Boolean(hoverCat && cat !== hoverCat));
+      el.classList.toggle("highlighted", Boolean(hoverCat && cat === hoverCat));
+    });
+  }
+
+  function renderBody(data) {
+    if (!data) {
+      elContent.innerHTML = '<div class="empty">Abra uma sessão no chat para visualizar o contexto.</div>';
+      return;
+    }
+    if (showRaw) {
+      elContent.innerHTML =
+        '<div class="raw-head"><button id="btn-copy" class="ghost-btn" type="button">Copiar JSON</button></div>'
+        + '<pre class="raw-pre">' + JSON.stringify(data, null, 2).replace(/</g, "&lt;") + '</pre>';
+      const btnCopy = document.getElementById("btn-copy");
+      if (btnCopy) {
+        btnCopy.addEventListener("click", () => {
+          navigator.clipboard.writeText(JSON.stringify(data, null, 2)).then(() => {
+            btnCopy.textContent = "Copiado";
+            setTimeout(() => { btnCopy.textContent = "Copiar JSON"; }, 1200);
+          }).catch(() => {});
+        });
+      }
+      return;
+    }
+
+    const s = data.summary || {};
+    const cats = data.categories || {};
+    const cfg = data.configAndRules || {};
+
+    const sessionRows = CATS
+      .map(c => ({ ...c, val: Number(cats[c.key] || 0) }))
+      .filter(c => c.val > 0 || c.key === "files" || c.key === "shell" || c.key === "checkpoint" || c.key === "reasoning" || c.key === "warnings")
+      .sort((a, b) => b.val - a.val);
+
+    const cfgRows = CFG_ROWS.map(c => ({ ...c, val: Number(cfg[c.key] || 0) }));
+
+    elContent.innerHTML =
+      '<div>'
+      + '<div class="section-head"><span class="section-title">Contexto usado</span></div>'
+      + renderTreemap(data)
+      + '</div>'
+      + '<div>'
+      + '<div class="section-head"><span class="section-title">Adicionados ao longo do tempo</span>'
+      + '<div class="tabs">'
+      + '<button class="tab ' + (chartMode === "added" ? "active" : "") + '" data-mode="added" type="button">Adic.</button>'
+      + '<button class="tab ' + (chartMode === "total" ? "active" : "") + '" data-mode="total" type="button">Total</button>'
+      + '<button class="tab ' + (chartMode === "cache" ? "active" : "") + '" data-mode="cache" type="button">Cache</button>'
+      + '</div></div>'
+      + renderChart(data)
+      + '</div>'
+      + '<div>'
+      + '<div class="section-head"><span class="section-title">Sessão</span><span class="section-total">' + fmtTok(s.sessionTotal) + '</span></div>'
+      + renderRows(sessionRows, s.used, true)
+      + '</div>'
+      + '<div>'
+      + '<div class="section-head"><span class="section-title">Configuração e regras</span><span class="section-total">' + fmtTok(s.configTotal) + '</span></div>'
+      + renderRows(cfgRows, s.used, false)
+      + '</div>';
+
+    elContent.querySelectorAll(".tab").forEach(btn => {
+      btn.addEventListener("click", () => {
+        chartMode = btn.getAttribute("data-mode") || "added";
+        renderBody(currentData);
+      });
+    });
+
+    elContent.querySelectorAll("[data-cat]").forEach(el => {
+      el.addEventListener("mouseenter", () => {
+        hoverCat = el.getAttribute("data-cat");
+        applyHoverState();
+      });
+      el.addEventListener("mouseleave", () => {
+        hoverCat = null;
+        applyHoverState();
+      });
+    });
+
+    const tl = Array.isArray(data.timeline) ? data.timeline : [];
+    elContent.querySelectorAll(".bar-col").forEach(col => {
+      col.addEventListener("mousemove", ev => {
+        const idx = Number(col.getAttribute("data-idx"));
+        const item = tl.find(t => t.index === idx);
+        if (!item) return;
+        const bd = item.breakdown || {};
+        let html = '<div style="font-weight:600;margin-bottom:3px">#' + item.index + ' · ' + item.role + '</div>';
+        html += '<div class="tooltip-row"><span>Adic.</span><span>' + fmtTok(item.added) + '</span></div>';
+        html += '<div class="tooltip-row"><span>Total</span><span>' + fmtTok(item.total) + '</span></div>';
+        for (const c of CATS) {
+          const v = Number(bd[c.key] || 0);
+          if (v <= 0) continue;
+          html += '<div class="tooltip-row"><span><span class="tooltip-dot" style="background:' + c.color + '"></span>' + c.label + '</span><span>' + fmtTok(v) + '</span></div>';
+        }
+        if (item.cacheRead > 0 || item.cacheWrite > 0) {
+          html += '<div class="tooltip-row" style="margin-top:3px;border-top:1px solid rgba(255,255,255,0.08);padding-top:3px"><span>Cache</span><span>' + fmtTok(item.cacheRead) + ' / ' + fmtTok(item.cacheWrite) + '</span></div>';
+        }
+        elTooltip.innerHTML = html;
+        elTooltip.style.display = "block";
+        elTooltip.style.left = Math.min(window.innerWidth - 190, ev.clientX + 12) + "px";
+        elTooltip.style.top = Math.max(8, ev.clientY - 70) + "px";
+      });
+      col.addEventListener("mouseleave", () => {
+        elTooltip.style.display = "none";
+      });
+    });
+  }
+
+  async function refreshSessions() {
+    try {
+      const res = await fetch("/api/session");
+      if (!res.ok) return;
+      const json = await res.json();
+      sessionsCache = Array.isArray(json.data) ? json.data : [];
+    } catch (_) {}
+  }
+
+  async function refresh(force) {
+    if (sessionsCache.length === 0 || force) {
+      await refreshSessions();
+    }
+    const sid = detectSessionId();
+    if (!sid) {
+      currentData = null;
+      renderBody(null);
+      return;
+    }
+    lastSessionId = sid;
+    try {
+      const res = await fetch("/api/session/" + encodeURIComponent(sid) + "/context/breakdown");
+      if (!res.ok) return;
+      const json = await res.json();
+      currentData = json.data || json;
+      renderHeader(currentData);
+      renderBody(currentData);
+    } catch (_) {}
+  }
+
+  btnRaw.addEventListener("click", () => {
+    showRaw = !showRaw;
+    btnRaw.classList.toggle("active", showRaw);
+    renderBody(currentData);
+  });
+
+  btnDl.addEventListener("click", () => {
+    if (!currentData) return;
+    const blob = new Blob([JSON.stringify(currentData, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "context-" + (currentData.sessionID || "session") + ".json";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  });
+
+  refresh(true);
+  setInterval(() => {
+    const sid = detectSessionId();
+    if (sid !== lastSessionId) refresh(true);
+    else refresh(false);
+  }, 3000);
+})();
+</script>
+</body>
+</html>

@@ -183,6 +183,7 @@ impl OnethyStore {
                 .map_err(|e| StorageError::Serialization(e.to_string()))?;
             out.push(msg);
         }
+        out.sort_by_key(message_created);
         Ok(out)
     }
 
@@ -249,18 +250,24 @@ impl OnethyStore {
     }
 
     pub fn active_api_keys_map(&self) -> Result<HashMap<String, String>> {
-        let creds = self.list_credentials()?;
+        let mut creds: Vec<CredentialEntry> = self
+            .list_credentials()?
+            .into_iter()
+            .filter(|c| c.active)
+            .collect();
+        // Sort ascending by activation/update time so the most recently activated
+        // credential deterministically wins if multiple active entries exist.
+        creds.sort_by_key(|c| c.time.active.unwrap_or(c.time.updated));
         let mut map = HashMap::new();
         for cred in creds {
-            if !cred.active {
-                continue;
-            }
             if let Some(key) = cred
                 .value
                 .get("key")
                 .or_else(|| cred.value.get("token"))
                 .or_else(|| cred.value.get("apiKey"))
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
             {
                 map.insert(cred.integration_id, key.to_string());
             }
@@ -517,16 +524,48 @@ pub fn now_ms() -> i64 {
     Utc::now().timestamp_millis()
 }
 
+pub fn normalize_project_canonical(directory: &str) -> String {
+    let raw = directory.trim().replace('\\', "/");
+    if raw.len() <= 1 {
+        return raw;
+    }
+    // Preserve drive roots like "C:/" while stripping trailing slashes on normal directories.
+    let bytes = raw.as_bytes();
+    if bytes.len() == 3 && bytes[1] == b':' && bytes[2] == b'/' {
+        return raw;
+    }
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.len() == 2 && trimmed.as_bytes().get(1) == Some(&b':') {
+        return format!("{trimmed}/");
+    }
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn detect_project_vcs(path: &Path) -> Option<String> {
+    let mut cur = Some(path);
+    while let Some(dir) = cur {
+        if dir.join(".git").exists() {
+            return Some("git".to_string());
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
 pub fn new_project_info(directory: &str) -> ProjectInfoV2 {
-    let path = Path::new(directory);
-    let canonical = path.to_string_lossy().replace('\\', "/");
+    let canonical = normalize_project_canonical(directory);
+    let path = Path::new(&canonical);
     let name = path
         .file_name()
         .and_then(|s| s.to_str())
         .map(ToString::to_string)
         .filter(|s| !s.is_empty())
         .or_else(|| Some("Workspace".to_string()));
-    let vcs = path.join(".git").exists().then(|| "git".to_string());
+    let vcs = detect_project_vcs(path);
     let now = now_ms();
     ProjectInfoV2 {
         id: stable_project_id(&canonical),
@@ -575,26 +614,51 @@ impl WindowsCustomizations {
             }
         };
 
+        let home = dirs::home_dir();
+        // Workspace and explicit custom roots come first so per-project skills/agents/commands
+        // are never starved by caps when global directories (e.g. omnicode) hold hundreds of items.
+        if let Some(ws) = workspace {
+            let ws_is_home = home
+                .as_ref()
+                .is_some_and(|h| paths_equivalent(ws, h));
+            if !ws_is_home {
+                for sub in [".onethy", ".omnicode", ".opencode", ".claude", ".agents"] {
+                    push_unique(ws.join(sub));
+                }
+            }
+        }
         push_unique(custom_root.to_path_buf());
         if let Some(cfg) = dirs::config_dir() {
-            push_unique(cfg.join("omnicode"));
             push_unique(cfg.join("onethycode"));
+            push_unique(cfg.join("omnicode"));
             push_unique(cfg.join("opencode"));
         }
-        if let Some(home) = dirs::home_dir() {
-            push_unique(home.join(".claude"));
-            push_unique(home.join(".agents"));
-            push_unique(home.join(".config").join("opencode"));
-        }
-        if let Some(ws) = workspace {
-            for sub in [".onethy", ".omnicode", ".opencode", ".claude", ".agents"] {
-                push_unique(ws.join(sub));
-            }
+        if let Some(ref h) = home {
+            push_unique(h.join(".onethy"));
+            push_unique(h.join(".claude"));
+            push_unique(h.join(".agents"));
+            push_unique(h.join(".config").join("opencode"));
         }
         roots
     }
 
     pub fn list_agents_v2(custom_root: &Path, workspace: Option<&Path>) -> Vec<AgentInfoV2> {
+        type AgentsCacheMap = HashMap<String, (std::time::Instant, Vec<AgentInfoV2>)>;
+        static AGENTS_CACHE: std::sync::OnceLock<std::sync::RwLock<AgentsCacheMap>> =
+            std::sync::OnceLock::new();
+        let cache = AGENTS_CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()));
+        let cache_key = format!(
+            "{}|{}",
+            custom_root.display(),
+            workspace.map(|w| w.display().to_string()).unwrap_or_default()
+        );
+        if let Ok(guard) = cache.read() {
+            if let Some((ts, cached)) = guard.get(&cache_key) {
+                if ts.elapsed() < std::time::Duration::from_secs(30) {
+                    return cached.clone();
+                }
+            }
+        }
         let mut map: BTreeMap<String, AgentInfoV2> = BTreeMap::new();
         for builtin in default_v2_agents() {
             map.insert(builtin.id.clone(), builtin);
@@ -638,36 +702,59 @@ impl WindowsCustomizations {
             }
         }
 
-        map.into_values().collect()
+        let result: Vec<AgentInfoV2> = map.into_values().collect();
+        if let Ok(mut guard) = cache.write() {
+            guard.insert(cache_key, (std::time::Instant::now(), result.clone()));
+        }
+        result
     }
 
     pub fn list_skills_v2(custom_root: &Path, workspace: Option<&Path>) -> Vec<SkillInfoV2> {
+        type SkillsCacheMap = HashMap<String, (std::time::Instant, Vec<SkillInfoV2>)>;
+        static SKILLS_CACHE: std::sync::OnceLock<std::sync::RwLock<SkillsCacheMap>> =
+            std::sync::OnceLock::new();
+        let cache = SKILLS_CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()));
+        let cache_key = format!(
+            "{}|{}",
+            custom_root.display(),
+            workspace.map(|w| w.display().to_string()).unwrap_or_default()
+        );
+        if let Ok(guard) = cache.read() {
+            if let Some((ts, cached)) = guard.get(&cache_key) {
+                if ts.elapsed() < std::time::Duration::from_secs(30) {
+                    return cached.clone();
+                }
+            }
+        }
+
         let mut skills = Vec::new();
         let mut seen = HashSet::new();
 
         for root in Self::discovery_roots(custom_root, workspace) {
-            for folder in ["skill", "skills", "mods", "hooks", "settings"] {
+            for folder in ["skill", "skills"] {
                 let dir = root.join(folder);
                 if !dir.is_dir() {
                     continue;
                 }
                 let mut files = Vec::new();
-                collect_skill_files(&dir, 6, &mut files);
+                collect_skill_files(&dir, 3, &mut files);
                 for path in files {
-                    let file_name = path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or_default();
-                    if matches!(
-                        file_name,
-                        "HOOK_PATTERNS_COMPRESSED.json" | "tsconfig.json" | "marketplace.json"
-                    ) {
-                        continue;
+                    if skills.len() >= 5000 {
+                        break;
                     }
-                    let Ok(content) = fs::read_to_string(&path) else {
+                    let Ok(meta) = fs::metadata(&path) else {
                         continue;
                     };
-                    let (id, name, description) = parse_skill_meta(&root, &path, &content);
+                    if meta.len() > 256 * 1024 {
+                        continue;
+                    }
+                    // Read only the header slice (first 2 KB) for listing metadata so thousands
+                    // of skills load in milliseconds instead of serializing 10+ MB of full bodies.
+                    let head = read_file_head(&path, 2048);
+                    if head.is_empty() {
+                        continue;
+                    }
+                    let (id, name, description) = parse_skill_meta(&root, &path, &head);
                     if !seen.insert(id.clone()) {
                         continue;
                     }
@@ -677,16 +764,150 @@ impl WindowsCustomizations {
                         description,
                         autoinvoke: Some(true),
                         path: path.display().to_string(),
-                        content,
+                        content: String::new(),
                     });
                 }
             }
         }
         skills.sort_by(|a, b| a.name.cmp(&b.name));
+        if let Ok(mut guard) = cache.write() {
+            guard.insert(cache_key, (std::time::Instant::now(), skills.clone()));
+        }
         skills
     }
 
+    pub fn find_skill_v2(
+        custom_root: &Path,
+        workspace: Option<&Path>,
+        query: &str,
+    ) -> std::result::Result<SkillInfoV2, Vec<String>> {
+        let trimmed = query.trim();
+        let norm = |s: &str| -> String {
+            s.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .collect()
+        };
+        let tail = trimmed
+            .rsplit(['/', '\\', ':'])
+            .next()
+            .unwrap_or(trimmed)
+            .trim();
+
+        // Fast direct-path lookup (< 1ms) before scanning thousands of skills.
+        if !tail.is_empty() && !tail.contains("..") {
+            for root in Self::discovery_roots(custom_root, workspace) {
+                for folder in ["skills", "skill"] {
+                    let base = root.join(folder);
+                    if !base.is_dir() {
+                        continue;
+                    }
+                    let direct_candidates = [
+                        base.join(tail).join("SKILL.md"),
+                        base.join(tail).join("skill.md"),
+                        base.join(format!("{tail}.md")),
+                        base.join(trimmed).join("SKILL.md"),
+                    ];
+                    for cand in direct_candidates {
+                        if cand.is_file() {
+                            if let Ok(content) = fs::read_to_string(&cand) {
+                                let (id, name, description) = parse_skill_meta(&root, &cand, &content);
+                                return Ok(SkillInfoV2 {
+                                    id,
+                                    name,
+                                    description,
+                                    autoinvoke: Some(true),
+                                    path: cand.display().to_string(),
+                                    content,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let skills = Self::list_skills_v2(custom_root, workspace);
+        let q_norm = norm(trimmed);
+        let tail_norm = norm(tail);
+        let hydrate = |mut s: SkillInfoV2| -> SkillInfoV2 {
+            if s.content.is_empty() {
+                if let Ok(full) = fs::read_to_string(&s.path) {
+                    s.content = full;
+                }
+            }
+            s
+        };
+
+        // 1. Exact id/name match
+        if let Some(found) = skills.iter().find(|s| {
+            s.name.eq_ignore_ascii_case(trimmed)
+                || s.id.eq_ignore_ascii_case(trimmed)
+                || s.name.eq_ignore_ascii_case(tail)
+                || s.id.eq_ignore_ascii_case(tail)
+        }) {
+            return Ok(hydrate(found.clone()));
+        }
+        // 2. Normalized slug / folder / suffix match
+        if !tail_norm.is_empty() {
+            if let Some(found) = skills.iter().find(|s| {
+                let s_name = norm(&s.name);
+                let s_id = norm(&s.id);
+                let s_tail = norm(s.id.rsplit(['/', '\\', ':']).next().unwrap_or(&s.id));
+                let folder_norm = Path::new(&s.path)
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|f| f.to_str())
+                    .map(norm)
+                    .unwrap_or_default();
+                s_name == q_norm
+                    || s_id == q_norm
+                    || s_name == tail_norm
+                    || s_tail == tail_norm
+                    || folder_norm == tail_norm
+            }) {
+                return Ok(hydrate(found.clone()));
+            }
+            // 3. Partial contains fallback when there is a close match
+            if let Some(found) = skills.iter().find(|s| {
+                norm(&s.name).contains(&tail_norm) || norm(&s.id).contains(&tail_norm)
+            }) {
+                return Ok(hydrate(found.clone()));
+            }
+        }
+
+        let suggestions: Vec<String> = skills
+            .iter()
+            .filter(|s| {
+                let low = s.name.to_ascii_lowercase();
+                let qlow = tail.to_ascii_lowercase();
+                qlow.split(|c: char| !c.is_ascii_alphanumeric())
+                    .filter(|t| t.len() >= 3)
+                    .any(|t| low.contains(t))
+            })
+            .take(5)
+            .map(|s| s.name.clone())
+            .collect();
+        Err(suggestions)
+    }
+
     pub fn list_plugins_v2(custom_root: &Path, workspace: Option<&Path>) -> Vec<PluginInfoV2> {
+        type PluginsCacheMap = HashMap<String, (std::time::Instant, Vec<PluginInfoV2>)>;
+        static PLUGINS_CACHE: std::sync::OnceLock<std::sync::RwLock<PluginsCacheMap>> =
+            std::sync::OnceLock::new();
+        let cache = PLUGINS_CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()));
+        let cache_key = format!(
+            "{}|{}",
+            custom_root.display(),
+            workspace.map(|w| w.display().to_string()).unwrap_or_default()
+        );
+        if let Ok(guard) = cache.read() {
+            if let Some((ts, cached)) = guard.get(&cache_key) {
+                if ts.elapsed() < std::time::Duration::from_secs(30) {
+                    return cached.clone();
+                }
+            }
+        }
         let mut plugins = vec![PluginInfoV2 {
             id: Some("onethy-native-browser".to_string()),
             source: PluginSourceV2::Builtin,
@@ -703,19 +924,30 @@ impl WindowsCustomizations {
         for root in Self::discovery_roots(custom_root, workspace) {
             for folder in ["plugin", "plugins"] {
                 let dir = root.join(folder);
-                let Ok(entries) = fs::read_dir(&dir) else {
+                if !dir.is_dir() {
                     continue;
-                };
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
-                        continue;
-                    };
-                    if name.starts_with('.') || !seen.insert(path.display().to_string()) {
+                }
+                let mut files = Vec::new();
+                collect_files_multi_ext(&dir, &["json", "js", "mjs", "ts"], 2, &mut files);
+                for path in files {
+                    let stem = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("plugin");
+                    if stem.starts_with('.') || !seen.insert(path.display().to_string()) {
                         continue;
                     }
+                    let id = if path.extension().and_then(|s| s.to_str()) == Some("json") {
+                        fs::read_to_string(&path)
+                            .ok()
+                            .and_then(|raw| serde_json::from_str::<Value>(&strip_json_comments(&raw)).ok())
+                            .and_then(|v| v.get("id").and_then(Value::as_str).map(ToString::to_string))
+                            .unwrap_or_else(|| stem.to_string())
+                    } else {
+                        stem.to_string()
+                    };
                     plugins.push(PluginInfoV2 {
-                        id: Some(name.to_string()),
+                        id: Some(id),
                         source: PluginSourceV2::Local {
                             path: path.display().to_string(),
                         },
@@ -730,10 +962,138 @@ impl WindowsCustomizations {
                 }
             }
         }
-        plugins
+        let result = plugins;
+        if let Ok(mut guard) = cache.write() {
+            guard.insert(cache_key, (std::time::Instant::now(), result.clone()));
+        }
+        result
+    }
+
+    pub fn list_hooks_v2(custom_root: &Path, workspace: Option<&Path>) -> Vec<Value> {
+        let mut hooks = Vec::new();
+        let mut seen = HashSet::new();
+        for root in Self::discovery_roots(custom_root, workspace) {
+            for folder in ["hook", "hooks"] {
+                let dir = root.join(folder);
+                if !dir.is_dir() {
+                    continue;
+                }
+                let mut files = Vec::new();
+                collect_files_by_ext(&dir, "json", 3, &mut files);
+                for path in files {
+                    let Ok(raw) = fs::read_to_string(&path) else {
+                        continue;
+                    };
+                    let val = serde_json::from_str::<Value>(&strip_json_comments(&raw)).unwrap_or_else(|_| json!({}));
+                    let stem = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("hook")
+                        .to_string();
+                    let id = val
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&stem)
+                        .to_string();
+                    if !seen.insert(id.clone()) {
+                        continue;
+                    }
+                    let scope = if workspace.is_some_and(|w| path.starts_with(w)) {
+                        "workspace"
+                    } else {
+                        "global"
+                    };
+                    hooks.push(json!({
+                        "id": id,
+                        "name": val.get("name").and_then(Value::as_str).unwrap_or(&stem),
+                        "event": val.get("event").and_then(Value::as_str).unwrap_or("custom"),
+                        "command": val.get("command").and_then(Value::as_str).unwrap_or(""),
+                        "description": val.get("description").and_then(Value::as_str).unwrap_or(""),
+                        "enabled": val.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+                        "implementation": val.get("implementation").and_then(Value::as_str).unwrap_or("custom"),
+                        "path": path.display().to_string(),
+                        "scope": scope,
+                        "raw": raw,
+                    }));
+                }
+            }
+        }
+        hooks.sort_by(|a, b| {
+            a["name"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["name"].as_str().unwrap_or(""))
+        });
+        hooks
+    }
+
+    pub fn list_mods_v2(custom_root: &Path, workspace: Option<&Path>) -> Vec<Value> {
+        let mut mods = Vec::new();
+        let mut seen = HashSet::new();
+        for root in Self::discovery_roots(custom_root, workspace) {
+            for folder in ["mod", "mods"] {
+                let dir = root.join(folder);
+                if !dir.is_dir() {
+                    continue;
+                }
+                let mut files = Vec::new();
+                collect_files_by_ext(&dir, "json", 3, &mut files);
+                for path in files {
+                    let Ok(raw) = fs::read_to_string(&path) else {
+                        continue;
+                    };
+                    let val = serde_json::from_str::<Value>(&strip_json_comments(&raw)).unwrap_or_else(|_| json!({}));
+                    let stem = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("mod")
+                        .to_string();
+                    let id = val
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&stem)
+                        .to_string();
+                    if !seen.insert(id.clone()) {
+                        continue;
+                    }
+                    mods.push(json!({
+                        "id": id,
+                        "name": val.get("name").and_then(Value::as_str).unwrap_or(&stem),
+                        "description": val.get("description").and_then(Value::as_str).unwrap_or(""),
+                        "enabled": val.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+                        "implementation": val.get("implementation").and_then(Value::as_str).unwrap_or("reference-only"),
+                        "source": val.get("source").and_then(Value::as_str).unwrap_or(""),
+                        "path": path.display().to_string(),
+                    }));
+                }
+            }
+        }
+        mods.sort_by(|a, b| {
+            a["name"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["name"].as_str().unwrap_or(""))
+        });
+        mods
     }
 
     pub fn list_commands_v2(custom_root: &Path, workspace: Option<&Path>) -> Vec<CommandInfoV2> {
+        type CommandsCacheMap = HashMap<String, (std::time::Instant, Vec<CommandInfoV2>)>;
+        static COMMANDS_CACHE: std::sync::OnceLock<std::sync::RwLock<CommandsCacheMap>> =
+            std::sync::OnceLock::new();
+        let cache = COMMANDS_CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()));
+        let cache_key = format!(
+            "{}|{}",
+            custom_root.display(),
+            workspace.map(|w| w.display().to_string()).unwrap_or_default()
+        );
+        if let Ok(guard) = cache.read() {
+            if let Some((ts, cached)) = guard.get(&cache_key) {
+                if ts.elapsed() < std::time::Duration::from_secs(30) {
+                    return cached.clone();
+                }
+            }
+        }
         let mut map: BTreeMap<String, CommandInfoV2> = BTreeMap::new();
         for (name, desc) in [
             ("help", "Mostrar atalhos e comandos disponiveis"),
@@ -744,12 +1104,14 @@ impl WindowsCustomizations {
             ("commit", "Gerar commit convencional"),
             ("browser", "Abrir painel nativo do navegador CDP"),
             ("terminal", "Abrir terminal integrado"),
+            ("goal", "Objetivo persistente: start <objetivo>, status/list, pause <id>, resume <id>, cancel <id>"),
         ] {
             map.insert(
                 name.to_string(),
                 CommandInfoV2 {
                     name: name.to_string(),
                     description: Some(desc.to_string()),
+                    template: None,
                 },
             );
         }
@@ -771,19 +1133,23 @@ impl WindowsCustomizations {
                         .and_then(|s| s.to_str())
                         .unwrap_or("cmd")
                         .to_string();
-                    let (meta, _) = parse_frontmatter(&raw);
+                    let (meta, body) = parse_frontmatter(&raw);
                     let description = meta
                         .iter()
                         .find(|(k, _)| k == "description")
                         .map(|(_, v)| v.clone());
                     map.insert(
                         name.clone(),
-                        CommandInfoV2 { name, description },
+                        CommandInfoV2 { name, description, template: Some(body.trim().to_string()) },
                     );
                 }
             }
         }
-        map.into_values().collect()
+        let result: Vec<CommandInfoV2> = map.into_values().collect();
+        if let Ok(mut guard) = cache.write() {
+            guard.insert(cache_key, (std::time::Instant::now(), result.clone()));
+        }
+        result
     }
 
     pub fn list_mcp_servers_v2(
@@ -798,7 +1164,7 @@ impl WindowsCustomizations {
                 info: McpServerV2 {
                     name: "onethy-playwright".to_string(),
                     status: McpStatusV2::Connected,
-                    title: Some("Onethy Browser (Native Rust CDP)".to_string()),
+                    title: Some("Onethy Browser (Native CDP)".to_string()),
                     integration_id: None,
                 },
                 command: None,
@@ -914,7 +1280,15 @@ fn default_v2_agents() -> Vec<AgentInfoV2> {
             name: "Omni".to_string(),
             model: None,
             request: AgentRequestConfig { settings: json!({}) },
-            system: Some("You are Omni inside OnethyCode (100% pure Rust).".to_string()),
+            system: Some(
+                "You are Omni, the primary AI engineering assistant inside OnethyCode.\n\
+                 Rules:\n\
+                 - Reply in the same language as the user's latest message.\n\
+                 - For greetings, casual chat, or direct conceptual questions (such as \"ola\", \"oi\", \"o que voce faz?\"), answer directly and concisely in plain text WITHOUT calling any tools and WITHOUT resuming unfinished file edits from earlier turns unless the user explicitly asks to continue.\n\
+                 - Only invoke file, patch, terminal, browser, or diagnostic tools when the user's current request requires inspecting, modifying, or executing something.\n\
+                 - Do not use emojis unless explicitly requested by the user."
+                    .to_string(),
+            ),
             description: Some("Agente principal completo para codigo, terminal, navegador e memoria.".to_string()),
             mode: "primary".to_string(),
             hidden: false,
@@ -927,7 +1301,10 @@ fn default_v2_agents() -> Vec<AgentInfoV2> {
             name: "Build".to_string(),
             model: None,
             request: AgentRequestConfig { settings: json!({}) },
-            system: Some("You are Build inside OnethyCode. Implement code cleanly and run tests.".to_string()),
+            system: Some(
+                "You are Build inside OnethyCode. Implement requested changes cleanly and verify them. For simple greetings or direct questions that do not require workspace inspection, reply directly without calling tools. Do not use emojis unless requested."
+                    .to_string(),
+            ),
             description: Some("Agente padrao de construcao e implementacao de codigo.".to_string()),
             mode: "primary".to_string(),
             hidden: false,
@@ -970,7 +1347,7 @@ fn default_v2_agents() -> Vec<AgentInfoV2> {
             name: "Browser".to_string(),
             model: None,
             request: AgentRequestConfig { settings: json!({}) },
-            system: Some("You are Browser inside OnethyCode using native Rust CDP.".to_string()),
+            system: Some("You are Browser inside OnethyCode using native CDP.".to_string()),
             description: Some("Automacao e inspecao do navegador nativo via CDP.".to_string()),
             mode: "all".to_string(),
             hidden: false,
@@ -1019,37 +1396,138 @@ fn parse_model_ref(raw: &str) -> Option<ModelRef> {
     None
 }
 
+fn paths_equivalent(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let norm = |p: &Path| {
+        p.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
+fn is_ignored_customization_dir(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name,
+            "node_modules"
+                | "target"
+                | "dist"
+                | "build"
+                | "AppData"
+                | "__pycache__"
+                | "references"
+                | "examples"
+                | "scripts"
+                | "assets"
+                | "resources"
+        )
+}
+
 fn collect_files_by_ext(dir: &Path, ext: &str, max_depth: usize, out: &mut Vec<PathBuf>) {
-    if max_depth == 0 || !dir.is_dir() {
+    if max_depth == 0 || !dir.is_dir() || out.len() >= 200 {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        if out.len() >= 200 {
+            break;
+        }
         let p = entry.path();
         if p.is_dir() {
-            collect_files_by_ext(&p, ext, max_depth - 1, out);
-        } else if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some(ext) {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !is_ignored_customization_dir(&name) {
+                collect_files_by_ext(&p, ext, max_depth - 1, out);
+            }
+        } else if p.is_file()
+            && p.extension().and_then(|s| s.to_str()) == Some(ext)
+            && entry.metadata().is_ok_and(|m| m.len() <= 256 * 1024)
+        {
             out.push(p);
         }
     }
 }
 
-fn collect_skill_files(dir: &Path, max_depth: usize, out: &mut Vec<PathBuf>) {
-    if max_depth == 0 || !dir.is_dir() {
+fn collect_files_multi_ext(
+    dir: &Path,
+    exts: &[&str],
+    max_depth: usize,
+    out: &mut Vec<PathBuf>,
+) {
+    if max_depth == 0 || !dir.is_dir() || out.len() >= 200 {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        if out.len() >= 200 {
+            break;
+        }
         let p = entry.path();
         if p.is_dir() {
-            collect_skill_files(&p, max_depth - 1, out);
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !is_ignored_customization_dir(&name) {
+                collect_files_multi_ext(&p, exts, max_depth - 1, out);
+            }
+        } else if p.is_file()
+            && p.extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| exts.iter().any(|x| x.eq_ignore_ascii_case(e)))
+            && entry.metadata().is_ok_and(|m| m.len() <= 256 * 1024)
+        {
+            out.push(p);
+        }
+    }
+}
+
+fn read_file_head(path: &Path, max_bytes: usize) -> String {
+    use std::io::Read;
+    let Ok(mut file) = fs::File::open(path) else {
+        return String::new();
+    };
+    let mut buf = vec![0u8; max_bytes];
+    let n = file.read(&mut buf).unwrap_or(0);
+    buf.truncate(n);
+    String::from_utf8_lossy(&buf).to_string()
+}
+
+fn collect_skill_files(dir: &Path, max_depth: usize, out: &mut Vec<PathBuf>) {
+    if max_depth == 0 || !dir.is_dir() || out.len() >= 1000 {
+        return;
+    }
+    let skill_md = dir.join("SKILL.md");
+    if skill_md.is_file() {
+        out.push(skill_md);
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= 1000 {
+            break;
+        }
+        let p = entry.path();
+        if p.is_dir() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !is_ignored_customization_dir(&name) {
+                let child_skill = p.join("SKILL.md");
+                if child_skill.is_file() {
+                    out.push(child_skill);
+                } else {
+                    collect_skill_files(&p, max_depth - 1, out);
+                }
+            }
         } else if p.is_file() {
             let ext = p.extension().and_then(|s| s.to_str()).unwrap_or_default();
-            if ext == "md" || ext == "json" {
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+            if ext == "md" && !stem.eq_ignore_ascii_case("readme") {
                 out.push(p);
             }
         }
@@ -1174,6 +1652,9 @@ mod tests {
 
         let plugins = WindowsCustomizations::list_plugins_v2(&root, Some(&ws));
         assert!(plugins.iter().any(|p| p.id.as_deref() == Some("custom")));
+
+        let commands = WindowsCustomizations::list_commands_v2(&root, Some(&ws));
+        assert!(commands.iter().any(|command| command.name == "goal"));
 
         let mcps = WindowsCustomizations::list_mcp_servers_v2(&root, Some(&ws));
         assert!(mcps.iter().any(|m| m.info.name == "onethy-playwright"));

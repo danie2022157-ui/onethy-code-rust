@@ -1,0 +1,371 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>OnethyCode /btw</title>
+<style>
+  :root {
+    --bg: #121212;
+    --layer-01: #1a1a1a;
+    --layer-02: #242424;
+    --hover: rgba(255, 255, 255, 0.06);
+    --border: rgba(255, 255, 255, 0.09);
+    --border-strong: rgba(255, 255, 255, 0.16);
+    --text: #ededed;
+    --text-muted: #9e9e9e;
+    --text-faint: #6f6f6f;
+    --accent: #38bdf8;
+    --red: #f87171;
+    --red-bg: rgba(239, 68, 68, 0.12);
+    --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+    --mono: ui-monospace, SFMono-Regular, "Cascadia Code", Consolas, monospace;
+  }
+  :root[data-theme="light"] {
+    --bg: #ffffff;
+    --layer-01: #f4f4f5;
+    --layer-02: #eaecef;
+    --hover: rgba(0, 0, 0, 0.05);
+    --border: rgba(0, 0, 0, 0.09);
+    --border-strong: rgba(0, 0, 0, 0.16);
+    --text: #18181b;
+    --text-muted: #52525b;
+    --text-faint: #8a8a93;
+    --accent: #0284c7;
+    --red: #dc2626;
+    --red-bg: rgba(220, 38, 38, 0.09);
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: var(--bg); color: var(--text);
+    font: 400 13px/1.5 var(--font);
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+  .app { display: flex; flex-direction: column; height: 100%; min-width: 0; }
+  .tabs {
+    display: flex; align-items: center; gap: 4px; padding: 6px 10px;
+    border-bottom: 0.5px solid var(--border); background: var(--bg);
+    overflow-x: auto; scrollbar-width: none; flex-shrink: 0;
+  }
+  .tabs::-webkit-scrollbar { display: none; }
+  .tab {
+    display: inline-flex; align-items: center; gap: 6px;
+    height: 25px; padding: 0 6px 0 9px; border-radius: 6px;
+    background: transparent; border: 0.5px solid transparent;
+    color: var(--text-muted); font-size: 12px; cursor: pointer;
+    max-width: 180px; white-space: nowrap; flex-shrink: 0;
+  }
+  .tab:hover { background: var(--hover); color: var(--text); }
+  .tab.active { background: var(--layer-01); border-color: var(--border-strong); color: var(--text); }
+  .tab span.ttl { overflow: hidden; text-overflow: ellipsis; }
+  .tab button.x {
+    border: none; background: transparent; color: var(--text-faint);
+    width: 16px; height: 16px; padding: 0; border-radius: 4px;
+    display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+  }
+  .tab button.x:hover { background: var(--layer-02); color: var(--text); }
+  .tab button.x svg { width: 10px; height: 10px; }
+
+  .scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 18px 16px 24px; }
+  .empty {
+    height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    text-align: center; padding: 24px; color: var(--text-muted); gap: 8px;
+  }
+  .empty svg { width: 24px; height: 24px; opacity: 0.7; }
+  .empty strong { color: var(--text); font-size: 13px; font-weight: 560; }
+
+  .q-card {
+    background: var(--layer-01); border: 0.5px solid var(--border);
+    border-radius: 9px; padding: 11px 13px; margin-bottom: 14px;
+  }
+  .q-text { white-space: pre-wrap; word-break: break-word; color: var(--text); font-size: 13px; }
+  .meta-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    margin-top: 8px; font-size: 11px; color: var(--text-faint);
+  }
+  .btn {
+    height: 24px; padding: 0 9px; border-radius: 5px;
+    border: 0.5px solid var(--border); background: transparent;
+    color: var(--text-muted); font-size: 11.5px; font-weight: 500;
+    cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
+  }
+  .btn:hover { background: var(--hover); color: var(--text); }
+  .btn.contrast { background: var(--text); color: var(--bg); border-color: transparent; }
+  .btn.contrast:hover { opacity: 0.9; }
+
+  .answer { font-size: 13px; line-height: 1.58; color: var(--text); word-break: break-word; }
+  .answer h1, .answer h2, .answer h3 { margin: 12px 0 6px; font-weight: 600; line-height: 1.3; }
+  .answer h1 { font-size: 16px; }
+  .answer h2 { font-size: 14.5px; }
+  .answer h3 { font-size: 13.5px; }
+  .answer p { margin: 0 0 9px; }
+  .answer ul, .answer ol { margin: 0 0 10px; padding-left: 20px; }
+  .answer li { margin: 3px 0; }
+  .answer code {
+    font-family: var(--mono); font-size: 11.8px;
+    background: var(--layer-01); border: 0.5px solid var(--border);
+    border-radius: 4px; padding: 1px 4px;
+  }
+  .answer pre {
+    margin: 8px 0 12px; padding: 10px 12px; border-radius: 7px;
+    background: var(--layer-01); border: 0.5px solid var(--border);
+    overflow-x: auto; font-family: var(--mono); font-size: 11.5px; line-height: 1.45;
+  }
+  .answer pre code { background: transparent; border: none; padding: 0; }
+  .answer a { color: var(--accent); text-decoration: none; }
+  .answer a:hover { text-decoration: underline; }
+
+  .pending { display: flex; align-items: center; gap: 8px; color: var(--text-muted); font-size: 12.5px; padding: 8px 2px; }
+  .spinner {
+    width: 14px; height: 14px; border-radius: 50%;
+    border: 2px solid var(--border-strong); border-top-color: var(--text);
+    animation: spin 0.75s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  .err-box {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 10px 12px; border-radius: 8px;
+    background: var(--red-bg); color: var(--red); font-size: 12.5px;
+  }
+
+  .composer {
+    display: flex; align-items: center; gap: 6px; padding: 8px 10px;
+    border-top: 0.5px solid var(--border); background: var(--bg); flex-shrink: 0;
+  }
+  .composer input {
+    flex: 1; min-width: 0; height: 28px; padding: 0 9px; border-radius: 6px;
+    border: 0.5px solid var(--border-strong); background: var(--layer-01);
+    color: var(--text); font-size: 12.5px; outline: none;
+  }
+  .composer input:focus { border-color: var(--accent); }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="tabs" id="tabsBar"></div>
+  <div class="scroll" id="body"></div>
+  <form class="composer" id="askForm">
+    <input id="askInput" placeholder="Pergunta rápida (/btw) sem poluir o chat..." autocomplete="off" />
+    <button type="submit" class="btn contrast">Perguntar</button>
+  </form>
+</div>
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;' }[c]));
+  const PREFIX = 'onethy.btw.v1:';
+
+  function syncTheme() {
+    let mode = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+    try {
+      const pd = window.parent?.document;
+      if (pd) {
+        const cls = (pd.documentElement.className + ' ' + (pd.body?.className || '')).toLowerCase();
+        const attr = (pd.documentElement.getAttribute('data-theme') || pd.documentElement.getAttribute('data-color-scheme') || '').toLowerCase();
+        if (attr === 'light' || cls.includes('theme-light')) mode = 'light';
+        else if (attr === 'dark' || cls.includes('theme-dark')) mode = 'dark';
+        else {
+          const bg = getComputedStyle(pd.body).backgroundColor;
+          const m = bg && bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+          if (m) mode = (0.299 * +m[1] + 0.587 * +m[2] + 0.114 * +m[3]) > 150 ? 'light' : 'dark';
+        }
+      }
+    } catch (_) {}
+    document.documentElement.setAttribute('data-theme', mode);
+  }
+  syncTheme();
+  setInterval(syncTheme, 3000);
+
+  function detectSessionId() {
+    const p = new URLSearchParams(location.search);
+    if (p.get('session')) return p.get('session');
+    try {
+      const path = window.parent?.location?.pathname || '';
+      const m = path.match(/ses_[A-Za-z0-9]+/);
+      if (m) return m[0];
+    } catch (_) {}
+    return 'global';
+  }
+
+  let sessionId = detectSessionId();
+  let state = { activeId: null, chats: [] };
+
+  function loadStore() {
+    try {
+      const raw = localStorage.getItem(PREFIX + sessionId);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && Array.isArray(parsed.chats)) {
+          state = parsed;
+          if (!state.activeId && state.chats.length) state.activeId = state.chats[state.chats.length - 1].id;
+          return;
+        }
+      }
+    } catch (_) {}
+    state = { activeId: null, chats: [] };
+  }
+
+  function saveStore() {
+    try { localStorage.setItem(PREFIX + sessionId, JSON.stringify(state)); } catch (_) {}
+  }
+
+  function renderMd(md) {
+    const blocks = [];
+    let src = String(md || '').replace(/```([\w-]*)\n([\s\S]*?)```/g, (_, _lang, code) => {
+      const idx = blocks.length;
+      blocks.push('<pre><code>' + esc(code.replace(/\n$/, '')) + '</code></pre>');
+      return '@@CODE_' + idx + '@@';
+    });
+    src = esc(src);
+    src = src.replace(/^### (.+)$/gm, '<h3>$1</h3>');
+    src = src.replace(/^## (.+)$/gm, '<h2>$1</h2>');
+    src = src.replace(/^# (.+)$/gm, '<h1>$1</h1>');
+    src = src.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    src = src.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+    src = src.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+    src = src.replace(/^(?:- |\* )(.+)$/gm, '<li>$1</li>');
+    src = src.replace(/(<li>[\s\S]*?<\/li>\n?)+/g, m => '<ul>' + m + '</ul>');
+    src = src.split(/\n{2,}/).map(part => {
+      const t = part.trim();
+      if (!t) return '';
+      if (/^<(h[1-3]|ul|ol|pre)/.test(t) || /^@@CODE_\d+@@$/.test(t)) return t;
+      return '<p>' + t.replace(/\n/g, '<br>') + '</p>';
+    }).join('\n');
+    return src.replace(/@@CODE_(\d+)@@/g, (_, i) => blocks[+i] || '');
+  }
+
+  function fmtDur(ms) {
+    if (typeof ms !== 'number' || ms < 0) return '';
+    const s = Math.max(1, Math.round(ms / 1000));
+    return s < 60 ? s + 's' : Math.floor(s / 60) + 'm ' + (s % 60) + 's';
+  }
+
+  function render() {
+    const tabs = $('tabsBar');
+    if (!state.chats.length) {
+      tabs.style.display = 'none';
+      $('body').innerHTML = `
+        <div class="empty">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <strong>Perguntas rápidas (/btw)</strong>
+          <span>Use <code>/btw sua pergunta</code> no chat ou pergunte abaixo sem adicionar mensagens à conversa principal.</span>
+        </div>`;
+      return;
+    }
+    tabs.style.display = 'flex';
+    tabs.innerHTML = state.chats.map(c => `
+      <div class="tab ${c.id === state.activeId ? 'active' : ''}" data-id="${esc(c.id)}" title="${esc(c.question)}">
+        <span class="ttl">${esc(c.question)}</span>
+        <button type="button" class="x" data-close="${esc(c.id)}" title="Fechar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+      </div>`).join('');
+    tabs.querySelectorAll('.tab').forEach(el => {
+      el.onclick = () => { state.activeId = el.dataset.id; saveStore(); render(); };
+    });
+    tabs.querySelectorAll('[data-close]').forEach(btn => {
+      btn.onclick = e => {
+        e.stopPropagation();
+        const id = btn.dataset.close;
+        state.chats = state.chats.filter(c => c.id !== id);
+        if (state.activeId === id) state.activeId = state.chats[state.chats.length - 1]?.id || null;
+        saveStore();
+        render();
+      };
+    });
+
+    const cur = state.chats.find(c => c.id === state.activeId) || state.chats[state.chats.length - 1];
+    if (!cur) return;
+    const meta = [cur.agent, cur.model, cur.duration ? fmtDur(cur.duration) : ''].filter(Boolean).join(' · ');
+    let answerHtml = '';
+    if (cur.pending) {
+      answerHtml = '<div class="pending"><span class="spinner"></span><span>Respondendo...</span></div>';
+    } else if (cur.error) {
+      answerHtml = `<div class="err-box"><span>${esc(cur.error)}</span><button type="button" class="btn" id="btnRetry">Tentar novamente</button></div>`;
+    } else if (typeof cur.answer === 'string') {
+      answerHtml = `<div class="answer">${renderMd(cur.answer)}</div>
+        <div class="meta-row"><span>${esc(meta || 'Resposta /btw')}</span><button type="button" class="btn" id="btnCopyA">Copiar resposta</button></div>`;
+    }
+    $('body').innerHTML = `
+      <div class="q-card">
+        <div class="q-text">${esc(cur.question)}</div>
+        <div class="meta-row">
+          <span>${esc(cur.created ? new Date(cur.created).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '')}</span>
+          <button type="button" class="btn" id="btnCopyQ">Copiar pergunta</button>
+        </div>
+      </div>
+      ${answerHtml}`;
+    const cq = $('btnCopyQ'); if (cq) cq.onclick = () => navigator.clipboard?.writeText(cur.question);
+    const ca = $('btnCopyA'); if (ca) ca.onclick = () => navigator.clipboard?.writeText(cur.answer || '');
+    const rt = $('btnRetry'); if (rt) rt.onclick = () => runGenerate(cur.id, cur.question);
+  }
+
+  async function runGenerate(id, question) {
+    const sid = detectSessionId();
+    sessionId = sid;
+    const item = state.chats.find(c => c.id === id);
+    if (!item) return;
+    item.pending = true; item.error = null;
+    saveStore(); render();
+    const started = Date.now();
+    const prompt = 'The user is asking a quick side question about the conversation so far. Answer directly and concisely in markdown from what you already know. Do not call any tools and do not take any actions.\n\n' + question;
+    try {
+      const url = sid && sid.startsWith('ses_')
+        ? `/api/session/${encodeURIComponent(sid)}/generate`
+        : '/api/experimental/generate';
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt })
+      });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const json = await res.json();
+      const text = (json?.data?.text ?? json?.text ?? '').trim();
+      item.answer = text || '(resposta vazia)';
+      item.duration = Math.max(0, Date.now() - started);
+      item.pending = false;
+    } catch (err) {
+      item.pending = false;
+      item.error = 'Não foi possível responder (' + err.message + ')';
+    }
+    saveStore(); render();
+  }
+
+  $('askForm').addEventListener('submit', e => {
+    e.preventDefault();
+    const q = $('askInput').value.trim();
+    if (!q) return;
+    $('askInput').value = '';
+    const id = 'btw_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+    state.chats.push({ id, question: q, created: Date.now(), pending: true });
+    state.activeId = id;
+    saveStore(); render();
+    runGenerate(id, q);
+  });
+
+  window.addEventListener('storage', ev => {
+    if (ev.key === PREFIX + sessionId) { loadStore(); render(); }
+  });
+  window.addEventListener('message', ev => {
+    if (ev.data && ev.data.type === 'onethy-btw-update') {
+      if (ev.data.sessionId) sessionId = ev.data.sessionId;
+      loadStore();
+      render();
+    }
+  });
+  setInterval(() => {
+    const next = detectSessionId();
+    if (next !== sessionId) {
+      sessionId = next;
+      loadStore();
+      render();
+    }
+  }, 600);
+
+  loadStore();
+  render();
+})();
+</script>
+</body>
+</html>

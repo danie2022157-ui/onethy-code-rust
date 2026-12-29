@@ -153,9 +153,13 @@ pub const PALETTE_ITEMS: &[PaletteItem] = &[
     PaletteItem { id: "agent", category: "Agent & Model", title: "Switch agent", shortcut: "Ctrl+X A" },
     PaletteItem { id: "agent_cycle", category: "Agent & Model", title: "Cycle next agent", shortcut: "Shift+Tab" },
     PaletteItem { id: "model", category: "Agent & Model", title: "Switch model", shortcut: "Ctrl+M" },
+    PaletteItem { id: "effort_cycle", category: "Agent & Model", title: "Cycle reasoning effort (variant)", shortcut: "Ctrl+E" },
     PaletteItem { id: "fusion", category: "Agent & Model", title: "Toggle Omni Fusion / cycle tier", shortcut: "/auto" },
     PaletteItem { id: "autopilot", category: "Agent & Model", title: "Toggle Autopilot (autoaccept)", shortcut: "/autopilot" },
+    PaletteItem { id: "export", category: "Session", title: "Export session to Markdown", shortcut: "/export" },
+    PaletteItem { id: "share", category: "Session", title: "Share session link", shortcut: "/share" },
     PaletteItem { id: "diff", category: "Tools", title: "View Git diffs", shortcut: "Ctrl+D" },
+    PaletteItem { id: "lsp", category: "Tools", title: "LSP language servers status", shortcut: "/lsp" },
     PaletteItem { id: "mcp", category: "Tools", title: "Manage MCP servers", shortcut: "/mcps" },
     PaletteItem { id: "customizations", category: "Tools", title: "Browse Skills / Mods / Hooks / Commands", shortcut: "/skills" },
     PaletteItem { id: "memory", category: "Tools", title: "Memory Bank (.omnicode/)", shortcut: "/memory" },
@@ -187,11 +191,22 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/memory", "View Memory Bank files"),
     ("/compact", "Compact current session"),
     ("/undo", "Revert last turn & restore files"),
+    ("/regenerate", "Regenerate last response"),
+    ("/edit", "Edit last user message and regenerate (/edit <text>)"),
     ("/redo", "Clear staged revert"),
     ("/fork", "Fork current session"),
     ("/rename", "Rename current session"),
     ("/thinking", "Toggle thinking blocks visibility"),
     ("/effort", "Set reasoning effort (default|none|low|medium|high|max)"),
+    ("/variant", "Cycle or set reasoning effort variant (Ctrl+E)"),
+    ("/goal", "Start persistent goal loop (/goal <objective>)"),
+    ("/attach", "Attach a file to the next prompt (/attach <path>)"),
+    ("/voice", "Create a realtime voice session"),
+    ("/attachments", "Clear pending file attachments"),
+    ("/export", "Export current session as Markdown file"),
+    ("/share", "Generate shareable session viewer link"),
+    ("/lsp", "Show integrated LSP language servers status"),
+    ("/search", "Local semantic search across workspace"),
     ("/auto", "Toggle Omni Fusion / cycle tier"),
     ("/autopilot", "Switch to Autopilot (auto-approve)"),
     ("/interactive", "Switch to Interactive (ask before actions)"),
@@ -224,6 +239,7 @@ pub struct TuiState {
     pub shell_outputs: Vec<(String, String)>,
     pub input: String,
     pub cursor: usize,
+    pub pending_files: Vec<Value>,
     pub prompt_mode: PromptMode,
     pub prompt_history: Vec<String>,
     pub history_idx: Option<usize>,
@@ -296,6 +312,7 @@ impl TuiState {
             shell_outputs: Vec::new(),
             input: String::new(),
             cursor: 0,
+            pending_files: Vec::new(),
             prompt_mode: PromptMode::Normal,
             prompt_history: Vec::new(),
             history_idx: None,
@@ -305,7 +322,7 @@ impl TuiState {
             agent_id: "omni".to_string(),
             model: default_model,
             autopilot: true,
-            fusion_enabled: true,
+            fusion_enabled: false,
             fusion_tier: AutoTier::Auto,
             manual_effort: None,
             theme: if theme.name.is_empty() {
@@ -491,6 +508,18 @@ impl TuiState {
     }
 
     pub fn route_for_prompt(&self, prompt: &str) -> ModelRef {
+        // When AutoMode / Fusion is disabled, strictly preserve the user's selected model & effort.
+        if !self.fusion_enabled {
+            return ModelRef {
+                id: self.model.id.clone(),
+                provider_id: self.model.provider_id.clone(),
+                variant: self
+                    .manual_effort
+                    .clone()
+                    .or_else(|| self.model.variant.clone()),
+            };
+        }
+
         let (target_tier, auto_effort) = match self.fusion_tier {
             AutoTier::Efficiency => ("efficiency", "low"),
             AutoTier::Balanced => ("balanced", "medium"),

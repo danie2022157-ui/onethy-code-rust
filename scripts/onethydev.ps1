@@ -40,21 +40,52 @@ function Setup-Env {
     }
 }
 
+function Stop-PreviousWatchers {
+    $others = Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.ProcessId -ne $PID -and
+            $_.CommandLine -match 'onethydev\.ps1'
+        }
+    foreach ($w in $others) {
+        Write-Host "[onethydev] Encerrando watcher anterior (PID $($w.ProcessId))..." -ForegroundColor DarkYellow
+        Stop-Process -Id $w.ProcessId -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 150
+    }
+}
+
 function Stop-OnethyPortOwner([int]$TargetPort) {
+    Stop-PreviousWatchers
     $pids = Get-NetTCPConnection -LocalPort $TargetPort -State Listen -ErrorAction SilentlyContinue |
         Select-Object -ExpandProperty OwningProcess -Unique
     foreach ($pidVal in $pids) {
         $proc = Get-Process -Id $pidVal -ErrorAction SilentlyContinue
-        if ($proc -and $proc.ProcessName -match "^(OnethyCode|onethy)$") {
+        if ($proc -and $proc.ProcessName -match "^(OnethyCode|onethy)(\.old\.\d+)?$") {
             Write-Host "[onethydev] Encerrando instancia anterior ($($proc.ProcessName), PID $pidVal) na porta $TargetPort..." -ForegroundColor DarkYellow
             Stop-Process -Id $pidVal -Force -ErrorAction SilentlyContinue
-            Start-Sleep -Milliseconds 300
+            try { $null = $proc.WaitForExit(3000) } catch {}
         }
     }
+    $devProcs = Get-Process -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.ProcessName -match "^onethy(\.old\.\d+)?$" -and
+            $_.Path -and $_.Path -like "$RepoRoot\target\debug\onethy*"
+        }
+    foreach ($proc in $devProcs) {
+        Write-Host "[onethydev] Encerrando processo dev anterior (PID $($proc.Id)) para liberar lock do banco..." -ForegroundColor DarkYellow
+        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        try { $null = $proc.WaitForExit(3000) } catch {}
+    }
+    Start-Sleep -Milliseconds 250
 }
 
 function Build-DebugCli {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    Get-ChildItem (Join-Path $RepoRoot "target\debug") -Filter "onethy.old.*.exe" -ErrorAction SilentlyContinue |
+        ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $DebugExe) {
+        $bak = Join-Path $RepoRoot "target\debug\onethy.old.$(Get-Random).exe"
+        try { Move-Item -Path $DebugExe -Destination $bak -Force -ErrorAction Stop } catch {}
+    }
     Push-Location $RepoRoot
     try {
         & cargo build -p onethy-cli
@@ -69,12 +100,15 @@ function Build-DebugCli {
     }
 }
 
-function Wait-ServerReady([int]$TargetPort) {
+function Wait-ServerReady([int]$TargetPort, [System.Diagnostics.Process]$Process = $null) {
     $url = "http://127.0.0.1:$TargetPort/api/info"
     for ($i = 0; $i -lt 50; $i++) {
+        if ($Process -and $Process.HasExited) {
+            return $false
+        }
         try {
-            $resp = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 2
-            if ($resp.StatusCode -eq 200) {
+            $info = Invoke-RestMethod -Uri $url -TimeoutSec 2
+            if (-not $Process -or $info.pid -eq $Process.Id) {
                 return $true
             }
         } catch {
@@ -100,7 +134,7 @@ function Open-AppWindow([string]$Url) {
 
 function Get-CrateStamp {
     $files = Get-ChildItem (Join-Path $RepoRoot "crates") -Recurse -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Extension -eq ".rs" -or $_.Name -eq "Cargo.toml" }
+        Where-Object { $_.Extension -eq ".rs" -or $_.Extension -eq ".html" -or $_.Name -eq "Cargo.toml" }
     $maxTicks = 0L
     $count = 0
     foreach ($f in $files) {
@@ -288,9 +322,10 @@ switch ($normalized) {
         $launchCwd = (Get-Location).Path
         $srv = $null
         try {
+            Stop-OnethyPortOwner $Port
             $srv = Start-Process -FilePath $DebugExe -ArgumentList "serve", "--port", "$Port" -WorkingDirectory $launchCwd -PassThru -NoNewWindow
-            if (-not (Wait-ServerReady $Port)) {
-                throw "Servidor Rust nao respondeu na porta $Port"
+            if (-not (Wait-ServerReady $Port $srv)) {
+                throw "Servidor OnethyCode nao respondeu na porta $Port"
             }
             $appUrl = "http://127.0.0.1:$Port/"
             Write-Host "[onethydev] Ativo em $appUrl (workspace: $launchCwd)" -ForegroundColor Green
@@ -308,10 +343,12 @@ switch ($normalized) {
                     if ($rebuild.Success) {
                         if ($srv -and -not $srv.HasExited) {
                             Stop-Process -Id $srv.Id -Force -ErrorAction SilentlyContinue
-                            Start-Sleep -Milliseconds 200
+                            try { $null = $srv.WaitForExit(3000) } catch {}
+                            Start-Sleep -Milliseconds 150
                         }
+                        Stop-OnethyPortOwner $Port
                         $srv = Start-Process -FilePath $DebugExe -ArgumentList "serve", "--port", "$Port" -WorkingDirectory $launchCwd -PassThru -NoNewWindow
-                        $null = Wait-ServerReady $Port
+                        $null = Wait-ServerReady $Port $srv
                         Write-Host "[onethydev] Recarregado em $($rebuild.Seconds)s (http://127.0.0.1:$Port/)" -ForegroundColor Green
                     } else {
                         Write-Host "[onethydev] Erro de compilacao; mantendo servidor anterior ativo." -ForegroundColor Red

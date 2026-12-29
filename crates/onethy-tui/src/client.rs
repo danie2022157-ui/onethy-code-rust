@@ -12,6 +12,11 @@ use std::time::Duration;
 use tokio::sync::broadcast;
 
 pub async fn probe_live_server(explicit: Option<&str>) -> Option<String> {
+    if explicit.is_none() {
+        if let Some(elected) = onethy_core::daemon::probe_elected_service().await {
+            return Some(elected.url);
+        }
+    }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_millis(600))
         .build()
@@ -155,7 +160,7 @@ impl TuiBackend {
                     match remote
                         .http
                         .post(remote.url("/api/session"))
-                        .header("x-opencode-directory", dir)
+                        .header("x-onethy-directory", dir)
                         .json(&req)
                         .send()
                         .await
@@ -227,9 +232,10 @@ impl TuiBackend {
         }
     }
 
-    pub async fn prompt(&self, session_id: &str, text: String) -> Result<()> {
+    pub async fn prompt(&self, session_id: &str, text: String, files: Option<Vec<Value>>) -> Result<()> {
         let req = PromptRequestV2 {
             text,
+            files,
             ..Default::default()
         };
         match self {
@@ -426,8 +432,8 @@ impl TuiBackend {
                 variant: None,
             })
             .unwrap_or(ModelRef {
-                id: "big-pickle".to_string(),
-                provider_id: "opencode".to_string(),
+                id: String::new(),
+                provider_id: String::new(),
                 variant: None,
             })
     }
@@ -649,7 +655,7 @@ impl TuiBackend {
             Self::Remote(remote) => match remote
                 .http
                 .get(remote.url("/api/vcs"))
-                .header("x-opencode-directory", dir)
+                .header("x-onethy-directory", dir)
                 .send()
                 .await
             {
@@ -759,6 +765,26 @@ impl TuiBackend {
                     .await?;
                 if !resp.status().is_success() {
                     return Err(anyhow!("revert/stage returned {}", resp.status()));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub async fn commit_revert(&self, session_id: &str) -> Result<()> {
+        match self {
+            Self::Local(engine) => {
+                engine.commit_revert_v2(session_id)?;
+                Ok(())
+            }
+            Self::Remote(remote) => {
+                let resp = remote
+                    .http
+                    .post(remote.url(&format!("/api/session/{session_id}/revert/commit")))
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    return Err(anyhow!("revert/commit returned {}", resp.status()));
                 }
                 Ok(())
             }
@@ -892,5 +918,178 @@ impl TuiBackend {
                 Err(_) => env!("CARGO_PKG_VERSION").to_string(),
             },
         }
+    }
+
+    pub async fn start_goal(
+        &self,
+        session_id: &str,
+        cwd: &str,
+        objective: &str,
+    ) -> Result<String> {
+        match self {
+            Self::Local(engine) => {
+                let rec = engine.goals.create(session_id, cwd, objective, None, 5);
+                engine.spawn_goal_runner(rec.id.clone());
+                Ok(rec.id)
+            }
+            Self::Remote(remote) => {
+                let resp = remote
+                    .http
+                    .post(remote.url("/api/experimental/goal"))
+                    .header("x-onethy-directory", cwd)
+                    .json(&json!({
+                        "sessionID": session_id,
+                        "directory": cwd,
+                        "objective": objective,
+                        "maxIterations": 5
+                    }))
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    return Err(anyhow!("goal API returned {}", resp.status()));
+                }
+                let val: Value = resp.json().await?;
+                Ok(val["data"]["id"].as_str().unwrap_or("goal").to_string())
+            }
+        }
+    }
+
+    pub async fn export_session_markdown(&self, session_id: &str) -> Result<String> {
+        match self {
+            Self::Local(engine) => Ok(engine.export_session_markdown(session_id)?),
+            Self::Remote(remote) => {
+                let resp = remote
+                    .http
+                    .get(remote.url(&format!(
+                        "/api/experimental/session/{session_id}/export?format=markdown"
+                    )))
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    return Err(anyhow!("export API returned {}", resp.status()));
+                }
+                Ok(resp.text().await?)
+            }
+        }
+    }
+
+    pub async fn share_session(&self, session_id: &str) -> Result<String> {
+        match self {
+            Self::Local(engine) => {
+                let md = engine.export_session_markdown(session_id)?;
+                let title = engine
+                    .get_session_v2(session_id)?
+                    .and_then(|s| s.title)
+                    .unwrap_or_else(|| "Sessão OnethyCode".to_string());
+                let snap = engine.shares.create(session_id, &title, md);
+                Ok(format!("/share/{}", snap.id))
+            }
+            Self::Remote(remote) => {
+                let resp = remote
+                    .http
+                    .post(remote.url(&format!("/api/experimental/session/{session_id}/share")))
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    return Err(anyhow!("share API returned {}", resp.status()));
+                }
+                let val: Value = resp.json().await?;
+                Ok(val["data"]["url"]
+                    .as_str()
+                    .unwrap_or("/share")
+                    .to_string())
+            }
+        }
+    }
+
+    pub async fn lsp_status(&self) -> Result<String> {
+        let val = match self {
+            Self::Local(engine) => engine.lsp.status().await,
+            Self::Remote(remote) => {
+                let resp = remote
+                    .http
+                    .get(remote.url("/api/experimental/lsp/status"))
+                    .send()
+                    .await?;
+                let body: Value = resp.json().await?;
+                body["data"].clone()
+            }
+        };
+        let active = val["activeCount"].as_u64().unwrap_or(0);
+        let available: Vec<&str> = val["servers"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter(|i| i["installed"].as_bool().unwrap_or(false))
+                    .filter_map(|i| i["binary"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(format!(
+            "LSP ativos: {active} | instalados: {}",
+            if available.is_empty() {
+                "nenhum".to_string()
+            } else {
+                available.join(", ")
+            }
+        ))
+    }
+
+    pub async fn semantic_search(&self, cwd: &str, query: &str) -> Result<String> {
+        let results: Value = match self {
+            Self::Local(engine) => {
+                if engine.semantic.stats()["chunks"].as_u64().unwrap_or(0) == 0 {
+                    let mems: Vec<(String, String)> = engine
+                        .memory_list()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|m| {
+                            engine
+                                .memory_read(&m.name)
+                                .ok()
+                                .flatten()
+                                .map(|d| (d.name, d.content))
+                        })
+                        .collect();
+                    engine.semantic.index_workspace(std::path::Path::new(cwd), &mems);
+                }
+                serde_json::to_value(engine.semantic.search(query, 6, None))?
+            }
+            Self::Remote(remote) => {
+                let resp = remote
+                    .http
+                    .post(remote.url("/api/experimental/semantic/search"))
+                    .json(&json!({ "query": query, "limit": 6 }))
+                    .send()
+                    .await?;
+                let body: Value = resp.json().await?;
+                body["data"]["results"].clone()
+            }
+        };
+        let arr = results.as_array().cloned().unwrap_or_default();
+        if arr.is_empty() {
+            return Ok(format!("Sem resultados semânticos para \"{query}\"."));
+        }
+        let lines: Vec<String> = arr
+            .iter()
+            .map(|r| {
+                format!(
+                    "{}:{} ({:.2}) {}",
+                    r["path"].as_str().unwrap_or("?"),
+                    r["lineStart"].as_u64().unwrap_or(1),
+                    r["score"].as_f64().unwrap_or(0.0),
+                    r["snippet"]
+                        .as_str()
+                        .unwrap_or("")
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .take(90)
+                        .collect::<String>()
+                )
+            })
+            .collect();
+        Ok(lines.join("\n"))
     }
 }

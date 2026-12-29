@@ -1159,9 +1159,11 @@ fn draw_permission_prompt(frame: &mut Frame<'_>, area: Rect, state: &mut TuiStat
             btn(1, "[W] Allow always"),
             Span::raw("  "),
             btn(2, "[D] Reject"),
+            Span::raw("  "),
+            Span::styled("[N] Never", Style::default().fg(theme.error)),
         ]),
         Line::from(Span::styled(
-            " ←/→ select · Enter confirm · Esc reject",
+            " ←/→ select · Enter confirm · Esc reject · N deny-always",
             Style::default().fg(theme.text_dim),
         )),
     ];

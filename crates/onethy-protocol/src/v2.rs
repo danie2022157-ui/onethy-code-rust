@@ -301,6 +301,8 @@ pub struct CommandInfoV2 {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -606,6 +608,12 @@ pub struct MessageTimeV2 {
     pub completed: Option<i64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AssistantSnapshotV2 {
+    #[serde(default)]
+    pub files: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum PublicSessionMessage {
@@ -637,6 +645,8 @@ pub enum PublicSessionMessage {
         tokens: Option<TokenUsageInfo>,
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<StructuredError>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot: Option<AssistantSnapshotV2>,
         #[serde(skip_serializing_if = "Option::is_none")]
         metadata: Option<Value>,
         time: MessageTimeV2,

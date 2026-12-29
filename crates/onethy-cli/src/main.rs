@@ -11,7 +11,7 @@ use std::process::Command;
 #[command(
     name = "onethy",
     version,
-    about = "OnethyCode - Pure Rust AI Engineering Platform (Zero Electron)"
+    about = "OnethyCode - AI Engineering Platform"
 )]
 struct Cli {
     /// Connect TUI to an already running server URL (avoids redb lock)
@@ -30,7 +30,7 @@ enum Commands {
         #[arg(long, default_value_t = 4096)]
         port: u16,
     },
-    /// Launch the zero-Electron chromeless OnethyCode Desktop window backed by native Rust server
+    /// Launch the chromeless OnethyCode Desktop window backed by the local server
     Desktop {
         #[arg(long, default_value_t = 0)]
         port: u16,
@@ -45,7 +45,7 @@ enum Commands {
         #[arg(long, default_value_t = true)]
         autopilot: bool,
     },
-    /// Inspect OnethyCode Rust runtime health and paths
+    /// Inspect OnethyCode runtime health and paths
     Doctor,
     /// List configured and custom markdown agents
     Agents {
@@ -57,7 +57,7 @@ enum Commands {
         #[command(subcommand)]
         action: SkillAction,
     },
-    /// Inspect native Rust CDP browser integration status
+    /// Inspect native CDP browser integration status
     Browser {
         #[command(subcommand)]
         action: BrowserAction,
@@ -76,6 +76,11 @@ enum Commands {
     ImportLegacy {
         #[arg(long)]
         path: Option<PathBuf>,
+    },
+    /// Manage the elected background OnethyCode service daemon (service.json)
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
     },
     /// View organized runtime logs (works even while a server holds the DB lock)
     Logs {
@@ -119,6 +124,30 @@ enum MemoryAction {
 }
 
 #[derive(Subcommand)]
+enum ServiceAction {
+    /// Inspect the currently elected background service
+    Status,
+    /// Start the background service daemon if not already running
+    Start {
+        #[arg(long, default_value = "127.0.0.1")]
+        host: IpAddr,
+        #[arg(long, default_value_t = 4096)]
+        port: u16,
+    },
+    /// Stop the elected background service
+    Stop,
+    /// Restart the elected background service
+    Restart {
+        #[arg(long, default_value = "127.0.0.1")]
+        host: IpAddr,
+        #[arg(long, default_value_t = 4096)]
+        port: u16,
+    },
+    /// Print the URL of the elected background service
+    Url,
+}
+
+#[derive(Subcommand)]
 enum ConfigAction {
     Show,
     Path,
@@ -127,6 +156,10 @@ enum ConfigAction {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+
+    if let Some(Commands::Service { action }) = cli.command {
+        return handle_service_command(action).await;
+    }
 
     if let Some(Commands::Logs {
         lines,
@@ -199,13 +232,13 @@ async fn main() -> Result<()> {
         if let Some(live_url) =
             onethy_tui::client::probe_live_server(cli.server.as_deref()).await
         {
-            tracing::info!("[boot] Connecting OnethyCode Rust TUI to live server {live_url}");
+            tracing::info!("[boot] Connecting OnethyCode TUI to live server {live_url}");
             let remote = onethy_tui::client::RemoteClient::connect(live_url);
             onethy_tui::run_tui_with_backend(onethy_tui::client::TuiBackend::Remote(remote)).await?;
             return Ok(());
         }
         let engine = OnethyEngine::open_default()?;
-        tracing::info!("[boot] Starting OnethyCode Rust TUI (local) v{}", env!("CARGO_PKG_VERSION"));
+        tracing::info!("[boot] Starting OnethyCode TUI (local) v{}", env!("CARGO_PKG_VERSION"));
         onethy_tui::run_tui(engine).await?;
         return Ok(());
     }
@@ -216,8 +249,11 @@ async fn main() -> Result<()> {
         None => unreachable!(),
         Some(Commands::Serve { host, port }) => {
             let addr = SocketAddr::new(host, port);
+            let url = format!("http://{addr}");
+            std::env::set_var("ONETHY_CODEMODE_URL", &url);
+            let _ = onethy_core::daemon::write_service_record(&host.to_string(), port);
             tracing::info!(
-                "[boot] OnethyCode Rust server v{} pid={} db={} config={} tools={} agents={} log_file={}",
+                "[boot] OnethyCode server v{} pid={} db={} config={} tools={} agents={} log_file={}",
                 env!("CARGO_PKG_VERSION"),
                 std::process::id(),
                 engine.store_path().display(),
@@ -227,15 +263,23 @@ async fn main() -> Result<()> {
                 onethy_core::logging::hub().file_path().display(),
             );
             eprintln!(
-                "OnethyCode Rust server listening on http://{addr} (logs: {})",
+                "OnethyCode server listening on {url} (logs: {})",
                 onethy_core::logging::hub().file_path().display()
             );
             engine.refresh_catalog_background();
-            onethy_server::serve(engine, addr).await?;
+            let serve_res = tokio::select! {
+                res = onethy_server::serve(engine, addr) => res,
+                _ = tokio::signal::ctrl_c() => {
+                    tracing::info!("[shutdown] Ctrl+C received; releasing elected service record");
+                    Ok(addr)
+                }
+            };
+            onethy_core::daemon::clear_service_record_if_owner();
+            serve_res?;
         }
         Some(Commands::Desktop { port }) => {
             tracing::info!(
-                "[boot] OnethyCode Rust Desktop v{} pid={} log_file={}",
+                "[boot] OnethyCode Desktop v{} pid={} log_file={}",
                 env!("CARGO_PKG_VERSION"),
                 std::process::id(),
                 onethy_core::logging::hub().file_path().display(),
@@ -246,7 +290,7 @@ async fn main() -> Result<()> {
             )
             .await?;
             let url = format!("http://{bound}/");
-            eprintln!("OnethyCode Rust Desktop running at {url}");
+            eprintln!("OnethyCode Desktop running at {url}");
 
             if let Some(browser_bin) = BrowserManager::discover_executable() {
                 let mut child = Command::new(browser_bin)
@@ -367,7 +411,7 @@ async fn main() -> Result<()> {
         Some(Commands::ImportLegacy { path }) => {
             let sqlite_path = path
                 .or_else(onethy_storage::legacy_import::default_legacy_db_path)
-                .ok_or_else(|| anyhow::anyhow!("No legacy opencode.db found"))?;
+                .ok_or_else(|| anyhow::anyhow!("No legacy database found"))?;
             let report = onethy_storage::legacy_import::import_from_sqlite(
                 &engine.store,
                 &sqlite_path,
@@ -375,8 +419,89 @@ async fn main() -> Result<()> {
             let _ = engine.store.put_setting("legacy_sqlite_imported_v1", "1");
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
-        Some(Commands::Logs { .. }) => unreachable!(),
+        Some(Commands::Logs { .. }) | Some(Commands::Service { .. }) => unreachable!(),
     }
 
+    Ok(())
+}
+
+async fn handle_service_command(action: ServiceAction) -> Result<()> {
+    match action {
+        ServiceAction::Status => {
+            let live = onethy_core::daemon::probe_elected_service().await;
+            let raw = onethy_core::daemon::read_service_record();
+            let report = serde_json::json!({
+                "running": live.is_some(),
+                "elected": live.or(raw),
+                "serviceFile": onethy_core::daemon::service_file_path().display().to_string(),
+            });
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        ServiceAction::Url => {
+            if let Some(rec) = onethy_core::daemon::probe_elected_service().await {
+                println!("{}", rec.url);
+            } else {
+                anyhow::bail!("Nenhum serviço OnethyCode ativo encontrado.");
+            }
+        }
+        ServiceAction::Stop => {
+            stop_elected_service();
+            println!("Serviço OnethyCode encerrado.");
+        }
+        ServiceAction::Start { host, port } => {
+            if let Some(rec) = onethy_core::daemon::probe_elected_service().await {
+                println!("Serviço OnethyCode já ativo em {} (PID {})", rec.url, rec.pid);
+                return Ok(());
+            }
+            start_detached_service(host, port).await?;
+        }
+        ServiceAction::Restart { host, port } => {
+            stop_elected_service();
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            start_detached_service(host, port).await?;
+        }
+    }
+    Ok(())
+}
+
+fn stop_elected_service() {
+    if let Some(rec) = onethy_core::daemon::read_service_record() {
+        #[cfg(windows)]
+        {
+            let _ = Command::new("taskkill")
+                .args(["/PID", &rec.pid.to_string(), "/T", "/F"])
+                .output();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = Command::new("kill")
+                .args(["-TERM", &rec.pid.to_string()])
+                .output();
+        }
+    }
+    let _ = std::fs::remove_file(onethy_core::daemon::service_file_path());
+}
+
+async fn start_detached_service(host: IpAddr, port: u16) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let mut cmd = Command::new(exe);
+    cmd.args(["serve", "--host", &host.to_string(), "--port", &port.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let child = cmd.spawn()?;
+    for _ in 0..25 {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        if let Some(rec) = onethy_core::daemon::probe_elected_service().await {
+            println!("Serviço OnethyCode iniciado em {} (PID {})", rec.url, rec.pid);
+            return Ok(());
+        }
+    }
+    println!(
+        "Serviço OnethyCode disparado (PID {}); aguardando inicialização em http://{}:{}",
+        child.id(),
+        host,
+        port
+    );
     Ok(())
 }

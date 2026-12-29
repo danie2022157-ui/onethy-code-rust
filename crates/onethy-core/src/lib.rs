@@ -1,13 +1,21 @@
+pub mod daemon;
+pub mod failover;
 pub mod formatter;
 pub mod git;
+pub mod goal;
+pub mod hooks_runtime;
+pub mod integrations;
 pub mod logging;
+pub mod lsp;
 pub mod oauth;
 pub mod pty;
 pub mod scheduler;
+pub mod semantic;
 pub mod shell_runner;
 pub mod snapshots;
 pub mod ssh;
 pub mod v2_engine;
+pub mod voice;
 pub mod watcher;
 
 use chrono::{DateTime, Utc};
@@ -369,7 +377,7 @@ impl McpManager {
             "params": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": { "name": "OnethyCode-Rust", "version": env!("CARGO_PKG_VERSION") }
+                "clientInfo": { "name": "OnethyCode", "version": env!("CARGO_PKG_VERSION") }
             }
         });
         stdin
@@ -815,6 +823,12 @@ pub struct OnethyEngine {
     tools: Arc<ToolRegistry>,
     provider_factory: ProviderFactory,
     events: broadcast::Sender<ServerEvent>,
+    pub lsp: Arc<lsp::LspManager>,
+    pub failover: Arc<failover::FailoverManager>,
+    pub goals: Arc<goal::GoalManager>,
+    pub semantic: Arc<semantic::SemanticIndex>,
+    pub pairing: Arc<integrations::PairingManager>,
+    pub shares: Arc<integrations::ShareStore>,
     pub v2: v2_engine::V2Runtime,
 }
 
@@ -856,12 +870,25 @@ impl OnethyEngine {
         let (events, _) = broadcast::channel(512);
         let mcp = Arc::new(McpManager::new());
         mcp.sync_config(&config.mcp_servers);
-        Ok(Arc::new(Self {
+        let browser = Arc::new(BrowserManager::new_default());
+        if let Ok(cwd) = std::env::current_dir() {
+            browser.set_allowed_file_roots(vec![cwd]);
+        }
+        let data_dir = store
+            .path()
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| {
+                dirs::data_local_dir()
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join("onethycode")
+            });
+        let engine = Arc::new(Self {
             store,
             memory_bank,
             config_store,
             customizations,
-            browser: Arc::new(BrowserManager::new_default()),
+            browser,
             mcp,
             permissions: Arc::new(PermissionBroker::new(events.clone())),
             terminals: Arc::new(TerminalHub::new()),
@@ -869,8 +896,17 @@ impl OnethyEngine {
             tools: Arc::new(ToolRegistry::new()),
             provider_factory,
             events,
+            lsp: Arc::new(lsp::LspManager::new()),
+            failover: Arc::new(failover::FailoverManager::load(&data_dir)),
+            goals: Arc::new(goal::GoalManager::load(&data_dir)),
+            semantic: Arc::new(semantic::SemanticIndex::load(&data_dir)),
+            pairing: Arc::new(integrations::PairingManager::new()),
+            shares: Arc::new(integrations::ShareStore::load(&data_dir)),
             v2: v2_engine::V2Runtime::new(),
-        }))
+        });
+        engine.apply_stored_custom_providers();
+        engine.sync_copilot_models_background();
+        Ok(engine)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<ServerEvent> {
@@ -1178,6 +1214,7 @@ impl OnethyEngine {
             always_allowed,
             approval: Some(broker_approval),
             session_id: Some(session_id.to_string()),
+            active_model: None,
             bridge: None,
         };
 
@@ -1240,7 +1277,7 @@ impl OnethyEngine {
                     }) => {
                         tool_calls.push((call_id, name, arguments));
                     }
-                    Ok(StreamDelta::Done) => {}
+                    Ok(StreamDelta::Usage { .. }) | Ok(StreamDelta::Done) => {}
                     Err(err) => {
                         let _ = self.events.send(ServerEvent::RunError {
                             session_id: session_id.to_string(),

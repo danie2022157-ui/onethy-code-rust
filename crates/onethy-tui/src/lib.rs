@@ -6,6 +6,7 @@ pub mod state;
 pub mod theme;
 
 use anyhow::Result;
+use base64::Engine as _;
 use client::TuiBackend;
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
@@ -20,7 +21,7 @@ use onethy_protocol::v2::{McpStatusV2, ModelRef, PublicSessionMessage};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use serde_json::json;
-use state::{ClickAction, Dialog, PromptMode, Route, SidebarMode, ToastKind, TuiState};
+use state::{AutoTier, ClickAction, Dialog, PromptMode, Route, SidebarMode, ToastKind, TuiState};
 use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -460,6 +461,12 @@ async fn handle_key(
                 state.notify(ToastKind::Warning, "Permission rejected");
                 return Ok(false);
             }
+            KeyCode::Char('n') | KeyCode::Char('N') => {
+                backend.reply_permission(&perm.session_id, &perm.id, "never").await;
+                state.pending_perm = None;
+                state.notify(ToastKind::Warning, "Permission denied always for this tool");
+                return Ok(false);
+            }
             _ => return Ok(false),
         }
     }
@@ -607,6 +614,10 @@ async fn handle_key(
                         input: current,
                     });
                 }
+                return Ok(false);
+            }
+            KeyCode::Char('e') => {
+                cycle_reasoning_effort(state, backend).await;
                 return Ok(false);
             }
             KeyCode::Char('h') => {
@@ -806,7 +817,8 @@ async fn handle_key(
             state.streaming_text.clear();
             state.streaming_reasoning.clear();
             state.transcript_scroll_from_bottom = 0;
-            if let Err(e) = backend.prompt(&sid, text).await {
+            let files = if state.pending_files.is_empty() { None } else { Some(std::mem::take(&mut state.pending_files)) };
+            if let Err(e) = backend.prompt(&sid, text, files).await {
                 state.busy = false;
                 state.notify(ToastKind::Error, format!("Prompt error: {e}"));
             } else {
@@ -1214,6 +1226,90 @@ async fn execute_slash_command(
         "/commands" => open_and_refresh_dialog(state, backend, Dialog::Customizations { tab: 4 }).await,
         "/customizations" => open_and_refresh_dialog(state, backend, Dialog::Customizations { tab: 0 }).await,
         "/diff" => open_and_refresh_dialog(state, backend, Dialog::Diffs).await,
+        "/regenerate" | "/regen" => {
+            if let Some(sid) = state.active_session_id.clone() {
+                let msgs = backend.list_messages(&sid).await.unwrap_or_default();
+                let last_user = msgs.iter().rev().find(|m| matches!(m, PublicSessionMessage::User { .. }));
+                if let Some(PublicSessionMessage::User { id, text, .. }) = last_user {
+                    let mid = id.clone();
+                    let txt = text.clone();
+                    let _ = backend.stage_revert(&sid, &mid).await;
+                    let _ = backend.commit_revert(&sid).await;
+                    state.messages = backend.list_messages(&sid).await.unwrap_or_default();
+                    state.busy = true;
+                    state.streaming_text.clear();
+                    if let Err(e) = backend.prompt(&sid, txt, None).await {
+                        state.busy = false;
+                        state.notify(ToastKind::Error, format!("Regenerate failed: {e}"));
+                    } else {
+                        state.messages = backend.list_messages(&sid).await.unwrap_or_default();
+                    }
+                    state.notify(ToastKind::Success, "Regenerated");
+                } else {
+                    state.notify(ToastKind::Error, "No user message to regenerate");
+                }
+            }
+        }
+        "/edit" => {
+            if arg.is_empty() {
+                state.notify(ToastKind::Error, "Usage: /edit <new message>");
+            } else if let Some(sid) = state.active_session_id.clone() {
+                let msgs = backend.list_messages(&sid).await.unwrap_or_default();
+                let last_user = msgs.iter().rev().find(|m| matches!(m, PublicSessionMessage::User { .. }));
+                if let Some(PublicSessionMessage::User { id, .. }) = last_user {
+                    let mid = id.clone();
+                    let _ = backend.stage_revert(&sid, &mid).await;
+                    let _ = backend.commit_revert(&sid).await;
+                    state.messages = backend.list_messages(&sid).await.unwrap_or_default();
+                    state.busy = true;
+                    state.streaming_text.clear();
+                    if let Err(e) = backend.prompt(&sid, arg.to_string(), None).await {
+                        state.busy = false;
+                        state.notify(ToastKind::Error, format!("Edit failed: {e}"));
+                    } else {
+                        state.messages = backend.list_messages(&sid).await.unwrap_or_default();
+                    }
+                } else {
+                    state.notify(ToastKind::Error, "No user message to edit");
+                }
+            }
+        }
+        "/voice" => {
+            state.notify(ToastKind::Info, "Voice: use the Desktop app or /api/experimental/voice/session");
+        }
+        "/attach" => {
+            if arg.is_empty() {
+                state.notify(ToastKind::Error, "Usage: /attach <path>");
+            } else {
+                let path = std::path::Path::new(arg);
+                match std::fs::read(path) {
+                    Ok(bytes) => {
+                        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file").to_string();
+                        let mime = match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+                            "png" | "jpg" | "jpeg" | "gif" | "webp" => "image/*",
+                            "rs" | "ts" | "js" | "py" | "md" | "txt" | "json" | "toml" | "yaml" | "yml" => "text/*",
+                            _ => "application/octet-stream",
+                        };
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                        state.pending_files.push(serde_json::json!({
+                            "name": name,
+                            "mime": mime,
+                            "data": b64,
+                        }));
+                        state.notify(ToastKind::Success, format!("Attached: {name} ({} files pending)", state.pending_files.len()));
+                    }
+                    Err(e) => state.notify(ToastKind::Error, format!("Attach failed: {e}")),
+                }
+            }
+        }
+        "/attachments" | "/files" => {
+            if state.pending_files.is_empty() {
+                state.notify(ToastKind::Info, "No pending attachments");
+            } else {
+                state.pending_files.clear();
+                state.notify(ToastKind::Success, "Cleared pending attachments");
+            }
+        }
         "/logs" | "/log" => open_and_refresh_dialog(state, backend, Dialog::Logs).await,
         "/status" => open_and_refresh_dialog(state, backend, Dialog::Status).await,
         "/memory" => open_and_refresh_dialog(state, backend, Dialog::Memory).await,
@@ -1260,39 +1356,134 @@ async fn execute_slash_command(
                 format!("Thinking blocks: {}", if state.show_thinking { "shown" } else { "hidden" }),
             );
         }
-        "/effort" => {
+        "/effort" | "/variant" => {
             let val = arg.trim().to_ascii_lowercase();
-            match val.as_str() {
-                "" | "default" | "auto" => {
-                    state.manual_effort = None;
-                    state.model.variant = None;
-                    if let Some(ref sid) = state.active_session_id {
-                        let _ = backend.switch_model(sid, state.model.clone()).await;
+            if val.is_empty() && cmd == "/variant" {
+                cycle_reasoning_effort(state, backend).await;
+            } else {
+                match val.as_str() {
+                    "" | "default" | "auto" => {
+                        state.manual_effort = None;
+                        state.model.variant = None;
+                        if let Some(ref sid) = state.active_session_id {
+                            let _ = backend.switch_model(sid, state.model.clone()).await;
+                        }
+                        state.notify(ToastKind::Info, "Reasoning effort: auto/default");
                     }
-                    state.notify(ToastKind::Info, "Reasoning effort: auto/default");
-                }
-                "none" | "low" | "medium" | "high" | "xhigh" | "max" => {
-                    state.manual_effort = Some(val.clone());
-                    state.model.variant = Some(val.clone());
-                    if let Some(ref sid) = state.active_session_id {
-                        let _ = backend.switch_model(sid, state.model.clone()).await;
+                    "none" | "low" | "medium" | "high" | "xhigh" | "max" => {
+                        state.manual_effort = Some(val.clone());
+                        state.model.variant = Some(val.clone());
+                        if let Some(ref sid) = state.active_session_id {
+                            let _ = backend.switch_model(sid, state.model.clone()).await;
+                        }
+                        state.notify(ToastKind::Success, format!("Reasoning effort: {val}"));
                     }
-                    state.notify(ToastKind::Success, format!("Reasoning effort: {val}"));
+                    _ => {
+                        state.notify(
+                            ToastKind::Warning,
+                            "Usage: /effort default|none|low|medium|high|xhigh|max",
+                        );
+                    }
                 }
-                _ => {
-                    state.notify(
-                        ToastKind::Warning,
-                        "Usage: /effort default|none|low|medium|high|xhigh|max",
-                    );
+            }
+        }
+        "/goal" => {
+            if arg.is_empty() {
+                state.notify(ToastKind::Warning, "Usage: /goal <objetivo detalhado>");
+            } else {
+                let sid = match ensure_active_session(state, backend, Some(arg)).await {
+                    Ok(id) => id,
+                    Err(e) => {
+                        state.notify(ToastKind::Error, format!("{e}"));
+                        return Ok(false);
+                    }
+                };
+                match backend.start_goal(&sid, &state.cwd, arg).await {
+                    Ok(gid) => state.notify(ToastKind::Success, format!("Goal iniciado: {gid}")),
+                    Err(e) => state.notify(ToastKind::Error, format!("Goal erro: {e}")),
+                }
+            }
+        }
+        "/export" => {
+            let Some(ref sid) = state.active_session_id else {
+                state.notify(ToastKind::Warning, "Abra uma sessão para exportar");
+                return Ok(false);
+            };
+            match backend.export_session_markdown(sid).await {
+                Ok(md) => {
+                    let filename = format!("{sid}.md");
+                    let dest = std::path::Path::new(&state.cwd).join(&filename);
+                    match std::fs::write(&dest, md) {
+                        Ok(()) => state.notify(
+                            ToastKind::Success,
+                            format!("Exportado para {}", dest.display()),
+                        ),
+                        Err(e) => state.notify(ToastKind::Error, format!("Falha ao salvar: {e}")),
+                    }
+                }
+                Err(e) => state.notify(ToastKind::Error, format!("Export falhou: {e}")),
+            }
+        }
+        "/share" => {
+            let Some(ref sid) = state.active_session_id else {
+                state.notify(ToastKind::Warning, "Abra uma sessão para compartilhar");
+                return Ok(false);
+            };
+            match backend.share_session(sid).await {
+                Ok(url) => state.notify(ToastKind::Success, format!("Link compartilhado: {url}")),
+                Err(e) => state.notify(ToastKind::Error, format!("Share falhou: {e}")),
+            }
+        }
+        "/lsp" => match backend.lsp_status().await {
+            Ok(summary) => state.notify(ToastKind::Info, summary),
+            Err(e) => state.notify(ToastKind::Error, format!("LSP erro: {e}")),
+        },
+        "/search" => {
+            if arg.is_empty() {
+                state.notify(ToastKind::Warning, "Usage: /search <consulta semântica>");
+            } else {
+                match backend.semantic_search(&state.cwd, arg).await {
+                    Ok(out) => {
+                        state
+                            .shell_outputs
+                            .push((format!("/search {arg}"), out));
+                        state.transcript_scroll_from_bottom = 0;
+                    }
+                    Err(e) => state.notify(ToastKind::Error, format!("Busca falhou: {e}")),
                 }
             }
         }
         "/auto" | "/fusion" => {
-            state.fusion_tier = state.fusion_tier.next();
-            state.notify(
-                ToastKind::Info,
-                format!("Omni Fusion tier: {}", state.fusion_tier.label()),
-            );
+            match arg.trim().to_ascii_lowercase().as_str() {
+                "off" | "false" | "disable" | "desativar" => {
+                    state.fusion_enabled = false;
+                    state.notify(ToastKind::Info, "AutoMode (Omni Fusion): OFF (Manual)");
+                }
+                "on" | "true" | "enable" | "ativar" => {
+                    state.fusion_enabled = true;
+                    state.notify(
+                        ToastKind::Info,
+                        format!("AutoMode (Omni Fusion): ON ({})", state.fusion_tier.label()),
+                    );
+                }
+                _ => {
+                    if !state.fusion_enabled {
+                        state.fusion_enabled = true;
+                        state.fusion_tier = AutoTier::Auto;
+                        state.notify(ToastKind::Info, "AutoMode (Omni Fusion): ON (Auto)");
+                    } else if state.fusion_tier == AutoTier::Intelligence {
+                        state.fusion_enabled = false;
+                        state.fusion_tier = AutoTier::Auto;
+                        state.notify(ToastKind::Info, "AutoMode (Omni Fusion): OFF (Manual)");
+                    } else {
+                        state.fusion_tier = state.fusion_tier.next();
+                        state.notify(
+                            ToastKind::Info,
+                            format!("AutoMode (Omni Fusion): {}", state.fusion_tier.label()),
+                        );
+                    }
+                }
+            }
         }
         "/autopilot" => {
             state.autopilot = true;
@@ -1349,7 +1540,7 @@ async fn execute_slash_command(
                 state.model = routed;
             }
             state.busy = true;
-            if let Err(e) = backend.prompt(&sid, raw.to_string()).await {
+            if let Err(e) = backend.prompt(&sid, raw.to_string(), None).await {
                 state.busy = false;
                 state.notify(ToastKind::Error, format!("Prompt error: {e}"));
             }
@@ -1394,6 +1585,16 @@ async fn run_palette_command(
         "agent" => open_and_refresh_dialog(state, backend, Dialog::Agents).await,
         "agent_cycle" => cycle_agent(state, backend).await,
         "model" => open_and_refresh_dialog(state, backend, Dialog::Models).await,
+        "effort_cycle" => cycle_reasoning_effort(state, backend).await,
+        "export" => {
+            let _ = execute_slash_command(state, backend, "/export").await;
+        }
+        "share" => {
+            let _ = execute_slash_command(state, backend, "/share").await;
+        }
+        "lsp" => {
+            let _ = execute_slash_command(state, backend, "/lsp").await;
+        }
         "fusion" => {
             let _ = execute_slash_command(state, backend, "/auto").await;
         }
@@ -1478,6 +1679,36 @@ async fn open_session(state: &mut TuiState, backend: &TuiBackend, session_id: &s
     state.transcript_scroll_from_bottom = 0;
     state.streaming_text.clear();
     state.streaming_reasoning.clear();
+}
+
+async fn cycle_reasoning_effort(state: &mut TuiState, backend: &TuiBackend) {
+    let levels: &[Option<&str>] = &[
+        None,
+        Some("low"),
+        Some("medium"),
+        Some("high"),
+        Some("max"),
+        Some("none"),
+    ];
+    let cur = state.manual_effort.as_deref();
+    let idx = levels
+        .iter()
+        .position(|l| *l == cur)
+        .map(|i| (i + 1) % levels.len())
+        .unwrap_or(1);
+    let next = levels[idx].map(ToString::to_string);
+    state.manual_effort = next.clone();
+    state.model.variant = next.clone();
+    if let Some(ref sid) = state.active_session_id {
+        let _ = backend.switch_model(sid, state.model.clone()).await;
+    }
+    state.notify(
+        ToastKind::Info,
+        format!(
+            "Reasoning effort: {}",
+            next.as_deref().unwrap_or("auto")
+        ),
+    );
 }
 
 async fn cycle_agent(state: &mut TuiState, backend: &TuiBackend) {
@@ -1753,6 +1984,14 @@ mod tests {
             mk("claude-sonnet-5", "Claude Sonnet 5", &["low", "medium", "high", "max"]),
         ];
 
+        // Default is AutoMode OFF: must strictly keep selected model without auto-routing.
+        assert!(!state.fusion_enabled);
+        let manual = state.route_for_prompt("oi, tudo bem?");
+        assert_eq!(manual.id, "claude-sonnet-5");
+        assert_eq!(manual.variant, None);
+
+        // When explicitly enabled, AutoMode routes by complexity/tier.
+        state.fusion_enabled = true;
         let simple = state.route_for_prompt("oi, tudo bem?");
         assert_eq!(simple.id, "gemini-3.8-flash");
         assert_eq!(simple.variant.as_deref(), Some("low"));

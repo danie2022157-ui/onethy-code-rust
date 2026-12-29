@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>OnethyCode — 100% Pure Rust</title>
+    <title>OnethyCode</title>
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
@@ -12,7 +12,6 @@
         <div class="brand">
           <span class="dot"></span>
           <span>OnethyCode</span>
-          <span class="pill">RUST</span>
         </div>
 
         <button id="new-session-btn" class="btn primary">+ Nova Sessão</button>
@@ -53,6 +52,17 @@
             <span id="health-badge" class="badge">Conectando...</span>
             <button id="terminal-toggle" class="btn ghost">Terminal</button>
             <button id="browser-toggle" class="btn ghost">Navegador CDP</button>
+            <button id="diffs-toggle" class="btn ghost">Diffs</button>
+            <button id="voice-toggle" class="btn ghost">Voice</button>
+            <button id="voice-rec-toggle" class="btn ghost">Dictate</button>
+            <button id="search-toggle" class="btn ghost">Search</button>
+            <button id="compact-toggle" class="btn ghost">Compact</button>
+            <button id="undo-toggle" class="btn ghost">Undo</button>
+            <button id="rename-toggle" class="btn ghost">Rename</button>
+            <button id="export-toggle" class="btn ghost">Export</button>
+            <button id="import-toggle" class="btn ghost">Import</button>
+            <input id="import-file" type="file" accept="application/json,.json" hidden />
+            <button id="perms-toggle" class="btn ghost">Perms</button>
           </div>
         </header>
 
@@ -62,6 +72,7 @@
             <button id="perm-once" class="btn primary small">Permitir 1x</button>
             <button id="perm-always" class="btn small">Sempre Permitir</button>
             <button id="perm-deny" class="btn danger small">Negar</button>
+            <button id="perm-never" class="btn danger small">Sempre Negar</button>
           </div>
         </div>
 
@@ -104,7 +115,11 @@
             rows="3"
             placeholder="Digite seu comando para o agente Rust nativo (Ctrl+Enter para enviar)..."
           ></textarea>
-          <button id="send-btn" class="btn primary">Enviar</button>
+          <div class="composer-actions">
+            <input id="file-input" type="file" multiple style="max-width:260px" />
+            <span id="pending-files" class="hint"></span>
+            <button id="send-btn" class="btn primary">Enviar</button>
+          </div>
         </footer>
       </main>
     </div>
@@ -119,6 +134,8 @@
       </div>
     </dialog>
 
+    <script src="voice_signaling.js"></script>
+    <script src="desktop_actions.js"></script>
     <script src="app.js"></script>
   </body>
 </html>

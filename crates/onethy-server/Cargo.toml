@@ -9,11 +9,13 @@ axum.workspace = true
 dirs.workspace = true
 futures-util.workspace = true
 ignore.workspace = true
+onethy-browser = { path = "../onethy-browser" }
 onethy-core = { path = "../onethy-core" }
 onethy-protocol = { path = "../onethy-protocol" }
 onethy-storage = { path = "../onethy-storage" }
 regex.workspace = true
 reqwest.workspace = true
+rfd = "0.15"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

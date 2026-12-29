@@ -169,17 +169,11 @@ impl OAuthManager {
         integration_id: &str,
     ) -> Result<Value, String> {
         let (code_url, token_url, client_id, payload) = match integration_id {
-            "opencode" => (
-                "https://opencode.ai/console/auth/device/code",
-                "https://opencode.ai/console/auth/device/token",
-                "opencode-cli",
-                json!({ "client_id": "opencode-cli", "supports_org_scope": true }),
-            ),
             "github-copilot" => (
                 "https://github.com/login/device/code",
                 "https://github.com/login/oauth/access_token",
-                "Iv1.b507a08c87ecfe98",
-                json!({ "client_id": "Iv1.b507a08c87ecfe98", "scope": "read:user" }),
+                "Ov23li8tweQw6odWQebz",
+                json!({ "client_id": "Ov23li8tweQw6odWQebz", "scope": "read:user" }),
             ),
             "openrouter" | "google" | "antigravity" | "openai" | "chatgpt" | "gitlab" => {
                 return self.start_pkce_loopback(engine, integration_id).await;
@@ -199,6 +193,7 @@ impl OAuthManager {
         let resp = client
             .post(code_url)
             .header("Accept", "application/json")
+            .header("User-Agent", "opencode/latest/1.4.0/desktop")
             .json(&payload)
             .send()
             .await
@@ -223,11 +218,7 @@ impl OAuthManager {
             .or_else(|| body.get("verification_uri"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        let verification_uri = if integration_id == "opencode" && raw_uri.starts_with('/') {
-            format!("https://opencode.ai/console{raw_uri}")
-        } else {
-            raw_uri.to_string()
-        };
+        let verification_uri = raw_uri.to_string();
         let interval_secs = body.get("interval").and_then(Value::as_u64).unwrap_or(5).max(3);
         let expires_in = body.get("expires_in").and_then(Value::as_u64).unwrap_or(600);
 
@@ -627,6 +618,18 @@ impl OAuthManager {
                                             val.get("access_token").and_then(Value::as_str)
                                         };
                                         if let Some(secret) = secret.filter(|s| !s.is_empty()) {
+                                            if iid == "openai" || iid == "chatgpt" {
+                                                if let Some(rt) = val
+                                                    .get("refresh_token")
+                                                    .and_then(Value::as_str)
+                                                    .filter(|s| !s.trim().is_empty())
+                                                {
+                                                    let _ = engine.store.put_setting(
+                                                        "openai_oauth_refresh_token",
+                                                        rt.trim(),
+                                                    );
+                                                }
+                                            }
                                             let _ = engine.connect_integration_secret(
                                                 &iid,
                                                 secret.to_string(),
@@ -678,6 +681,47 @@ impl OAuthManager {
         });
 
         Ok(initial_json)
+    }
+
+    pub async fn refresh_openai_token(
+        refresh_token: &str,
+    ) -> Result<(String, Option<String>), String> {
+        let client = reqwest::Client::builder()
+            .http1_only()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let cid = std::env::var("OPENAI_OAUTH_CLIENT_ID")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| OPENAI_DEFAULT_CLIENT_ID.to_string());
+        let resp = client
+            .post("https://auth.openai.com/oauth/token")
+            .header("User-Agent", "opencode/latest/1.4.0/desktop")
+            .form(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh_token),
+                ("client_id", cid.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("OAuth refresh HTTP {}", resp.status()));
+        }
+        let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+        let access = val
+            .get("access_token")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "OAuth refresh missing access_token".to_string())?
+            .to_string();
+        let next_refresh = val
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string);
+        Ok((access, next_refresh))
     }
 }
 

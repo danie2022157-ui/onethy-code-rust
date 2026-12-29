@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="pt-BR" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Revisão de Código — OnethyCode</title>
+<style>
+:root {
+  --bg: #0f1115;
+  --surface: #161922;
+  --surface-2: #1e2230;
+  --border: #2a2f3d;
+  --text: #e6e9ef;
+  --muted: #939db0;
+  --accent: #38bdf8;
+  --add-bg: rgba(34, 197, 94, 0.14);
+  --add-fg: #4ade80;
+  --del-bg: rgba(239, 68, 68, 0.14);
+  --del-fg: #f87171;
+  --hunk-bg: rgba(56, 189, 248, 0.10);
+}
+html[data-theme="light"] {
+  --bg: #f8fafc;
+  --surface: #ffffff;
+  --surface-2: #f1f5f9;
+  --border: #e2e8f0;
+  --text: #0f172a;
+  --muted: #64748b;
+  --accent: #0284c7;
+  --add-bg: rgba(34, 197, 94, 0.12);
+  --add-fg: #15803d;
+  --del-bg: rgba(239, 68, 68, 0.12);
+  --del-fg: #b91c1c;
+  --hunk-bg: rgba(2, 132, 199, 0.08);
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; padding: 0; height: 100%;
+  background: var(--bg); color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+  font-size: 13px;
+}
+body { display: flex; flex-direction: column; }
+.topbar {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 8px 14px; background: var(--surface); border-bottom: 1px solid var(--border);
+  gap: 10px;
+}
+.topbar-left { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+.topbar-right { display: flex; align-items: center; gap: 8px; }
+.pill {
+  padding: 2px 8px; border-radius: 999px; font-size: 11px;
+  background: var(--surface-2); border: 1px solid var(--border); color: var(--muted);
+}
+.btn {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 5px 10px; border-radius: 6px; border: 1px solid var(--border);
+  background: var(--surface-2); color: var(--text); cursor: pointer; font-size: 12px;
+}
+.btn.primary { background: var(--accent); color: #08121c; border-color: transparent; font-weight: 600; }
+.btn.ok { color: var(--add-fg); }
+.btn.danger { color: var(--del-fg); }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.layout { flex: 1; display: grid; grid-template-columns: 270px 1fr; min-height: 0; }
+.sidebar {
+  border-right: 1px solid var(--border); background: var(--surface);
+  overflow-y: auto; display: flex; flex-direction: column;
+}
+.sidebar-head {
+  padding: 9px 12px; font-size: 11px; text-transform: uppercase;
+  letter-spacing: 0.06em; color: var(--muted); border-bottom: 1px solid var(--border);
+}
+.file-row {
+  padding: 8px 12px; border-bottom: 1px solid var(--border); cursor: pointer;
+  display: flex; flex-direction: column; gap: 4px;
+}
+.file-row:hover { background: var(--surface-2); }
+.file-row.active { background: var(--surface-2); border-left: 3px solid var(--accent); }
+.file-name { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; word-break: break-all; }
+.file-meta { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--muted); }
+.stat-add { color: var(--add-fg); font-family: monospace; }
+.stat-del { color: var(--del-fg); font-family: monospace; }
+.diff-pane { overflow: auto; padding: 14px; }
+.file-header {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 10px 12px; background: var(--surface); border: 1px solid var(--border);
+  border-radius: 8px 8px 0 0; gap: 10px;
+}
+.diff-table {
+  width: 100%; border-collapse: collapse; background: var(--surface);
+  border: 1px solid var(--border); border-top: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px;
+}
+.diff-table td { padding: 1px 8px; vertical-align: top; }
+.diff-table td.ln {
+  width: 44px; text-align: right; color: var(--muted); user-select: none;
+  border-right: 1px solid var(--border);
+}
+.diff-table td.act { width: 26px; text-align: center; padding: 1px 2px; }
+.add-comment-btn {
+  width: 18px; height: 18px; border-radius: 4px; border: 1px solid var(--border);
+  background: var(--surface-2); color: var(--accent); cursor: pointer;
+  opacity: 0; font-weight: 700; line-height: 1; padding: 0;
+}
+tr:hover .add-comment-btn { opacity: 1; }
+.diff-table td.code { white-space: pre-wrap; word-break: break-word; }
+tr.line-add { background: var(--add-bg); }
+tr.line-del { background: var(--del-bg); }
+tr.line-hunk { background: var(--hunk-bg); color: var(--accent); }
+.comment-box {
+  background: var(--surface-2); border: 1px solid var(--accent);
+  border-radius: 8px; padding: 10px; margin: 6px 0;
+}
+.comment-box textarea {
+  width: 100%; min-height: 62px; background: var(--bg); color: var(--text);
+  border: 1px solid var(--border); border-radius: 6px; padding: 8px;
+  font-family: inherit; font-size: 12px; resize: vertical;
+}
+.comment-card {
+  display: flex; align-items: flex-start; justify-content: space-between;
+  gap: 8px; padding: 8px 10px; margin: 4px 0; border-radius: 6px;
+  background: var(--surface-2); border-left: 3px solid var(--accent);
+}
+.empty { padding: 40px 20px; text-align: center; color: var(--muted); }
+.toast {
+  position: fixed; bottom: 16px; right: 16px; padding: 9px 14px;
+  border-radius: 8px; background: var(--surface-2); border: 1px solid var(--accent);
+  color: var(--text); display: none; z-index: 50;
+}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-left">
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+      <circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/>
+      <path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/>
+    </svg>
+    <span>Revisão de Código — OnethyCode</span>
+    <span class="pill" id="file-count">0 arquivos</span>
+    <span class="pill" id="comment-count">0 comentários</span>
+  </div>
+  <div class="topbar-right">
+    <button class="btn" onclick="loadDiff()">Atualizar</button>
+    <button class="btn primary" id="send-btn" onclick="sendCommentsToAgent()" disabled>
+      Enviar comentários ao agente
+    </button>
+  </div>
+</header>
+<div class="layout">
+  <aside class="sidebar">
+    <div class="sidebar-head">Arquivos alterados</div>
+    <div id="file-list"></div>
+  </aside>
+  <main class="diff-pane" id="diff-pane">
+    <div class="empty">Carregando alterações do workspace...</div>
+  </main>
+</div>
+<div class="toast" id="toast"></div>
+<script>
+const params = new URLSearchParams(location.search);
+const sessionId = params.get('session') || '';
+const directory = params.get('directory') || '';
+if (params.get('theme') === 'light') document.documentElement.setAttribute('data-theme', 'light');
+
+let files = [];
+let activeFile = null;
+let comments = [];
+let draftLine = null;
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.display = 'block';
+  setTimeout(() => { el.style.display = 'none'; }, 3200);
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+async function loadDiff() {
+  const qs = new URLSearchParams();
+  if (directory) qs.set('directory', directory);
+  const url = sessionId
+    ? `/api/experimental/session/${encodeURIComponent(sessionId)}/review/diff?${qs}`
+    : `/api/experimental/session/current/review/diff?${qs}`;
+  try {
+    const res = await fetch(url);
+    const json = await res.json();
+    const data = json.data || json;
+    files = data.files || [];
+    if (Array.isArray(data.comments) && comments.length === 0) {
+      comments = data.comments;
+    }
+    if (!activeFile && files.length > 0) activeFile = files[0].file;
+    renderAll();
+  } catch (e) {
+    document.getElementById('diff-pane').innerHTML = `<div class="empty">Falha ao carregar diff: ${escapeHtml(e.message)}</div>`;
+  }
+}
+
+function renderAll() {
+  document.getElementById('file-count').textContent = `${files.length} arquivo(s)`;
+  document.getElementById('comment-count').textContent = `${comments.length} comentário(s)`;
+  document.getElementById('send-btn').disabled = comments.length === 0 || !sessionId;
+
+  const list = document.getElementById('file-list');
+  if (files.length === 0) {
+    list.innerHTML = '<div class="empty">Sem alterações pendentes no Git.</div>';
+    document.getElementById('diff-pane').innerHTML = '<div class="empty">Workspace limpo — nenhum diff encontrado.</div>';
+    return;
+  }
+  list.innerHTML = files.map(f => {
+    const cCount = comments.filter(c => c.file === f.file).length;
+    return `<div class="file-row ${f.file === activeFile ? 'active' : ''}" onclick="selectFile('${escapeHtml(f.file).replace(/'/g,"\\'")}')">
+      <div class="file-name">${escapeHtml(f.file)}</div>
+      <div class="file-meta">
+        <span class="stat-add">+${f.additions || 0}</span>
+        <span class="stat-del">-${f.deletions || 0}</span>
+        ${cCount ? `<span class="pill">${cCount} nota(s)</span>` : ''}
+      </div>
+    </div>`;
+  }).join('');
+
+  const cur = files.find(f => f.file === activeFile) || files[0];
+  renderFileDiff(cur);
+}
+
+function selectFile(file) {
+  activeFile = file;
+  draftLine = null;
+  renderAll();
+}
+
+function parseUnifiedDiff(patch) {
+  const rows = [];
+  let oldLn = 0, newLn = 0;
+  for (const raw of (patch || '').split('\n')) {
+    if (raw.startsWith('@@')) {
+      const m = /@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(raw);
+      if (m) { oldLn = parseInt(m[1], 10); newLn = parseInt(m[2], 10); }
+      rows.push({ kind: 'hunk', oldLn: '', newLn: '', text: raw });
+    } else if (raw.startsWith('+++') || raw.startsWith('---') || raw.startsWith('diff ') || raw.startsWith('index ')) {
+      continue;
+    } else if (raw.startsWith('+')) {
+      rows.push({ kind: 'add', oldLn: '', newLn: newLn++, text: raw });
+    } else if (raw.startsWith('-')) {
+      rows.push({ kind: 'del', oldLn: oldLn++, newLn: '', text: raw });
+    } else {
+      rows.push({ kind: 'ctx', oldLn: oldLn++, newLn: newLn++, text: raw });
+    }
+  }
+  return rows;
+}
+
+function renderFileDiff(file) {
+  const rows = parseUnifiedDiff(file.patch || '');
+  const tableRows = rows.map((r, idx) => {
+    const lineNum = r.newLn || r.oldLn || (idx + 1);
+    const cls = r.kind === 'add' ? 'line-add' : r.kind === 'del' ? 'line-del' : r.kind === 'hunk' ? 'line-hunk' : '';
+    const lineComments = comments.filter(c => c.file === file.file && c.line === lineNum);
+    let extra = '';
+    for (const c of lineComments) {
+      extra += `<tr><td colspan="4"><div class="comment-card">
+        <div><strong>Linha ${c.line}</strong>: ${escapeHtml(c.body)}</div>
+        <button class="btn danger" onclick="removeComment('${c.id}')">Remover</button>
+      </div></td></tr>`;
+    }
+    if (draftLine === lineNum) {
+      extra += `<tr><td colspan="4"><div class="comment-box">
+        <textarea id="draft-text" placeholder="Escreva seu comentário de revisão para ${escapeHtml(file.file)}:${lineNum}..."></textarea>
+        <div style="display:flex;gap:6px;margin-top:6px;justify-content:flex-end;">
+          <button class="btn" onclick="cancelDraft()">Cancelar</button>
+          <button class="btn primary" onclick="saveDraft('${escapeHtml(file.file).replace(/'/g,"\\'")}', ${lineNum})">Adicionar comentário</button>
+        </div>
+      </div></td></tr>`;
+    }
+    return `<tr class="${cls}">
+      <td class="ln">${r.oldLn}</td>
+      <td class="ln">${r.newLn}</td>
+      <td class="act">${r.kind !== 'hunk' ? `<button class="add-comment-btn" title="Comentar linha ${lineNum}" onclick="openDraft(${lineNum})">+</button>` : ''}</td>
+      <td class="code">${escapeHtml(r.text)}</td>
+    </tr>${extra}`;
+  }).join('');
+
+  document.getElementById('diff-pane').innerHTML = `
+    <div class="file-header">
+      <div class="file-name">${escapeHtml(file.file)}</div>
+      <div style="display:flex;gap:6px;">
+        <a class="btn" href="/api/experimental/preview?path=${encodeURIComponent(file.file)}&directory=${encodeURIComponent(directory)}" target="_blank">Preview</a>
+        ${sessionId ? `<button class="btn ok" onclick="decideFile('${escapeHtml(file.file).replace(/'/g,"\\'")}', 'keep')">Manter</button>
+        <button class="btn danger" onclick="decideFile('${escapeHtml(file.file).replace(/'/g,"\\'")}', 'undo')">Reverter</button>` : ''}
+      </div>
+    </div>
+    <table class="diff-table"><tbody>${tableRows || '<tr><td colspan="4" class="empty">Sem linhas de diff para exibir.</td></tr>'}</tbody></table>
+  `;
+}
+
+function openDraft(line) {
+  draftLine = line;
+  renderAll();
+  const ta = document.getElementById('draft-text');
+  if (ta) ta.focus();
+}
+function cancelDraft() { draftLine = null; renderAll(); }
+function saveDraft(file, line) {
+  const ta = document.getElementById('draft-text');
+  const body = (ta ? ta.value : '').trim();
+  if (!body) return;
+  comments.push({ id: 'c_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6), file, line, body });
+  draftLine = null;
+  renderAll();
+}
+function removeComment(id) {
+  comments = comments.filter(c => c.id !== id);
+  renderAll();
+}
+
+async function decideFile(file, status) {
+  if (!sessionId) return;
+  await fetch(`/api/experimental/session/${encodeURIComponent(sessionId)}/review`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ file, status }),
+  });
+  toast(status === 'keep' ? `Arquivo mantido: ${file}` : `Revert solicitado: ${file}`);
+}
+
+async function sendCommentsToAgent() {
+  if (!sessionId || comments.length === 0) return;
+  const res = await fetch(`/api/experimental/session/${encodeURIComponent(sessionId)}/review/comment`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ comments, dispatchToSession: true }),
+  });
+  if (res.ok) {
+    toast(`${comments.length} comentário(s) enviados para o agente na sessão!`);
+    comments = [];
+    renderAll();
+  } else {
+    toast('Erro ao enviar comentários para a sessão.');
+  }
+}
+
+window.addEventListener('message', (ev) => {
+  if (ev.data && (ev.data.theme === 'light' || ev.data.theme === 'dark')) {
+    document.documentElement.setAttribute('data-theme', ev.data.theme);
+  }
+});
+
+loadDiff();
+</script>
+</body>
+</html>

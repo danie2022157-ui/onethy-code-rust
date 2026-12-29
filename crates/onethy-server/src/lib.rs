@@ -1,4 +1,6 @@
 pub mod browser_routes;
+pub mod platform_routes;
+pub mod preview;
 pub mod v2_routes;
 
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
@@ -24,7 +26,6 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
-use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 
 const INDEX_HTML: &str = include_str!("../../onethy-desktop/ui/index.html");
@@ -34,6 +35,10 @@ const APP_JS: &str = include_str!("../../onethy-desktop/ui/app.js");
 #[derive(Clone)]
 pub struct AppState {
     pub engine: Arc<OnethyEngine>,
+    pub worktree_last_output: Arc<std::sync::Mutex<Option<String>>>,
+    pub worktree_last_refresh: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    #[cfg(windows)]
+    pub native_preview_lease: Arc<tokio::sync::Mutex<()>>,
 }
 
 pub(crate) struct ApiError(pub(crate) StatusCode, pub(crate) serde_json::Value);
@@ -110,14 +115,18 @@ impl From<EngineError> for ApiError {
                 &[("ptyID", &id)],
                 format!("PTY not found: {id}"),
             ),
-            other => Self::message(StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+            other => {
+                tracing::error!(error = %other, "engine request failed");
+                Self::message(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
+            }
         }
     }
 }
 
 impl From<onethy_storage::StorageError> for ApiError {
     fn from(err: onethy_storage::StorageError) -> Self {
-        Self::message(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+        tracing::error!(error = %err, "storage request failed");
+        Self::message(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
     }
 }
 
@@ -127,9 +136,13 @@ struct DirQuery {
 }
 
 pub fn build_router(engine: Arc<OnethyEngine>) -> Router {
-    let state = AppState { engine };
-    let cors = CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any);
-
+    let state = AppState {
+        engine,
+        worktree_last_output: Arc::new(std::sync::Mutex::new(None)),
+        worktree_last_refresh: Arc::new(std::sync::Mutex::new(None)),
+        #[cfg(windows)]
+        native_preview_lease: Arc::new(tokio::sync::Mutex::new(())),
+    };
     let api_router = Router::new()
         .route("/api/health", get(health))
         .route("/api/sessions", get(list_sessions).post(create_session))
@@ -142,7 +155,6 @@ pub fn build_router(engine: Arc<OnethyEngine>) -> Router {
             "/api/memory/:name",
             get(read_memory).put(write_memory).delete(delete_memory),
         )
-        .route("/api/tools", get(list_tools))
         .route("/api/providers", get(list_providers))
         .route("/api/agents", get(list_agents).post(create_agent))
         .route("/api/agents/:id", delete(delete_agent))
@@ -159,6 +171,7 @@ pub fn build_router(engine: Arc<OnethyEngine>) -> Router {
         .route("/api/terminals/:id/write", post(write_terminal))
         .route("/api/terminals/:id/ws", get(terminal_ws))
         .merge(browser_routes::browser_router())
+        .merge(platform_routes::platform_router())
         .merge(v2_routes::v2_router());
 
     let combined = if let Some(web_ui_dir) = v2_routes::resolve_web_ui_dir() {
@@ -178,8 +191,58 @@ pub fn build_router(engine: Arc<OnethyEngine>) -> Router {
 
     combined
         .layer(axum::middleware::from_fn(log_http_requests))
-        .layer(cors)
+        .layer(axum::middleware::from_fn(validate_request_origin))
         .with_state(state)
+}
+
+async fn validate_request_origin(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let Some(origin) = req.headers().get(header::ORIGIN) else {
+        return next.run(req).await;
+    };
+    let allowed = origin.to_str().ok().is_some_and(|origin| {
+        if matches!(origin, "tauri://localhost" | "https://tauri.localhost" | "http://tauri.localhost") {
+            return true;
+        }
+        let Some(host) = req.headers().get(header::HOST).and_then(|value| value.to_str().ok()) else {
+            return false;
+        };
+        let Ok(parsed) = url::Url::parse(origin) else {
+            return false;
+        };
+        let origin_host = parsed.host_str().unwrap_or_default();
+        let Ok(request_host) = url::Url::parse(&format!("{}://{host}", parsed.scheme())) else {
+            return false;
+        };
+        let same_host = origin_host.eq_ignore_ascii_case(request_host.host_str().unwrap_or_default())
+            && parsed.port_or_known_default() == request_host.port_or_known_default();
+        matches!(parsed.scheme(), "http" | "https") && same_host
+    });
+    if !allowed {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+
+    let origin_value = origin.clone();
+    if req.method() == axum::http::Method::OPTIONS {
+        return Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin_value)
+            .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+            .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "content-type, authorization, x-onethy-directory, x-opencode-directory")
+            .header(header::VARY, "Origin")
+            .body(axum::body::Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    let mut response = next.run(req).await;
+    response.headers_mut().insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        origin_value,
+    );
+    response.headers_mut().insert(header::VARY, header::HeaderValue::from_static("Origin"));
+    response
 }
 
 async fn log_http_requests(
@@ -192,6 +255,12 @@ async fn log_http_requests(
     let resp = next.run(req).await;
     let status = resp.status().as_u16();
     let ms = started.elapsed().as_secs_f64() * 1000.0;
+
+    // Endpoints /api/rpc/ são internos e não poluem logs.
+    // Se for esse o caminho, apenas retornamos o resultado sem logar warning/error.
+    if path.starts_with("/api/rpc/") {
+        return resp;
+    }
 
     let noisy = path.starts_with("/_assets/")
         || path.starts_with("/api/experimental/logs")
@@ -368,10 +437,6 @@ async fn delete_memory(
         return Err(ApiError::tagged(StatusCode::NOT_FOUND, "FileNotFoundError", &[("path", &name)], format!("Memory not found: {name}")));
     }
     Ok(StatusCode::NO_CONTENT)
-}
-
-async fn list_tools(State(state): State<AppState>) -> Json<impl serde::Serialize> {
-    Json(state.engine.tool_definitions())
 }
 
 async fn list_providers(State(state): State<AppState>) -> Json<impl serde::Serialize> {
@@ -612,6 +677,26 @@ mod tests {
             .expect("json");
         assert_eq!(health.runtime, "rust");
 
+        let blocked = client
+            .get(format!("{base}/api/health"))
+            .header(header::ORIGIN, "https://attacker.example")
+            .send()
+            .await
+            .expect("blocked origin");
+        assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+
+        let local_origin = client
+            .get(format!("{base}/api/health"))
+            .header(header::ORIGIN, format!("http://{bound}"))
+            .send()
+            .await
+            .expect("local origin");
+        assert_eq!(local_origin.status(), StatusCode::OK);
+        assert_eq!(
+            local_origin.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+            &format!("http://{bound}")
+        );
+
         let created: Session = client
             .post(format!("{base}/api/sessions"))
             .json(&json!({ "title": "Integration" }))
@@ -623,6 +708,17 @@ mod tests {
             .expect("session json");
         assert_eq!(created.title, "Integration");
 
+        let v2_created: Value = client
+            .post(format!("{base}/api/session"))
+            .json(&json!({ "title": "V2 Integration", "directory": root.to_string_lossy() }))
+            .send()
+            .await
+            .expect("create v2")
+            .json()
+            .await
+            .expect("v2 session json");
+        let v2_id = v2_created["data"]["id"].as_str().expect("v2 session id");
+
         let saved_mem: MemoryDocument = client
             .put(format!("{base}/api/memory/global-rules"))
             .json(&json!({ "content": "# Rules\nAlways fast." }))
@@ -632,6 +728,7 @@ mod tests {
             .json()
             .await
             .expect("mem json");
+
         assert_eq!(saved_mem.name, "global-rules.md");
 
         let agents: Vec<AgentProfile> = client
@@ -663,9 +760,33 @@ mod tests {
         assert!(!ui_html.contains('📷') && !ui_html.contains('📄') && !ui_html.contains('🛠'));
 
         let bstate: Value = client.get(format!("{base}/api/browser/state")).send().await.expect("bstate").json().await.expect("bstate json");
-        assert_eq!(bstate["mcp"]["name"], "onethy-playwright");
+        assert_eq!(bstate["mcp"]["name"], "onethy-browser");
         assert_eq!(bstate["mcp"]["status"], "connected");
 
+        let exported: Value = client
+            .get(format!("{base}/api/experimental/session/{v2_id}/export?format=json"))
+            .send()
+            .await
+            .expect("export")
+            .json()
+            .await
+            .expect("export json");
+        println!("EXPORTED_JSON={}", exported.to_string());
+        println!("EXPORTED_STATUS={}", exported["data"]["session"].is_null());
+
+        let imported: Value = client
+            .post(format!("{base}/api/experimental/session/import"))
+            .json(&exported["data"])
+            .send()
+            .await
+            .expect("import")
+            .json()
+            .await
+            .expect("import json");
+        println!("IMPORTED_JSON={}", imported.to_string());
+        let imported_id = imported["data"]["id"].as_str().unwrap_or("");
+        assert!(!imported_id.is_empty());
+        assert_ne!(imported_id, created.id);
         let test_bm_url = "http://127.0.0.1:39999/test-bm";
         let bm: Value = client
             .post(format!("{base}/api/browser/bookmarks/toggle"))
@@ -815,10 +936,10 @@ mod tests {
         assert_eq!(bg_404_body["_tag"], "SessionNotFoundError");
 
         let providers: Value = client.get(format!("{base}/api/provider")).send().await.unwrap().json().await.unwrap();
-        assert!(providers["data"].as_array().unwrap().iter().any(|p| p["id"] == "opencode"));
+        assert!(!providers["data"].as_array().unwrap().iter().any(|p| p["id"] == "opencode"));
 
         let models: Value = client.get(format!("{base}/api/model")).send().await.unwrap().json().await.unwrap();
-        assert!(models["data"].as_array().unwrap().iter().any(|m| m["id"] == "big-pickle"));
+        assert!(!models["data"].as_array().unwrap().iter().any(|m| m["id"] == "big-pickle"));
 
         let agents_v2: Value = client.get(format!("{base}/api/agent")).send().await.unwrap().json().await.unwrap();
         assert!(agents_v2["data"].as_array().unwrap().iter().any(|a| a["id"] == "omni"));

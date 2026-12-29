@@ -1,0 +1,11 @@
+    Blocking waiting for file lock on build directory
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling syn v3.0.10
+   Compiling serde_derive v1.0.230
+   Compiling serde v1.0.230
+   Compiling chrono v0.4.46
+   Compiling onethy-protocol v0.2.0 (C:\Users\Danyel Ashford\Documents\OnethyCode-Rust\crates\onethy-protocol)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 14s
+     Running unittests src\lib.rs (C:\Users\Danyel Ashford\AppData\Local\Temp\opencode\onethy-check-target\debug\build\onethy-protocol/f38d61482171bce4\out\onethy_protocol-f38d61482171bce4.exe)
+   Doc-tests onethy_protocol
