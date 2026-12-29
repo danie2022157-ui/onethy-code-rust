@@ -509,6 +509,7 @@ fn browser_native_open(
                 );
                 true
             }
+            _ => true,
         }
     });
     builder = builder.initialization_script(browser_init_script(&server_url, tab_id));
@@ -660,10 +661,11 @@ async fn print_to_pdf(view: &tauri::Webview, path: &str) -> Result<String, Strin
     }
     let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
     let (tx, rx) = tokio::sync::oneshot::channel::<Result<bool, String>>();
-    let tx = std::sync::Mutex::new(Some(tx));
+    let tx = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
     view.with_webview(move |platform| {
-        let send = |result: Result<bool, String>| {
-            if let Ok(mut guard) = tx.lock() {
+        let tx_send = tx.clone();
+        let send = move |result: Result<bool, String>| {
+            if let Ok(mut guard) = tx_send.lock() {
                 if let Some(tx) = guard.take() {
                     let _ = tx.send(result);
                 }
@@ -720,10 +722,11 @@ async fn capture_preview_png(view: &tauri::Webview, path: &str) -> Result<String
     use windows::Win32::System::Com::{IStream, STREAM_SEEK_SET};
 
     let (tx, rx) = tokio::sync::oneshot::channel::<Result<Vec<u8>, String>>();
-    let tx = std::sync::Mutex::new(Some(tx));
+    let tx = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
     view.with_webview(move |platform| {
-        let send = |result: Result<Vec<u8>, String>| {
-            if let Ok(mut guard) = tx.lock() {
+        let tx_send = tx.clone();
+        let send = move |result: Result<Vec<u8>, String>| {
+            if let Ok(mut guard) = tx_send.lock() {
                 if let Some(tx) = guard.take() {
                     let _ = tx.send(result);
                 }
