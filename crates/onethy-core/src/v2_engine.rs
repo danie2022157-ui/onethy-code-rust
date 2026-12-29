@@ -1980,8 +1980,22 @@ impl OnethyEngine {
             if subagent_indices.len() > 1 {
                 let mut join_set = tokio::task::JoinSet::new();
                 for idx in &subagent_indices {
-                    let (call_id, name, arguments) = &pending_calls[*idx];
-                    let tool_ctx = tool_ctx.clone();
+                    let idx = *idx;
+                    let (call_id, name, arguments) = &pending_calls[idx];
+                    let subagent_session = Arc::new(std::sync::Mutex::new(None::<String>));
+                    let tool_ctx = ToolContext {
+                        workspace_dir: ws_path.to_path_buf(),
+                        permission_mode: self.config().permission_mode,
+                        memory_bank: Arc::clone(&self.memory_bank),
+                        browser: Arc::clone(&self.browser),
+                        always_allowed: Arc::clone(&always_allowed),
+                        approval: None,
+                        session_id: Some(session_id.to_string()),
+                        active_model: Some(model_ref.clone()),
+                        bridge: Some(Arc::new(EngineBridge(Arc::clone(self), Some((
+                            assistant_id.clone(), call_id.clone(), Arc::clone(&subagent_session),
+                        ))))),
+                    };
                     let registry = ToolRegistry::new();
                     let call_id = call_id.clone();
                     let name = name.clone();
@@ -1996,7 +2010,7 @@ impl OnethyEngine {
                     std::collections::HashMap::new();
                 while let Some(res) = join_set.join_next().await {
                     if let Ok((idx, call_id, name, arguments, result)) = res {
-                        parallel_results.insert(*idx, (call_id, name, arguments, result));
+                        parallel_results.insert(idx, (call_id, name, arguments, result));
                     }
                 }
                 // Replace the subagent entries in pending_calls with a sentinel so the
@@ -4010,6 +4024,26 @@ impl EngineToolBridge for EngineBridge {
         active_model: Option<&ModelRef>,
     ) -> Result<String, String> {
         let dir = cwd.to_string_lossy().to_string();
+        // Depth guard: a subagent may spawn one level of helpers, never an
+        // unbounded chain (fan-out is parallel and uncapped per turn).
+        const MAX_SUBAGENT_DEPTH: usize = 2;
+        let mut depth = 0usize;
+        let mut ancestor = parent_session_id.map(ToString::to_string);
+        while let Some(id) = ancestor {
+            depth += 1;
+            if depth > MAX_SUBAGENT_DEPTH {
+                return Err(format!(
+                    "subagent depth limit ({MAX_SUBAGENT_DEPTH}) reached; finish this task directly instead of spawning another subagent"
+                ));
+            }
+            ancestor = self
+                .0
+                .store
+                .get_session_v2(&id)
+                .ok()
+                .flatten()
+                .and_then(|s| s.parent_id);
+        }
         // Always inherit the exact model selected on the parent turn (never trigger AutoMode or swap models).
         let inherited_model = active_model.cloned().or_else(|| {
             parent_session_id
