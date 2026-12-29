@@ -194,9 +194,91 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/ulw", "UltraWork orchestration mode"),
     ("/arena", "Multi-model arena mode"),
     ("/ralph", "Self-healing loop mode"),
+    ("/templates", "Insert a ready prompt template (/templates bug|feature|review|explain|test|refactor)"),
+    ("/find", "Search text across all sessions (/find <texto>)"),
+    ("/pin", "Pin/unpin current session (pinned first in /sessions)"),
+    ("/tips", "Quick-start tips for new users"),
     ("/help", "Show keybindings & commands"),
     ("/exit", "Exit OnethyCode"),
 ];
+
+/// Ready-made prompt starters: `/templates <nome>` inserts into the input
+/// so the user only fills the blanks instead of staring at an empty box.
+pub const PROMPT_TEMPLATES: &[(&str, &str)] = &[
+    ("bug", "Corrija este bug: <descreva o erro e como reproduzir>. Ache a causa raiz, corrija, rode os testes e me mostre o que mudou."),
+    ("feature", "Implemente esta funcionalidade: <descreva>. Antes de codar, me mostre o plano em tópicos; depois implemente, teste e resuma."),
+    ("review", "Revise as mudanças atuais (git diff) procurando bugs, riscos de segurança e simplificações. Liste por gravidade, sem alterar nada ainda."),
+    ("explain", "Explique como funciona <arquivo/módulo/conceito> neste projeto, com os arquivos envolvidos e um exemplo de fluxo."),
+    ("test", "Escreva testes para <arquivo/função>, cobrindo caminho feliz, bordas e erros. Rode a suíte e corrija o que falhar."),
+    ("refactor", "Refatore <arquivo/módulo> para ficar mais simples e legível, sem mudar comportamento. Rode os testes antes e depois para provar."),
+];
+
+pub fn prompt_template(name: &str) -> Option<&'static str> {
+    let n = name.trim().to_ascii_lowercase();
+    PROMPT_TEMPLATES.iter().find(|(k, _)| *k == n).map(|(_, v)| *v)
+}
+
+/// Turn raw provider/engine errors into an actionable next step (PT-BR).
+pub fn friendly_error(raw: &str) -> String {
+    let low = raw.to_ascii_lowercase();
+    let hint = if low.contains("401") || low.contains("unauthorized") || low.contains("invalid api key") || low.contains("api key") {
+        "Chave inválida ou ausente: confira a credencial do provedor em /models ou reconecte a conta."
+    } else if low.contains("429") || low.contains("rate limit") || low.contains("quota") {
+        "Limite do provedor atingido: aguarde um pouco, troque de modelo (/models) ou ligue o /auto para economizar."
+    } else if low.contains("404") || low.contains("model not found") || low.contains("does not exist") {
+        "Modelo não encontrado nesse provedor: escolha outro em /models."
+    } else if low.contains("timed out") || low.contains("timeout") || low.contains("connection") || low.contains("dns") || low.contains("network") {
+        "Falha de rede: confira sua conexão e tente de novo; se persistir, rode `onethy doctor`."
+    } else if low.contains("context") && (low.contains("length") || low.contains("too long") || low.contains("exceed")) {
+        "Contexto cheio: rode /compact para resumir a conversa ou abra /new."
+    } else {
+        "Se persistir, veja /logs ou rode `onethy doctor`."
+    };
+    format!("{raw} — {hint}")
+}
+
+/// First-run guidance when nothing is configured yet.
+pub fn onboarding_hint(models: usize, providers: usize, sessions: usize) -> Option<String> {
+    if models == 0 || providers == 0 {
+        Some("Bem-vindo ao OnethyCode! Nenhum provedor/modelo configurado: abra /models para conectar uma conta ou colar uma API key. Atalhos: ? ajuda · /templates prompts prontos.".to_string())
+    } else if sessions == 0 {
+        Some("Bem-vindo ao OnethyCode! Digite sua tarefa ou use /templates para começar. ? mostra atalhos, /auto economiza modelo, Ctrl+O lista sessões.".to_string())
+    } else {
+        None
+    }
+}
+
+fn pinned_sessions_path() -> std::path::PathBuf {
+    if let Ok(custom) = std::env::var("ONETHY_CONFIG_DIR") {
+        if !custom.trim().is_empty() {
+            return std::path::PathBuf::from(custom.trim()).join("pinned-sessions.json");
+        }
+    }
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".into());
+    std::path::PathBuf::from(home).join(".onethycode").join("pinned-sessions.json")
+}
+
+pub fn load_pinned_sessions() -> Vec<String> {
+    std::fs::read_to_string(pinned_sessions_path())
+        .ok()
+        .and_then(|t| serde_json::from_str::<Vec<String>>(&t).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_pinned_sessions(pinned: &[String]) {
+    let path = pinned_sessions_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string(pinned) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+/// Pinned sessions first, original order preserved inside each group.
+pub fn sort_pinned_first(sessions: &mut [PublicSessionInfo], pinned: &[String]) {
+    sessions.sort_by_key(|s| if pinned.iter().any(|p| p == &s.id) { 0 } else { 1 });
+}
 
 pub struct TuiState {
     pub route: Route,
@@ -234,6 +316,8 @@ pub struct TuiState {
     pub review_dismissed: bool,
     pub transcript_scroll_from_bottom: usize,
     pub busy: bool,
+    pub busy_since: Option<Instant>,
+    pub pinned_sessions: Vec<String>,
     pub frame_tick: u64,
     pub leader_until: Option<Instant>,
     pub esc_interrupt_until: Option<Instant>,
@@ -311,6 +395,8 @@ impl TuiState {
             review_dismissed: false,
             transcript_scroll_from_bottom: 0,
             busy: false,
+            busy_since: None,
+            pinned_sessions: load_pinned_sessions(),
             frame_tick: 0,
             leader_until: None,
             esc_interrupt_until: None,
@@ -344,6 +430,21 @@ impl TuiState {
             kind,
             expires_at: Instant::now() + Duration::from_secs(4),
         });
+    }
+
+    /// Pin/unpin a session; returns true when it ends up pinned.
+    pub fn toggle_pin(&mut self, session_id: &str) -> bool {
+        if let Some(pos) = self.pinned_sessions.iter().position(|p| p == session_id) {
+            self.pinned_sessions.remove(pos);
+            save_pinned_sessions(&self.pinned_sessions);
+            sort_pinned_first(&mut self.sessions, &self.pinned_sessions);
+            false
+        } else {
+            self.pinned_sessions.push(session_id.to_string());
+            save_pinned_sessions(&self.pinned_sessions);
+            sort_pinned_first(&mut self.sessions, &self.pinned_sessions);
+            true
+        }
     }
 
     pub fn tick_timers(&mut self) {

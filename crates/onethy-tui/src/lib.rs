@@ -21,7 +21,10 @@ use onethy_protocol::v2::{McpStatusV2, ModelRef, PublicSessionMessage};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use serde_json::json;
-use state::{AutoTier, ClickAction, Dialog, PromptMode, Route, SidebarMode, ToastKind, TuiState};
+use state::{
+    friendly_error, onboarding_hint, prompt_template, sort_pinned_first, AutoTier, ClickAction,
+    Dialog, PromptMode, Route, SidebarMode, ToastKind, TuiState, PROMPT_TEMPLATES,
+};
 use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -94,6 +97,11 @@ async fn run_loop(
     state.commands = backend.list_commands().await;
     state.mcp_servers = backend.list_mcp().await;
 
+    sort_pinned_first(&mut state.sessions, &state.pinned_sessions);
+    if let Some(hint) = onboarding_hint(state.models.len(), state.providers.len(), state.sessions.len()) {
+        state.notify(ToastKind::Info, hint);
+    }
+
     let mut rx = backend.subscribe_events();
     let mut last_title = String::from("OnethyCode");
 
@@ -159,6 +167,7 @@ async fn handle_sse_event(
         "session.execution.started" => {
             if evt_sid == active_id.as_deref() {
                 state.busy = true;
+                state.busy_since = Some(Instant::now());
                 state.streaming_text.clear();
                 state.streaming_reasoning.clear();
                 state.active_tool_note = None;
@@ -176,7 +185,24 @@ async fn handle_sse_event(
                         .and_then(|e| e.get("message"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("Execution failed");
-                    state.notify(ToastKind::Error, msg.to_string());
+                    state.notify(ToastKind::Error, friendly_error(msg));
+                }
+                // Long task finished: bell + duration so the user can
+                // look away while the agent works.
+                if evt.event_type != "session.execution.failed" {
+                    if let Some(started) = state.busy_since.take() {
+                        let secs = started.elapsed().as_secs();
+                        if secs >= 30 {
+                            print!("\x07");
+                            let _ = io::Write::flush(&mut io::stdout());
+                            state.notify(
+                                ToastKind::Success,
+                                format!("Tarefa concluída em {secs}s — /diff revisa, /undo desfaz"),
+                            );
+                        }
+                    }
+                } else {
+                    state.busy_since = None;
                 }
                 state.busy = false;
                 state.streaming_text.clear();
@@ -825,7 +851,7 @@ async fn handle_key(
             let files = if state.pending_files.is_empty() { None } else { Some(std::mem::take(&mut state.pending_files)) };
             if let Err(e) = backend.prompt(&sid, text, files).await {
                 state.busy = false;
-                state.notify(ToastKind::Error, format!("Prompt error: {e}"));
+                state.notify(ToastKind::Error, friendly_error(&e.to_string()));
             } else {
                 state.messages = backend.list_messages(&sid).await.unwrap_or_default();
             }
@@ -1535,6 +1561,74 @@ async fn execute_slash_command(
                 state.notify(ToastKind::Info, "Session deleted");
             }
         }
+        "/templates" | "/template" => {
+            if arg.trim().is_empty() {
+                let names: Vec<&str> = PROMPT_TEMPLATES.iter().map(|(k, _)| *k).collect();
+                state.notify(
+                    ToastKind::Info,
+                    format!("Templates: /templates {}", names.join(" | ")),
+                );
+            } else if let Some(text) = prompt_template(arg) {
+                state.input = text.to_string();
+                state.cursor = state.input.chars().count();
+                state.notify(ToastKind::Info, "Template inserido — preencha <...> e Enter");
+            } else {
+                state.notify(ToastKind::Warning, format!("Template desconhecido: {arg} (tente /templates)"));
+            }
+        }
+        "/pin" => {
+            let Some(sid) = state.active_session_id.clone() else {
+                state.notify(ToastKind::Warning, "Abra uma sessão para fixar (/sessions)");
+                return Ok(false);
+            };
+            if state.toggle_pin(&sid) {
+                state.notify(ToastKind::Success, "📌 Sessão fixada — aparece primeiro em /sessions");
+            } else {
+                state.notify(ToastKind::Info, "Sessão desfixada");
+            }
+        }
+        "/tips" => {
+            state.notify(
+                ToastKind::Info,
+                "Dicas: /templates prompts prontos · /auto economiza · /find busca em sessões · /pin fixa sessão · ? atalhos · /export salva Markdown",
+            );
+        }
+        "/find" => {
+            if arg.trim().is_empty() {
+                state.notify(ToastKind::Warning, "Uso: /find <texto> — busca em todas as sessões");
+            } else {
+                let needle = arg.trim().to_ascii_lowercase();
+                let sessions = backend.list_sessions().await.unwrap_or_default();
+                let mut hits: Vec<String> = Vec::new();
+                for sess in sessions.iter().take(30) {
+                    let title = sess.title.as_deref().unwrap_or("New Session");
+                    if title.to_ascii_lowercase().contains(&needle) {
+                        hits.push(format!("📌 título: {title} ({})", sess.id));
+                    }
+                    if let Ok(msgs) = backend.list_messages(&sess.id).await {
+                        for m in &msgs {
+                            if let PublicSessionMessage::User { text, .. } = m {
+                                if text.to_ascii_lowercase().contains(&needle) {
+                                    let snippet: String = text.chars().take(90).collect();
+                                    hits.push(format!("{title}: {snippet}"));
+                                }
+                            }
+                        }
+                    }
+                    if hits.len() >= 20 {
+                        break;
+                    }
+                }
+                let out = if hits.is_empty() {
+                    format!("Nenhuma sessão contém '{arg}'.")
+                } else {
+                    format!("{} resultado(s) para '{arg}':\n{}", hits.len(), hits.join("\n"))
+                };
+                state.shell_outputs.push((format!("/find {arg}"), out));
+                state.transcript_scroll_from_bottom = 0;
+                state.notify(ToastKind::Info, "Busca concluída — resultado no transcript");
+            }
+        }
         "/help" => state.open_dialog(Dialog::Help),
         _ => {
             // Forward unrecognized slash commands (like /ulw, /arena, /ralph) as prompts
@@ -1553,7 +1647,7 @@ async fn execute_slash_command(
             state.busy = true;
             if let Err(e) = backend.prompt(&sid, raw.to_string(), None).await {
                 state.busy = false;
-                state.notify(ToastKind::Error, format!("Prompt error: {e}"));
+                state.notify(ToastKind::Error, friendly_error(&e.to_string()));
             }
         }
     }
@@ -2192,10 +2286,11 @@ mod tests {
         assert!(!state.busy);
         assert!(state.streaming_reasoning.is_empty());
         assert!(state.streaming_text.is_empty());
-        assert_eq!(
-            state.toast.as_ref().map(|t| (t.kind, t.message.as_str())),
-            Some((ToastKind::Error, "provider boom"))
-        );
+        // Error toast is actionable: original message + next-step hint.
+        let toast = state.toast.as_ref().expect("error toast");
+        assert_eq!(toast.kind, ToastKind::Error);
+        assert!(toast.message.starts_with("provider boom"));
+        assert!(toast.message.contains("/logs"));
 
         state.busy = true;
         state.streaming_reasoning = "r".to_string();
@@ -2210,4 +2305,28 @@ mod tests {
         assert!(state.streaming_reasoning.is_empty());
         assert!(state.streaming_text.is_empty());
     }
+    #[test]
+    fn ux_helpers_templates_errors_onboarding() {
+        assert!(crate::state::prompt_template("bug").unwrap().contains("causa raiz"));
+        assert!(crate::state::prompt_template("BUG").is_some());
+        assert!(crate::state::prompt_template("nope").is_none());
+        assert!(crate::state::friendly_error("HTTP 401 unauthorized").contains("/models"));
+        assert!(crate::state::friendly_error("429 rate limit").contains("/auto"));
+        assert!(crate::state::friendly_error("context length exceeded").contains("/compact"));
+        assert!(crate::state::onboarding_hint(0, 0, 0).unwrap().contains("/models"));
+        assert!(crate::state::onboarding_hint(3, 2, 0).unwrap().contains("/templates"));
+        assert!(crate::state::onboarding_hint(3, 2, 5).is_none());
+    }
+
+    #[test]
+    fn pinned_sessions_sort_first() {
+        let mut state = sample_state();
+        let mut second = state.sessions[0].clone();
+        second.id = "ses_second".to_string();
+        state.sessions.push(second);
+        state.pinned_sessions = vec!["ses_second".to_string()];
+        crate::state::sort_pinned_first(&mut state.sessions, &state.pinned_sessions);
+        assert_eq!(state.sessions[0].id, "ses_second");
+    }
+
 }

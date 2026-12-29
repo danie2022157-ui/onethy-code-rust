@@ -1650,7 +1650,9 @@ fn draw_dialog(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
                 let is_del = state.delete_confirm_id.as_deref() == Some(s.id.as_str());
                 let bg = if active { theme.bg_element } else { theme.bg_panel };
                 let marker = if active { "▌ " } else if is_curr { "● " } else { "  " };
-                let t = s.title.as_deref().unwrap_or("New Session");
+                let pin = if state.pinned_sessions.iter().any(|p| p == &s.id) { "📌 " } else { "" };
+                let t_owned = format!("{pin}{}", s.title.as_deref().unwrap_or("New Session"));
+                let t = t_owned.as_str();
                 let suffix = if is_del { " [press Ctrl+D again to DELETE]" } else { "" };
                 lines.push(Line::from(vec![
                     Span::styled(
@@ -1667,7 +1669,7 @@ fn draw_dialog(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
                     ),
                 ]));
             }
-            footer_hint = "Enter open · Ctrl+N new · Ctrl+R rename · Ctrl+D delete (2x)";
+            footer_hint = "Enter open · Ctrl+N new · Ctrl+R rename · /pin fixar · Ctrl+D delete (2x)";
         }
         Dialog::Agents => {
             lines.push(search_line(&state.dialog_search, "Filter agents...", &theme));
@@ -1983,6 +1985,12 @@ fn draw_dialog(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
                 ("Alt+K / U / D", "Review bar: Keep / Undo / Expand files"),
                 ("Esc (2x busy)", "Interrupt running generation"),
                 ("Ctrl+C / Ctrl+Q", "Clear input / Exit OnethyCode"),
+                ("/templates", "Prompt pronto: bug|feature|review|explain|test|refactor"),
+                ("/find <texto>", "Buscar em todas as sessões"),
+                ("/pin", "Fixar sessão atual (primeira em /sessions)"),
+                ("/auto", "AutoMode: modelo certo por complexidade"),
+                ("/export", "Salvar conversa em Markdown"),
+                ("/tips", "Dicas rápidas de uso"),
             ];
             for (k, v) in rows {
                 lines.push(Line::from(vec![

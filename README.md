@@ -106,7 +106,7 @@ onethy doctor              # Verifica ambiente, ferramentas e conectividade
 
 ### AutoMode (Omni Fusion) — roteamento no engine
 
-O AutoMode vive no core (`crates/onethy-core/src/automode.rs`) e é aplicado pelo engine no início de cada turno, então TUI, Web UI, desktop e API roteiam igual. Configuração persistida em `automode: { enabled, tier }` (`auto` classifica por complexidade: simples → efficiency/low, complexo → intelligence/high; tiers forçados são respeitados). Desligado, o modelo manual é preservado exatamente. Subagentes herdam o modelo do turno pai e nunca re-roteiam. Ligar/trocar tier na Web UI grava via `PATCH /api/config`.
+O AutoMode vive no core (`crates/onethy-core/src/automode.rs`) e é aplicado pelo engine no início de cada turno, então TUI, Web UI, desktop e API roteiam igual. Configuração persistida em `automode: { enabled, tier }` (`auto` classifica por complexidade: simples → efficiency/low, complexo → intelligence/high; tiers forçados são respeitados). Desligado, o modelo manual é preservado exatamente. Subagentes também roteiam pela complexidade da própria tarefa. Ligar/trocar tier na Web UI ou na TUI (`/auto`) grava na config persistida.
 
 ### Navegador nativo embutido (WebView Tauri) — 100% autossuficiente
 
@@ -146,6 +146,7 @@ Limites honestos: páginas com CSP muito restritiva podem bloquear o retorno do 
 ### TUI Nativa em Rust (`onethy-tui`)
 - Construída com `ratatui` + `crossterm` seguindo o visual clássico do OnethyCode.
 - Suporte a sessões, troca de modelos, paleta de comandos, renderização de markdown, indicadores de status e recuperação segura caso o servidor desconecte (sem perder o texto digitado).
+- **Facilidade de uso:** onboarding no primeiro uso (sem provedor/modelo, a TUI orienta conectar em `/models`), erros acionáveis (401/429/modelo/rede/contexto viram próximo passo em PT-BR), `/templates` com prompts prontos (bug, feature, review, explain, test, refactor), `/find <texto>` busca em todas as sessões, `/pin` fixa a sessão atual (📌 primeiro em `/sessions`, persistido), `/tips` com dicas rápidas, sino + duração ao concluir tarefa longa (≥30s) e ajuda (`?`/`/help`) com os comandos novos.
 
 ### Desktop Nativo Tauri v2 (`onethy-desktop`)
 - Baseado no **WebView2 nativo do Windows** (zero Electron, binário leve e rápido).
