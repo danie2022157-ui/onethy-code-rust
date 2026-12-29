@@ -187,7 +187,7 @@ async fn check_updates() -> Value {
 
 #[tauri::command]
 async fn browser_status(state: tauri::State<'_, DesktopState>) -> Result<Value, String> {
-    Ok(state.engine.browse_status())
+    Ok(state.engine.browser_status())
 }
 
 // --- Navegador nativo completo: abas (child WebViews), perfil persistente,

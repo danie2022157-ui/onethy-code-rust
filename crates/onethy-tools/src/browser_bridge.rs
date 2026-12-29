@@ -8,10 +8,10 @@
 //! script gerado internamente (nunca eval arbitrário do modelo) que posta o
 //! resultado de volta para o server local.
 //!
-//! Limites honestos: uma única aba (um WebView filho), sem screenshot, sem
-//! captura de network/recording (isso exige CDP; para isso existe o MCP
-//! externo OpenCode Browse). Páginas com CSP muito restritiva podem bloquear
-//! o retorno do script injetado.
+//! Limites honestos: sem screenshot, sem captura de network/recording
+//! (isso exige CDP, que o WebView nativo não expõe) — essas tools retornam
+//! erro claro. Páginas com CSP muito restritiva podem bloquear o retorno
+//! do script injetado.
 
 use crate::{Tool, ToolContext, ToolError, ToolExecutionResult, ToolRegistry};
 use async_trait::async_trait;
@@ -103,8 +103,7 @@ pub async fn dispatch(action: &str, args: Value) -> Result<Value, String> {
     if !desktop_connected() {
         return Err(
             "navegador nativo indisponível: abra o OnethyCode desktop (a UI precisa estar rodando) \
-             e clique em Navegador; depois tente de novo. Alternativa: ferramentas do MCP browse \
-             (OpenCode Browse) nas suas abas reais."
+             e clique em Navegador; depois tente de novo."
                 .to_string(),
         );
     }
@@ -175,7 +174,7 @@ impl Tool for BrowserTool {
             });
         }
         // Limitações reais da plataforma WebView (sem CDP): erro claro,
-        // sem fingir. Para essas, o caminho é o MCP browse (OpenCode Browse).
+        // sem fingir: é limitação do WebView nativo, sem caminho alternativo.
         if let Some(reason) = unsupported_reason(self.name) {
             return Ok(ToolExecutionResult {
                 output: reason.to_string(),
@@ -233,16 +232,16 @@ impl Tool for BrowserTool {
 fn unsupported_reason(name: &str) -> Option<&'static str> {
     match name {
         "browser_screenshot" | "browser_screenshot_diff" => Some(
-            "screenshot não é suportado no WebView nativo (Tauri não expõe captura do WebView filho).              Use browser_snapshot para ler a página, ou as ferramentas de screenshot do MCP browse              (OpenCode Browse) nas suas abas reais.",
+            "screenshot não é suportado no WebView nativo (o Tauri não expõe captura do WebView filho). Use browser_snapshot para ler a página.",
         ),
         "browser_pdf" => Some(
-            "pdf não é suportado no WebView nativo (sem API de impressão/captura no Tauri).              Use o MCP browse (OpenCode Browse) para gerar PDF.",
+            "pdf não é suportado no WebView nativo (sem API de impressão/captura no Tauri).",
         ),
         "browser_network" => Some(
-            "network não é suportado no WebView nativo (captura de rede exige CDP).              Use o MCP browse (OpenCode Browse) para inspecionar rede.",
+            "network não é suportado no WebView nativo (captura de rede exige CDP, que o WebView não expõe).",
         ),
         "browser_recording" => Some(
-            "recording não é suportado no WebView nativo (gravação de aba exige CDP).              Use o MCP browse (OpenCode Browse) para gravar.",
+            "recording não é suportado no WebView nativo (gravação de aba exige CDP, que o WebView não expõe).",
         ),
         _ => None,
     }
@@ -479,31 +478,31 @@ pub fn register_browser_tools(registry: &mut ToolRegistry) {
         },
         BrowserTool {
             name: "browser_screenshot",
-            description: "Screenshot da aba. LIMITAÇÃO: não suportado no WebView nativo; retorna erro claro (use o MCP browse).",
+            description: "Screenshot da aba. LIMITAÇÃO: não suportado no WebView nativo; retorna erro claro (limitação do WebView nativo).",
             schema: json!({ "type": "object", "properties": {} }),
             requires_approval: false,
         },
         BrowserTool {
             name: "browser_screenshot_diff",
-            description: "Diff de screenshots. LIMITAÇÃO: não suportado no WebView nativo; retorna erro claro (use o MCP browse).",
+            description: "Diff de screenshots. LIMITAÇÃO: não suportado no WebView nativo; retorna erro claro (limitação do WebView nativo).",
             schema: json!({ "type": "object", "properties": {} }),
             requires_approval: false,
         },
         BrowserTool {
             name: "browser_pdf",
-            description: "Gerar PDF da página. LIMITAÇÃO: não suportado no WebView nativo; retorna erro claro (use o MCP browse).",
+            description: "Gerar PDF da página. LIMITAÇÃO: não suportado no WebView nativo; retorna erro claro (limitação do WebView nativo).",
             schema: json!({ "type": "object", "properties": {} }),
             requires_approval: false,
         },
         BrowserTool {
             name: "browser_network",
-            description: "Captura de rede. LIMITAÇÃO: exige CDP, não suportado no WebView nativo; retorna erro claro (use o MCP browse).",
+            description: "Captura de rede. LIMITAÇÃO: exige CDP, não suportado no WebView nativo; retorna erro claro (limitação do WebView nativo).",
             schema: json!({ "type": "object", "properties": {} }),
             requires_approval: false,
         },
         BrowserTool {
             name: "browser_recording",
-            description: "Gravação da aba. LIMITAÇÃO: exige CDP, não suportado no WebView nativo; retorna erro claro (use o MCP browse).",
+            description: "Gravação da aba. LIMITAÇÃO: exige CDP, não suportado no WebView nativo; retorna erro claro (limitação do WebView nativo).",
             schema: json!({ "type": "object", "properties": {} }),
             requires_approval: false,
         },

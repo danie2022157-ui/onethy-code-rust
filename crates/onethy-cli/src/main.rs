@@ -56,7 +56,7 @@ enum Commands {
         #[command(subcommand)]
         action: SkillAction,
     },
-    /// Inspect OpenCode Browse (browse MCP) integration status
+    /// Inspect the built-in native browser status
     Browser {
         #[command(subcommand)]
         action: BrowserAction,
@@ -153,8 +153,8 @@ enum ConfigAction {
 }
 
 /// Find an installed Chromium-based browser to host the desktop app window
-/// (`--app=` mode). This is only a window host; the agent's browser is
-/// OpenCode Browse via the `browse` MCP server.
+/// (`--app=` mode). This is only a window host; the agent's browser is the
+/// built-in native WebView controlled by the `browser_*` tools.
 fn discover_chromium_executable() -> Option<PathBuf> {
     let names: &[&str] = if cfg!(windows) {
         &["msedge.exe", "chrome.exe", "brave.exe"]
@@ -383,7 +383,7 @@ async fn main() -> Result<()> {
         }
         Some(Commands::Doctor) => {
             let cfg = engine.config();
-            let browser = engine.browse_status();
+            let browser = engine.browser_status();
             let report = serde_json::json!({
                 "status": "ok",
                 "runtime": "rust",
@@ -418,7 +418,7 @@ async fn main() -> Result<()> {
         },
         Some(Commands::Browser { action }) => match action {
             BrowserAction::Status => {
-                let status = engine.browse_status();
+                let status = engine.browser_status();
                 println!("{}", serde_json::to_string_pretty(&status)?);
             }
         },

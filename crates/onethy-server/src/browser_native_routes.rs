@@ -18,7 +18,7 @@ use std::time::Duration;
 /// Painel "Navegador" da sidebar da Web UI (mesma sidebar de Contexto,
 /// Arquivos, Logs): iframe com barra de endereço que posiciona o WebView
 /// nativo do desktop sobre o stage via comandos Tauri. Fora do desktop,
-/// mostra estado da ponte + instruções do OpenCode Browse (MCP).
+/// mostra o estado da ponte do navegador nativo.
 const BROWSER_PANEL_UI_HTML: &str = include_str!("browser_panel_ui.html");
 
 async fn browser_panel_ui() -> impl IntoResponse {

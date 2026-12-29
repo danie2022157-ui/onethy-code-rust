@@ -1102,7 +1102,7 @@ impl WindowsCustomizations {
             ("clear", "Limpar conversa"),
             ("review", "Revisar alteracoes git atuais"),
             ("commit", "Gerar commit convencional"),
-            ("browser", "Status do navegador OpenCode Browse (MCP browse)"),
+            ("browser", "Status do navegador nativo embutido (tools browser_*)"),
             ("terminal", "Abrir terminal integrado"),
             ("goal", "Objetivo persistente: start <objetivo>, status/list, pause <id>, resume <id>, cancel <id>"),
         ] {
@@ -1157,27 +1157,6 @@ impl WindowsCustomizations {
         workspace: Option<&Path>,
     ) -> Vec<DiscoveredMcpServer> {
         let mut servers: BTreeMap<String, DiscoveredMcpServer> = BTreeMap::new();
-
-        // Official browser: OpenCode Browse (`browse mcp`), listed when the
-        // binary is installed; user config files below may override it.
-        if browse_binary_installed() {
-            servers.insert(
-                "browse".to_string(),
-                DiscoveredMcpServer {
-                    info: McpServerV2 {
-                        name: "browse".to_string(),
-                        status: McpStatusV2::Standby,
-                        title: Some("OpenCode Browse".to_string()),
-                        integration_id: None,
-                    },
-                    command: Some("browse".to_string()),
-                    args: vec!["mcp".to_string()],
-                    url: None,
-                    env: BTreeMap::new(),
-                    enabled: true,
-                },
-            );
-        }
 
         let mut config_files = Vec::new();
         for root in Self::discovery_roots(custom_root, workspace) {
@@ -1348,8 +1327,8 @@ fn default_v2_agents() -> Vec<AgentInfoV2> {
             name: "Browser".to_string(),
             model: None,
             request: AgentRequestConfig { settings: json!({}) },
-            system: Some("You are Browser inside OnethyCode using OpenCode Browse (MCP browse).".to_string()),
-            description: Some("Automacao e inspecao do navegador via OpenCode Browse.".to_string()),
+            system: Some("You are Browser inside OnethyCode using the native browser_* tools.".to_string()),
+            description: Some("Automacao e inspecao do navegador nativo embutido.".to_string()),
             mode: "all".to_string(),
             hidden: false,
             color: None,
@@ -1615,20 +1594,6 @@ fn strip_json_comments(input: &str) -> String {
     out
 }
 
-
-/// True when the OpenCode Browse binary (`browse`) is on PATH or in the
-/// installer's default location (`~/.local/bin`).
-fn browse_binary_installed() -> bool {
-    let exe = if cfg!(windows) { "browse.exe" } else { "browse" };
-    if let Some(paths) = std::env::var_os("PATH") {
-        if std::env::split_paths(&paths).any(|dir| dir.join(exe).is_file()) {
-            return true;
-        }
-    }
-    dirs::home_dir()
-        .map(|home| home.join(".local").join("bin").join(exe).is_file())
-        .unwrap_or(false)
-}
 
 #[cfg(test)]
 mod tests {

@@ -487,8 +487,8 @@ impl CustomizationsStore {
             AgentProfile {
                 id: "browser".to_string(),
                 name: "Browser".to_string(),
-                description: "Automacao e inspecao do navegador via OpenCode Browse (MCP browse).".to_string(),
-                system_prompt: "You are Browser inside OnethyCode. Operate the OpenCode Browse MCP tools (browse server) accurately and verify page state after actions.".to_string(),
+                description: "Automacao e inspecao do navegador nativo embutido (tools browser_*).".to_string(),
+                system_prompt: "You are Browser inside OnethyCode. Operate the native browser_* tools accurately and verify page state after actions.".to_string(),
                 default_model: None,
                 effort: EffortLevel::Medium,
                 builtin: true,

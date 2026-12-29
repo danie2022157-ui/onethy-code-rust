@@ -3881,7 +3881,7 @@ pub async fn serve_web_asset(Path(file): Path<String>) -> Response {
             // panel (the exact same sidebar used by BTW, Arquivos, Contexto, Revisão and Terminal).
             // The Navegador panel registers here too: iframe /api/browser-native/ui positioning
             // the desktop native WebView over its stage (single default tab); agent browser
-            // tools stay on OpenCode Browse MCP + the native bridge.
+            // tools run on the native bridge (browser_*), fully self-contained.
             let hz_start = "Hz=e=>{let t=e.sessions,[n,i]=z(),a=/(Mac|iPhone|iPad)/.test(navigator.platform);if(e.add(Ni,";
             let hz_end = ",Uz=ki(";
             if let Some(a) = patched.find(hz_start) {

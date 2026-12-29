@@ -69,31 +69,23 @@
       <div class="shortcuts">
         <button class="btn" data-url="https://github.com">GitHub</button>
         <button class="btn" data-url="https://www.google.com">Google</button>
-        <button class="btn" data-url="https://opencode.ai">OpenCode</button>
+        <button class="btn" data-url="https://www.wikipedia.org">Wikipedia</button>
       </div>
     </div>
   </div>
 
   <!-- Fora do desktop Tauri não há WebView nativo: explica e mostra o
-       estado da ponte/MCP em vez de quebrar. -->
+       estado da ponte em vez de quebrar. -->
   <div class="fallback" id="fallback">
     <h2>🌐 Navegador nativo só no app desktop</h2>
     <p>Este painel usa o WebView nativo do OnethyCode desktop (Tauri).
-       Num navegador comum ele não abre páginas — mas o agente continua
-       navegando nas suas abas reais pelo <strong>OpenCode Browse (MCP
-       <code style="display:inline;padding:0 4px">browse</code>)</strong>.</p>
+       Num navegador comum ele não abre páginas: abra o app desktop e o
+       agente controla este mesmo navegador pelas tools
+       <code style="display:inline;padding:0 4px">browser_*</code>, sem
+       instalar nada externo.</p>
     <div class="card">
       <p><strong>Estado da ponte do navegador nativo</strong></p>
       <p id="bridge-status">Consultando /api/browser-native/status…</p>
-    </div>
-    <div class="card">
-      <p><strong>Instalar o OpenCode Browse</strong> (tools do agente nas
-         suas abas reais do Chrome/Edge, com seus logins):</p>
-      <code>curl -fsSL https://opencode.ai/browse/install | bash
-browse install</code>
-      <p>Depois instale a extensão do Browse no navegador e reinicie o
-         OnethyCode — o MCP <code style="display:inline;padding:0 4px">browse</code>
-         é injetado automaticamente quando o binário existe.</p>
     </div>
   </div>
 

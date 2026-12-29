@@ -702,20 +702,6 @@ impl OnethyEngine {
                 });
             }
         }
-        // Official browser: OpenCode Browse via the `browse` MCP server.
-        // Shown when the binary is installed; live status above covers the
-        // configured/connected case.
-        if !out.iter().any(|o| o.name == "browse") && crate::find_browse_binary().is_some() {
-            out.insert(
-                0,
-                McpServerV2 {
-                    name: "browse".to_string(),
-                    status: onethy_protocol::v2::McpStatusV2::Standby,
-                    title: Some("OpenCode Browse".to_string()),
-                    integration_id: None,
-                },
-            );
-        }
         out
     }
 

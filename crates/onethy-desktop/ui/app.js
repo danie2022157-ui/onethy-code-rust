@@ -255,7 +255,7 @@
       const mcps = await api("/api/mcp");
       els.modalTitle.textContent = "Servidores MCP";
       const nativeLine =
-        "browse [OpenCode Browse] — navegador oficial via MCP (browse mcp), usa seu Chrome/Edge com seus logins";
+        "navegador nativo embutido — o agente controla pelas tools browser_* (sem MCP externo)";
       const externalLines = mcps.map((m) => `${m.name} [${m.status}] — ${m.tool_count} ferramentas`);
       els.modalBody.innerHTML = `<pre>${[nativeLine, ...externalLines].join("\n\n")}</pre>`;
     } else if (kind === "hooks") {
@@ -436,7 +436,7 @@
     const invoke = tauriInvoke();
     if (!invoke) {
       els.browserOutput.textContent =
-        "Navegador nativo só funciona dentro do app desktop (Tauri). No navegador comum, use o OpenCode Browse pelo agente.";
+        "Navegador nativo só funciona dentro do app desktop (Tauri). Abra o app desktop para navegar e para o agente usar as tools browser_*.";
       return;
     }
     if (!activeTab()) newBrowserTab();
@@ -536,7 +536,7 @@
     await refreshBrowserStatus();
     if (!tauriInvoke()) {
       els.browserOutput.textContent =
-        "Você está no navegador comum: o navegador nativo abre só no app desktop. O agente continua usando o OpenCode Browse via MCP.";
+        "Você está no navegador comum: o navegador nativo abre só no app desktop, onde o agente o controla pelas tools browser_*.";
       return;
     }
     const tab = activeTab();
@@ -564,19 +564,11 @@
   }
 
   async function refreshBrowserStatus() {
-    try {
-      const mcps = await api("/api/mcp");
-      const list = Array.isArray(mcps) ? mcps : (mcps?.data ?? []);
-      const browse = list.find((m) => m.name === "browse");
-      if (!nativeBrowserOpen()) {
-        els.browserBadge.textContent = browse ? "Nativo + OpenCode Browse" : "Navegador nativo";
-      }
-      els.browserOutput.textContent = browse
-        ? "Agente: OpenCode Browse via MCP (browse mcp), nas suas abas reais. Você: navegador nativo aqui no drawer."
-        : "Agente: instale o OpenCode Browse (curl -fsSL https://opencode.ai/browse/install | bash, extensão no Chrome/Edge, browse install). O navegador nativo do drawer funciona independente disso.";
-    } catch (err) {
-      els.browserOutput.textContent = `Status MCP indisponível: ${err.message}`;
+    if (!nativeBrowserOpen()) {
+      els.browserBadge.textContent = "Navegador nativo";
     }
+    els.browserOutput.textContent =
+      "Agente: controla este navegador nativo pelas tools browser_* — sem instalar nada externo.";
   }
 
 

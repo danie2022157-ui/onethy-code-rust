@@ -108,20 +108,12 @@ onethy doctor              # Verifica ambiente, ferramentas e conectividade
 
 O AutoMode vive no core (`crates/onethy-core/src/automode.rs`) e é aplicado pelo engine no início de cada turno, então TUI, Web UI, desktop e API roteiam igual. Configuração persistida em `automode: { enabled, tier }` (`auto` classifica por complexidade: simples → efficiency/low, complexo → intelligence/high; tiers forçados são respeitados). Desligado, o modelo manual é preservado exatamente. Subagentes herdam o modelo do turno pai e nunca re-roteiam. Ligar/trocar tier na Web UI grava via `PATCH /api/config`.
 
-### Navegador — OpenCode Browse (MCP `browse`)
-- O navegador oficial do OnethyCode é o **OpenCode Browse** ([anomalyco/browse](https://github.com/anomalyco/browse)), o navegador do OpenCode: o agente usa seu Chrome/Edge/Brave de verdade, com suas abas e logins, através de uma extensão.
-- Integração via **MCP stdio**: quando o binário `browse` está instalado, o OnethyCode detecta e registra automaticamente o servidor MCP `browse` (comando `browse mcp`), sem configuração manual. Se você já configurou um servidor chamado `browse`, o seu é mantido.
-- **Instalação:**
-  ```bash
-  curl -fsSL https://opencode.ai/browse/install | bash
-  ```
-  Depois instale a extensão do OpenCode Browse no seu navegador e rode `browse install` para conectar. Reinicie o OnethyCode e confira com `onethy browser status` (ou no `doctor`).
-- Sem o `browse` instalado, o resto funciona normalmente; o agente ainda tem o navegador nativo embutido abaixo.
+### Navegador nativo embutido (WebView Tauri) — 100% autossuficiente
 
-### Navegador nativo embutido (WebView Tauri) — tools do agente
-Na Web UI, o painel **Navegador** fica na sidebar da sessão (mesma de Contexto/Arquivos/Logs, menu de painéis): um iframe (`/api/browser-native/ui`) com barra de endereço que posiciona o WebView nativo sobre o painel, usando a aba única padrão (sem a lógica de abas do drawer). Fora do desktop, o painel mostra o estado da ponte e as instruções do OpenCode Browse. No app desktop, o drawer **Navegador** também é um WebView nativo do sistema (WebView2 no Windows) e o agente controla a mesma aba pelas tools `browser_*` (ponte: fila de comandos no server local, UI desktop executa via Tauri, script estruturado na página devolve o resultado). Requer o app desktop aberto; sem ele, as tools retornam erro claro orientando abrir o desktop. Ações que mexem na página (click/fill/type/press/select/drag/dialog/upload/eval) pedem aprovação no modo interativo.
+O navegador do OnethyCode é totalmente próprio: WebView nativo do sistema dentro do app desktop, controlado pelo agente pelas tools `browser_*`. Não precisa instalar navegador externo, extensão nem servidor MCP — confira o estado com `onethy browser status` (ou no `doctor`).
+Na Web UI, o painel **Navegador** fica na sidebar da sessão (mesma de Contexto/Arquivos/Logs, menu de painéis): um iframe (`/api/browser-native/ui`) com barra de endereço que posiciona o WebView nativo sobre o painel, usando a aba única padrão (sem a lógica de abas do drawer). Fora do desktop, o painel mostra o estado da ponte do navegador nativo. No app desktop, o drawer **Navegador** também é um WebView nativo do sistema (WebView2 no Windows) e o agente controla a mesma aba pelas tools `browser_*` (ponte: fila de comandos no server local, UI desktop executa via Tauri, script estruturado na página devolve o resultado). Requer o app desktop aberto; sem ele, as tools retornam erro claro orientando abrir o desktop. Ações que mexem na página (click/fill/type/press/select/drag/dialog/upload/eval) pedem aprovação no modo interativo.
 
-| Tool (equivalente OpenCode Browse) | Estado |
+| Tool | Estado |
 |---|---|
 | `browser_navigate` (navigate) | ✅ funciona |
 | `browser_snapshot` (snapshot) | ✅ funciona (texto + elementos numerados por ref) |
@@ -141,15 +133,15 @@ Na Web UI, o painel **Navegador** fica na sidebar da sessão (mesma de Contexto/
 | `browser_tabs` (tabs) | ✅ funciona (abas reais: list/new/close/activate) |
 | `browser_status` (status) | ✅ funciona |
 | `browser_handoff` (handoff) | ✅ funciona (abre o drawer para o usuário) |
-| `browser_screenshot` (screenshot) | ❌ limitação da plataforma (Tauri não captura o WebView filho) — erro claro; use o MCP `browse` |
+| `browser_screenshot` (screenshot) | ❌ limitação da plataforma (Tauri não captura o WebView filho) — erro claro |
 | `browser_screenshot_diff` (screenshot_diff) | ❌ limitação da plataforma — idem |
-| `browser_pdf` (pdf) | ❌ limitação da plataforma (sem API de impressão no Tauri) — use o MCP `browse` |
-| `browser_network` (network) | ❌ limitação da plataforma (captura de rede exige CDP) — use o MCP `browse` |
-| `browser_recording` (recording) | ❌ limitação da plataforma (gravação exige CDP) — use o MCP `browse` |
+| `browser_pdf` (pdf) | ❌ limitação da plataforma (sem API de impressão no Tauri) |
+| `browser_network` (network) | ❌ limitação da plataforma (captura de rede exige CDP) |
+| `browser_recording` (recording) | ❌ limitação da plataforma (gravação exige CDP) |
 
 Recursos do drawer: múltiplas abas (Ctrl+T, ✕ fecha, só a ativa visível), perfil persistente (cookies/logins sobrevivem a fechar/abrir — pasta `browser-profile` no app data: Windows `%APPDATA%\<bundle>\browser-profile`, macOS `~/Library/Application Support/<bundle>/browser-profile`, Linux `~/.local/share/<bundle>/browser-profile`), downloads para a pasta Downloads do usuário com aviso de início/fim na linha de status, buscar na página (Ctrl+F, Enter/Shift+Enter, Esc), zoom por aba (botões +/−, Ctrl+/Ctrl−, Ctrl+scroll; `set_zoom` nativo do Tauri), histórico local com sugestões ao focar a barra de endereço, e barra de endereço sincronizada por eventos de navegação do Tauri (`on_navigation`/`on_page_load`). Fechar o drawer mantém as abas vivas (só esconde os WebViews).
 
-Limites honestos: páginas com CSP muito restritiva podem bloquear o retorno do script injetado (a tool dá timeout claro); screenshot/pdf/network/recording só pelo MCP `browse` nas abas reais.
+Limites honestos: páginas com CSP muito restritiva podem bloquear o retorno do script injetado (a tool dá timeout claro); screenshot/pdf/network/recording não são suportados no WebView nativo (exigem CDP/captura que o Tauri não expõe) e retornam erro claro.
 
 ### TUI Nativa em Rust (`onethy-tui`)
 - Construída com `ratatui` + `crossterm` seguindo o visual clássico do OnethyCode.
