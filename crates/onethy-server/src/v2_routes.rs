@@ -398,7 +398,7 @@ fn reference_cache() -> &'static std::sync::Mutex<
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-fn build_reference_list(state: &OnethyEngine, dir: String, q: Option<String>) -> Value {
+pub(crate) fn build_reference_list(state: &OnethyEngine, dir: String, q: Option<String>) -> Value {
     // Cache 30s por diretório+query+fingerprint de discovery+mtime do
     // diretório: /api/reference reconstruía agents+skills+commands+arquivos
     // a cada tecla/chamada.
@@ -406,9 +406,17 @@ fn build_reference_list(state: &OnethyEngine, dir: String, q: Option<String>) ->
         .and_then(|m| m.modified()).ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_millis()).unwrap_or(0);
+    // Só o filtro `query` entra na chave (não a query string crua, que
+    // carrega location[directory]=... e nunca batia com o prewarm q=None).
+    let params = parse_query_params(q.as_deref());
+    let filter = query_param(&params, "query")
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     let cache_key = format!(
-        "{dir}|{}|{}|{dir_mtime}",
-        q.as_deref().unwrap_or_default(),
+        "{}|{}|{}|{dir_mtime}",
+        git::normalize_dir_key(&dir),
+        filter,
         state.discovery_fingerprint(Some(FsPath::new(&dir)))
     );
     if let Ok(guard) = reference_cache().lock() {

@@ -69,6 +69,14 @@ Os ambientes ficam completamente isolados para você usar o app de produção no
 | **Produção** | Atalho **OnethyCode** / `OnethyCode.exe` | `4096` | `%APPDATA%\onethycode` |
 | **Desenvolvimento** | Comando `onethydev` | `4097` | `%LOCALAPPDATA%\onethycode-dev` |
 
+**Instalação (uma vez só):** de dentro da pasta do repositório, rode
+
+```powershell
+.\scripts\onethydev.ps1 install
+```
+
+Isso cria o shim `onethydev.cmd` em `%USERPROFILE%\.local\bin` (adicionando essa pasta ao PATH do usuário se ainda não estiver lá) apontando para o `scripts\onethydev.ps1` deste repositório. Feche e reabra o terminal e depois é só rodar `onethydev` de qualquer pasta — ele sempre executa a versão atual do repo, sem cópia desatualizada. Se mover o repositório de lugar, rode `onethydev update` (ou o `install` de novo) para reapontar o shim.
+
 ### Subcomandos do `onethydev`
 
 | Comando | O que faz |
@@ -81,6 +89,7 @@ Os ambientes ficam completamente isolados para você usar o app de produção no
 | `onethydev sync` | Compila `ui/packages/app` e sincroniza `dist` para `web-ui/` do repositório |
 | `onethydev logs` | Acompanha os logs estruturados em tempo real |
 | `onethydev doctor` | Executa diagnóstico completo do ambiente, servidor, modelos, agentes e ferramentas |
+| `onethydev install` / `onethydev update` | Instala/atualiza o shim `onethydev.cmd` em `%USERPROFILE%\.local\bin` apontando para este repositório (primeira vez: `.\scripts\onethydev.ps1 install`) |
 
 ### Subcomandos do `onethy` (CLI de produção)
 

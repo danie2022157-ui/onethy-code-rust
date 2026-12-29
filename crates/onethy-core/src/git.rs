@@ -39,29 +39,22 @@ async fn git_cmd(cwd: &Path, args: &[&str]) -> Result<(i32, String, String), Str
     ))
 }
 
+fn is_home_dir(path: &Path) -> bool {
+    let Some(home) = dirs::home_dir() else { return false };
+    normalize_dir_key(&path.to_string_lossy())
+        .eq_ignore_ascii_case(&normalize_dir_key(&home.to_string_lossy()))
+}
+
 pub fn has_git_repo(cwd: &Path) -> bool {
     if !cwd.is_dir() {
         return false;
     }
-    let home_norm = dirs::home_dir().map(|h| {
-        h.to_string_lossy()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_ascii_lowercase()
-    });
     for ancestor in cwd.ancestors() {
         if ancestor.join(".git").exists() {
             return true;
         }
-        if let Some(ref hn) = home_norm {
-            let cur = ancestor
-                .to_string_lossy()
-                .replace('/', "\\")
-                .trim_end_matches('\\')
-                .to_ascii_lowercase();
-            if &cur == hn {
-                return false;
-            }
+        if is_home_dir(ancestor) {
+            return false;
         }
     }
     false
@@ -200,6 +193,9 @@ fn synthetic_added_patch(rel_path: &str, root: &Path) -> Option<(String, u64, bo
 
 fn git_dir_for(cwd: &Path) -> Option<PathBuf> {
     for ancestor in cwd.ancestors() {
+        if is_home_dir(ancestor) && !ancestor.join(".git").exists() {
+            return None;
+        }
         let dot = ancestor.join(".git");
         if dot.is_dir() {
             return Some(dot);
@@ -215,19 +211,117 @@ fn git_dir_for(cwd: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Fingerprint do .git relevante pra branch: HEAD + origin/HEAD +
-/// packed-refs (conteúdo pequeno/mtime). Trocar de branch invalida na hora.
-fn vcs_fingerprint(cwd: &Path) -> String {
-    let Some(git_dir) = git_dir_for(cwd) else { return "nogit".to_string() };
-    let mut parts = Vec::new();
-    for rel in ["HEAD", "refs/remotes/origin/HEAD"] {
-        parts.push(std::fs::read_to_string(git_dir.join(rel)).unwrap_or_default());
+/// Chave de cache de diretório normalizada: a UI manda o mesmo workspace
+/// como `C:\proj`, `C:/proj/` ou com caixa diferente, e cada grafia era
+/// uma entrada própria (miss + processos git de novo). Separador vira `/`,
+/// barra final some, prefixo `\\?\` some e no Windows a caixa não importa.
+pub fn normalize_dir_key(raw: &str) -> String {
+    let mut key = raw.trim().replace('\\', "/");
+    if let Some(rest) = key.strip_prefix("//?/") {
+        key = rest.to_string();
     }
-    let packed_mtime = std::fs::metadata(git_dir.join("packed-refs"))
-        .and_then(|m| m.modified()).ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis()).unwrap_or(0);
-    format!("{}|{}|{packed_mtime}", parts[0].trim(), parts[1].trim())
+    while key.len() > 1 && key.ends_with('/') && !key.ends_with(":/") {
+        key.pop();
+    }
+    #[cfg(windows)]
+    {
+        key = key.to_ascii_lowercase();
+    }
+    key
+}
+
+/// Git dir comum: em worktree/submodule o HEAD mora no gitdir próprio, mas
+/// `refs/remotes/origin/HEAD` mora no diretório apontado por `commondir`.
+fn common_git_dir(git_dir: &Path) -> PathBuf {
+    if let Ok(text) = std::fs::read_to_string(git_dir.join("commondir")) {
+        let raw = text.trim();
+        if !raw.is_empty() {
+            let path = PathBuf::from(raw);
+            return if path.is_absolute() { path } else { git_dir.join(path) };
+        }
+    }
+    git_dir.to_path_buf()
+}
+
+/// Conteúdo cru de HEAD + origin/HEAD (None = sem .git). É tudo que
+/// determina branch atual/default — nenhum mtime entra aqui.
+fn vcs_refs(cwd: &Path) -> Option<(String, String)> {
+    let git_dir = git_dir_for(cwd)?;
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).unwrap_or_default();
+    let origin = std::fs::read_to_string(
+        common_git_dir(&git_dir).join("refs/remotes/origin/HEAD"),
+    )
+    .unwrap_or_default();
+    Some((head, origin))
+}
+
+/// Fingerprint estável do .git: só o CONTEÚDO de HEAD + origin/HEAD.
+/// A versão anterior incluía o mtime de `packed-refs`: qualquer
+/// fetch/gc/pack-refs (autofetch do editor, painel git) reescreve esse
+/// arquivo e invalidava o cache sem a branch mudar — somado ao TTL de
+/// 10s, menor que o intervalo de polling da UI, quase toda chamada a
+/// /api/vcs era miss com 3 processos git no Windows (0,6-3,5s no log).
+/// `git status` de outras ferramentas atualiza o index, que também não
+/// entra aqui de propósito. Trocar de branch/commit muda o conteúdo e
+/// invalida na hora.
+fn vcs_fingerprint(cwd: &Path) -> String {
+    match vcs_refs(cwd) {
+        Some((head, origin)) => format!("{}|{}", head.trim(), origin.trim()),
+        None => "nogit".to_string(),
+    }
+}
+
+/// Branch atual/default lidas direto dos arquivos de ref, sem processo
+/// git: HEAD simbólico = branch, HEAD hash = detached (current None,
+/// igual ao `symbolic-ref` falhando + `rev-parse --abbrev-ref` = "HEAD"
+/// filtrado), origin/HEAD simbólico = default, ausente = current.
+/// None = formato inesperado, quem chama cai pro caminho com git.
+fn vcs_info_from_refs(head: &str, origin: &str) -> Option<VcsInfoV2> {
+    let head = head.trim();
+    if head.is_empty() {
+        return None;
+    }
+    let current = if let Some(target) = head.strip_prefix("ref:") {
+        let name = target.trim().strip_prefix("refs/heads/")?;
+        if name.is_empty() {
+            return None;
+        }
+        Some(name.to_string())
+    } else if (head.len() == 40 || head.len() == 64)
+        && head.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        None
+    } else {
+        return None;
+    };
+    let origin = origin.trim();
+    let default_branch = if let Some(target) = origin.strip_prefix("ref:") {
+        let name = target.trim().strip_prefix("refs/remotes/origin/")?;
+        if name.is_empty() {
+            return None;
+        }
+        Some(name.to_string())
+    } else {
+        // Ausente ou não-simbólico: `symbolic-ref` falharia igual.
+        current.clone()
+    };
+    Some(VcsInfoV2 {
+        provider: Some("git".to_string()),
+        branch: VcsBranchInfoV2 { current, default: default_branch },
+    })
+}
+
+/// Caminho comum síncrono (zero processo git). None só quando o formato
+/// dos refs pede o fallback com git de verdade.
+fn vcs_info_sync(cwd: &Path) -> Option<VcsInfoV2> {
+    if !has_git_repo(cwd) {
+        return Some(VcsInfoV2 {
+            provider: None,
+            branch: VcsBranchInfoV2 { current: None, default: None },
+        });
+    }
+    let (head, origin) = vcs_refs(cwd)?;
+    vcs_info_from_refs(&head, &origin)
 }
 
 type VcsCache = std::sync::Mutex<HashMap<String, (std::time::Instant, String, VcsInfoV2)>>;
@@ -237,24 +331,44 @@ fn vcs_cache() -> &'static VcsCache {
     CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
+fn vcs_cache_store(key: String, fingerprint: String, info: VcsInfoV2) {
+    if let Ok(mut guard) = vcs_cache().lock() {
+        if guard.len() > 64 { guard.clear(); }
+        guard.insert(key, (std::time::Instant::now(), fingerprint, info));
+    }
+}
+
+/// Pré-aquece o cache de /api/vcs na subida do server (síncrono, sem
+/// processo git no caminho comum; formato estranho fica pro 1º request).
+pub fn prewarm_vcs_info(cwd: &Path) {
+    if let Some(info) = vcs_info_sync(cwd) {
+        vcs_cache_store(
+            normalize_dir_key(&cwd.to_string_lossy()),
+            vcs_fingerprint(cwd),
+            info,
+        );
+    }
+}
+
 pub async fn vcs_info(cwd: &Path) -> VcsInfoV2 {
-    // Cache por diretório + fingerprint do .git (TTL 10s de segurança):
-    // /api/vcs era 3-4 processos git sequenciais a cada chamada (1,3-8,3s
-    // no Windows do dono). Hit = zero processo git.
-    let cache_key = cwd.to_string_lossy().to_string();
+    // Cache por diretório normalizado + fingerprint de conteúdo (TTL 60s
+    // só de segurança: o fingerprint já invalida em troca de branch, e
+    // TTL curto era o que fazia o polling da UI cair sempre em miss).
+    // Hit e miss comum = zero processo git; git só no formato estranho.
+    let cache_key = normalize_dir_key(&cwd.to_string_lossy());
     let fingerprint = vcs_fingerprint(cwd);
     if let Ok(guard) = vcs_cache().lock() {
         if let Some((ts, fp, info)) = guard.get(&cache_key) {
-            if fp == &fingerprint && ts.elapsed() <= std::time::Duration::from_secs(10) {
+            if fp == &fingerprint && ts.elapsed() <= std::time::Duration::from_secs(60) {
                 return info.clone();
             }
         }
     }
-    let info = vcs_info_uncached(cwd).await;
-    if let Ok(mut guard) = vcs_cache().lock() {
-        if guard.len() > 64 { guard.clear(); }
-        guard.insert(cache_key, (std::time::Instant::now(), fingerprint, info.clone()));
-    }
+    let info = match vcs_info_sync(cwd) {
+        Some(info) => info,
+        None => vcs_info_uncached(cwd).await,
+    };
+    vcs_cache_store(cache_key, fingerprint, info.clone());
     info
 }
 
@@ -1636,4 +1750,120 @@ fn count_patch_lines(patch: &str) -> (u64, u64) {
         }
     }
     (add, del)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_repo(tag: &str, head: &str, origin_head: Option<&str>) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "onethy-vcs-test-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let git = root.join(".git");
+        std::fs::create_dir_all(git.join("refs/remotes/origin")).unwrap();
+        std::fs::write(git.join("HEAD"), head).unwrap();
+        if let Some(origin) = origin_head {
+            std::fs::write(git.join("refs/remotes/origin/HEAD"), origin).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn normalize_dir_key_unifies_spellings() {
+        assert_eq!(normalize_dir_key("C:\\proj\\"), "C:/proj");
+        assert_eq!(normalize_dir_key("C:/proj/"), "C:/proj");
+        assert_eq!(normalize_dir_key("\\\\?\\C:\\proj"), "C:/proj");
+        assert_eq!(normalize_dir_key("/"), "/");
+        assert_eq!(normalize_dir_key("C:/"), "C:/");
+    }
+
+    #[test]
+    fn fingerprint_ignores_packed_refs_and_index_mtime() {
+        let root = fake_repo(
+            "fp",
+            "ref: refs/heads/main\n",
+            Some("ref: refs/remotes/origin/main\n"),
+        );
+        let before = vcs_fingerprint(&root);
+        // fetch/gc reescreve packed-refs; git status alheio atualiza index:
+        // nenhum dos dois pode invalidar o cache de branch.
+        std::fs::write(root.join(".git/packed-refs"), "# pack-refs\n").unwrap();
+        std::fs::write(root.join(".git/index"), "idx").unwrap();
+        assert_eq!(before, vcs_fingerprint(&root));
+        std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/feat\n").unwrap();
+        assert_ne!(before, vcs_fingerprint(&root));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn vcs_info_reads_refs_and_repeated_calls_hit_cache() {
+        let root = fake_repo(
+            "hit",
+            "ref: refs/heads/feat/x\n",
+            Some("ref: refs/remotes/origin/main\n"),
+        );
+        let info = vcs_info(&root).await;
+        assert_eq!(info.provider.as_deref(), Some("git"));
+        assert_eq!(info.branch.current.as_deref(), Some("feat/x"));
+        assert_eq!(info.branch.default.as_deref(), Some("main"));
+        // Grafia com barra final = mesma entrada; packed-refs novo não invalida.
+        std::fs::write(root.join(".git/packed-refs"), "reescrito").unwrap();
+        let again = vcs_info(&PathBuf::from(format!("{}/", root.display()))).await;
+        assert_eq!(again.branch.current.as_deref(), Some("feat/x"));
+        let key = normalize_dir_key(&root.to_string_lossy());
+        {
+            let guard = vcs_cache().lock().unwrap();
+            let (ts, fp, _) = guard.get(&key).expect("entrada no cache");
+            assert_eq!(fp, &vcs_fingerprint(&root));
+            assert!(ts.elapsed() <= std::time::Duration::from_secs(10));
+        }
+        // Troca de branch invalida na hora pelo fingerprint.
+        std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_eq!(vcs_info(&root).await.branch.current.as_deref(), Some("main"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vcs_info_from_refs_detached_and_missing_origin() {
+        let hash = "a".repeat(40);
+        let info = vcs_info_from_refs(&hash, "ref: refs/remotes/origin/dev").unwrap();
+        assert_eq!(info.branch.current, None);
+        assert_eq!(info.branch.default.as_deref(), Some("dev"));
+        let info = vcs_info_from_refs("ref: refs/heads/main", "").unwrap();
+        assert_eq!(info.branch.default.as_deref(), Some("main"));
+        assert!(vcs_info_from_refs("", "").is_none());
+        assert!(vcs_info_from_refs("lixo", "").is_none());
+        assert!(vcs_info_from_refs("ref: refs/tags/v1", "").is_none());
+    }
+
+    #[test]
+    fn vcs_info_sync_resolves_worktree_commondir() {
+        let root = fake_repo("wt", "ref: refs/heads/main\n", None);
+        // .git arquivo -> gitdir próprio com HEAD da worktree + commondir
+        // apontando pro .git principal, onde mora origin/HEAD.
+        let main_git = root.join("main/.git");
+        std::fs::create_dir_all(main_git.join("refs/remotes/origin")).unwrap();
+        std::fs::write(
+            main_git.join("refs/remotes/origin/HEAD"),
+            "ref: refs/remotes/origin/main\n",
+        )
+        .unwrap();
+        let wt_git = main_git.join("worktrees/wt");
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::write(wt_git.join("HEAD"), "ref: refs/heads/wt-branch\n").unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        std::fs::remove_dir_all(root.join(".git")).unwrap();
+        std::fs::write(
+            root.join(".git"),
+            format!("gitdir: {}\n", wt_git.display()),
+        )
+        .unwrap();
+        let info = vcs_info_sync(&root).unwrap();
+        assert_eq!(info.branch.current.as_deref(), Some("wt-branch"));
+        assert_eq!(info.branch.default.as_deref(), Some("main"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -7,7 +7,14 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$RepoRoot = "C:\Users\Danyel Ashford\Documents\OnethyCode-Rust"
+# Raiz do repo derivada da localizacao deste script (scripts\ e filha da raiz),
+# para funcionar em qualquer clone/pasta. Fallback so quando $PSScriptRoot vem
+# vazio (ex.: script colado/executado sem arquivo).
+if ($PSScriptRoot) {
+    $RepoRoot = Split-Path -Parent $PSScriptRoot
+} else {
+    $RepoRoot = "C:\Users\Danyel Ashford\Documents\OnethyCode-Rust"
+}
 $UiRoot = Join-Path $RepoRoot "ui"
 $UiAppDir = Join-Path $UiRoot "packages\app"
 $UiDistDir = Join-Path $UiAppDir "dist"
@@ -200,6 +207,71 @@ function Get-CrateStamp {
     return "$count`:$maxTicks"
 }
 
+function Install-Shim {
+    # Instala/atualiza o shim onethydev.cmd em %USERPROFILE%\.local\bin
+    # apontando para o scripts\onethydev.ps1 DESTE repo (caminho absoluto
+    # derivado de $PSScriptRoot via $RepoRoot). Assim 'onethydev' funciona de
+    # qualquer pasta e sempre executa a versao atual do repo, sem copia velha.
+    $binDir = Join-Path $env:USERPROFILE ".local\bin"
+    $scriptPath = Join-Path $RepoRoot "scripts\onethydev.ps1"
+    if (-not (Test-Path $scriptPath)) {
+        throw "Script do repo nao encontrado em $scriptPath. Rode '.\scripts\onethydev.ps1 install' de dentro do repo."
+    }
+    if ($scriptPath -ieq (Join-Path $binDir "onethydev.ps1")) {
+        throw "Este script esta rodando de dentro de $binDir (copia antiga). Rode '.\scripts\onethydev.ps1 install' de dentro do repo."
+    }
+    if (-not (Test-Path $binDir)) {
+        New-Item -ItemType Directory -Path $binDir -Force | Out-Null
+        Write-Host "[onethydev] Pasta criada: $binDir" -ForegroundColor Cyan
+    }
+    $shimPath = Join-Path $binDir "onethydev.cmd"
+    $shimContent = "@echo off`r`npowershell -NoProfile -ExecutionPolicy Bypass -File `"$scriptPath`" %*`r`nexit /b %ERRORLEVEL%`r`n"
+    # Se o shim ja aponta para este repo, nao reescreve: alem de idempotente,
+    # evita mexer no .cmd que pode estar executando agora ('onethydev update'),
+    # pois o cmd.exe le o batch por offset e uma reescrita quebraria a leitura.
+    $currentShim = $null
+    if (Test-Path $shimPath) {
+        $currentShim = Get-Content $shimPath -Raw -ErrorAction SilentlyContinue
+    }
+    if ($currentShim -eq $shimContent) {
+        Write-Host "[onethydev] Shim ja esta atualizado: $shimPath -> $scriptPath" -ForegroundColor Green
+    } else {
+        # Remove shim/copia antiga para nao sobrar versao desatualizada no PATH.
+        foreach ($oldName in @("onethydev.cmd", "onethydev.bat", "onethydev.ps1")) {
+            $oldPath = Join-Path $binDir $oldName
+            if (Test-Path $oldPath) {
+                Remove-Item $oldPath -Force
+            }
+        }
+        Set-Content -Path $shimPath -Value $shimContent -Encoding ASCII -NoNewline
+        Write-Host "[onethydev] Shim instalado/atualizado: $shimPath -> $scriptPath" -ForegroundColor Green
+    }
+    # Copias antigas .bat/.ps1 somem mesmo quando o .cmd ja estava certo.
+    foreach ($oldName in @("onethydev.bat", "onethydev.ps1")) {
+        $oldPath = Join-Path $binDir $oldName
+        if (Test-Path $oldPath) {
+            Remove-Item $oldPath -Force
+        }
+    }
+
+    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    $entries = @()
+    if ($userPath) {
+        $entries = @($userPath -split ";" | Where-Object { $_.Trim() })
+    }
+    $alreadyInPath = $entries | Where-Object { $_.Trim().TrimEnd("\") -ieq $binDir.TrimEnd("\") }
+    if (-not $alreadyInPath) {
+        $newUserPath = (@($entries) + $binDir) -join ";"
+        [Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")
+        Write-Host "[onethydev] $binDir adicionado ao PATH do usuario." -ForegroundColor Yellow
+        Write-Host "[onethydev] Feche e reabra o terminal para o comando 'onethydev' funcionar de qualquer pasta." -ForegroundColor Yellow
+    }
+    if ($env:PATH -notlike "*$binDir*") {
+        $env:PATH = "$binDir;$env:PATH"
+    }
+    Write-Host "[onethydev] Pronto. Agora e so rodar 'onethydev' de qualquer pasta (reabra o terminal se for a primeira instalacao)." -ForegroundColor Green
+}
+
 function Show-Help {
     Write-Host ""
     Write-Host "onethydev - Modo desenvolvedor rapido do OnethyCode (100% Rust)" -ForegroundColor Cyan
@@ -214,6 +286,8 @@ function Show-Help {
     Write-Host "  onethydev logs         Acompanha os logs organizados em tempo real (onethycode-dev/logs/onethy.log)"
     Write-Host "  onethydev sync         Compila ui/packages/app e sincroniza dist -> OnethyCode-Rust/web-ui (sem arquivos .map)"
     Write-Host "  onethydev doctor       Executa build incremental + diagnostico do ambiente Rust"
+    Write-Host "  onethydev install      Instala/atualiza o shim onethydev.cmd em %USERPROFILE%\.local\bin (rode uma vez: .\scripts\onethydev.ps1 install)"
+    Write-Host "  onethydev update       Mesmo que install: recria o shim apontando para este repo"
     Write-Host "  onethydev help         Mostra esta ajuda"
     Write-Host ""
     Write-Host "Opcional: passe uma porta como 2o argumento (padrao: 4097), ex: onethydev dev 4098"
@@ -226,6 +300,10 @@ $normalized = $Mode.Trim().ToLowerInvariant()
 switch ($normalized) {
     { $_ -in @("help", "-h", "--help", "/?") } {
         Show-Help
+        exit 0
+    }
+    { $_ -in @("install", "update") } {
+        Install-Shim
         exit 0
     }
     "sync" {

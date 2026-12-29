@@ -523,11 +523,30 @@ impl OnethyEngine {
     }
 
     fn discovery_key(&self, kind: &str, workspace: Option<&Path>) -> String {
+        // Chave normalizada: prewarm (cwd/projeto) e request da UI mandam
+        // o mesmo workspace com grafias diferentes (barra, caixa, final).
         format!(
             "{kind}:{}:{}",
-            workspace.map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+            workspace
+                .map(|p| crate::git::normalize_dir_key(&p.to_string_lossy()))
+                .unwrap_or_default(),
             self.discovery_fingerprint(workspace)
         )
+    }
+
+    /// Diretórios dos projetos recentes (mais atualizados primeiro), pra
+    /// pré-aquecer os caches no workspace que a UI vai abrir — não só no
+    /// cwd do processo do server, que costuma ser outro diretório.
+    pub fn recent_project_dirs(&self, limit: usize) -> Vec<std::path::PathBuf> {
+        self.store
+            .list_projects_v2()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|project| project.time.archived.is_none())
+            .map(|project| std::path::PathBuf::from(project.canonical))
+            .filter(|dir| dir.is_dir())
+            .take(limit)
+            .collect()
     }
 
     pub fn agents_v2_arc(&self, workspace: Option<&Path>) -> Arc<Vec<AgentInfoV2>> {
@@ -620,11 +639,13 @@ impl OnethyEngine {
         (*self.commands_v2_arc(workspace)).clone()
     }
 
-    /// Pré-aquece discovery em background na subida do server: a primeira
-    /// abertura da UI (/api/agent, /api/skill, /api/reference) bate no cache.
+    /// Pré-aquece discovery + vcs em background na subida do server: a
+    /// primeira abertura da UI (/api/agent, /api/skill, /api/command,
+    /// /api/vcs) bate no cache em vez de esperar discovery/git no Windows.
     pub fn prewarm_discovery(self: &Arc<Self>, workspace: std::path::PathBuf) {
         let engine = Arc::clone(self);
         std::thread::spawn(move || {
+            crate::git::prewarm_vcs_info(&workspace);
             let ws = Some(workspace.as_path());
             let _ = engine.agents_v2_arc(ws);
             let _ = engine.skills_v2_arc(ws);

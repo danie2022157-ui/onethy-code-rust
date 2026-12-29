@@ -136,10 +136,36 @@ struct DirQuery {
 }
 
 pub fn build_router(engine: Arc<OnethyEngine>) -> Router {
-    // Pré-aquece agent/skill/command/plugin/mcp em background: primeira
-    // abertura da UI bate no cache em vez de esperar discovery no Windows.
-    if let Ok(cwd) = std::env::current_dir() {
-        engine.prewarm_discovery(cwd);
+    // Pré-aquece vcs/agent/skill/command/plugin/mcp/reference em
+    // background: primeira abertura da UI bate no cache em vez de esperar
+    // discovery/git no Windows. O cwd do server nem sempre é o workspace
+    // que a UI abre, então os projetos recentes entram junto (dedupe por
+    // chave normalizada).
+    {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        if let Ok(cwd) = std::env::current_dir() {
+            dirs.push(cwd);
+        }
+        dirs.extend(engine.recent_project_dirs(4));
+        let mut seen = std::collections::HashSet::new();
+        dirs.retain(|dir| {
+            seen.insert(onethy_core::git::normalize_dir_key(&dir.to_string_lossy()))
+        });
+        for dir in &dirs {
+            engine.prewarm_discovery(dir.clone());
+        }
+        let engine_ref = Arc::clone(&engine);
+        std::thread::spawn(move || {
+            // Depois do discovery (que roda nas próprias threads), o
+            // reference monta a partir dos caches já quentes.
+            for dir in dirs {
+                let _ = v2_routes::build_reference_list(
+                    &engine_ref,
+                    dir.to_string_lossy().to_string(),
+                    None,
+                );
+            }
+        });
     }
     let state = AppState {
         engine,
@@ -276,18 +302,24 @@ async fn log_http_requests(
         return resp;
     }
 
+    // Assets e sondagens automaticas do navegador (ex.: source maps que nao
+    // sao publicados e o probe do Chrome DevTools) geram 404 esperado: ficam
+    // em debug mesmo em 4xx, para nao poluir o log com WARN. Erro 5xx nesses
+    // caminhos continua sendo error, pois indica falha real do servidor.
     let noisy = path.starts_with("/_assets/")
         || path.starts_with("/api/experimental/logs")
         || path.starts_with("/icons/")
+        || path.ends_with(".js.map")
+        || path == "/.well-known/appspecific/com.chrome.devtools.json"
         || path == "/sw.js"
         || path == "/favicon.ico";
 
     if status >= 500 {
         tracing::error!("[http] {} {} -> {} ({:.1}ms)", method, path, status, ms);
-    } else if status >= 400 {
-        tracing::warn!("[http] {} {} -> {} ({:.1}ms)", method, path, status, ms);
     } else if noisy {
         tracing::debug!("[http] {} {} -> {} ({:.1}ms)", method, path, status, ms);
+    } else if status >= 400 {
+        tracing::warn!("[http] {} {} -> {} ({:.1}ms)", method, path, status, ms);
     } else {
         tracing::info!("[http] {} {} -> {} ({:.1}ms)", method, path, status, ms);
     }

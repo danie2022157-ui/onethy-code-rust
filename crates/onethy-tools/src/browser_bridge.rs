@@ -57,6 +57,13 @@ struct BridgeState {
     demonstrate_enabled: bool,
     demonstrate_steps: Vec<Value>,
     last_dialog: Option<Value>,
+    /// Últimas settings conhecidas (leitura/escrita via desktop), pra
+    /// browser_settings de leitura responder sem executor Tauri.
+    settings: Value,
+    /// Última listagem de abas vinda do desktop, pra browser_tabs list
+    /// responder sem executor (meta é o fallback quando nunca listou).
+    known_tabs: Vec<Value>,
+    known_active_tab: Option<Value>,
 }
 
 #[derive(Default)]
@@ -401,15 +408,115 @@ pub async fn stop_recording() -> Value {
 }
 
 
-fn desktop_connected() -> bool {
-    state()
-        .lock()
-        .map(|s| {
-            s.last_heartbeat
-                .map(|t| t.elapsed() < HEARTBEAT_FRESH)
-                .unwrap_or(false)
-        })
+fn desktop_connected_state(s: &BridgeState) -> bool {
+    s.last_heartbeat
+        .map(|t| t.elapsed() < HEARTBEAT_FRESH)
         .unwrap_or(false)
+}
+
+fn desktop_connected() -> bool {
+    state().lock().map(|s| desktop_connected_state(&s)).unwrap_or(false)
+}
+
+const DESKTOP_OFFLINE_HINT: &str = "desktop fechado: abra o OnethyCode desktop e clique em Navegador para dados reais e ações de escrita";
+
+fn default_browser_settings() -> Value {
+    json!({ "group": "Agentes", "agent_cursor": true, "collapse_group": false })
+}
+
+/// Leitura de settings direto da ponte, sem executor Tauri: últimas
+/// conhecidas ou os defaults da UI, sempre com desktop_connected.
+fn settings_from_bridge(s: &BridgeState) -> Value {
+    let connected = desktop_connected_state(s);
+    let mut merged = default_browser_settings();
+    let known = s.settings.as_object().is_some_and(|obj| !obj.is_empty());
+    if let (Some(dst), Some(src)) = (merged.as_object_mut(), s.settings.as_object()) {
+        for (key, value) in src {
+            dst.insert(key.clone(), value.clone());
+        }
+    }
+    let mut out = json!({
+        "settings": merged,
+        "desktop_connected": connected,
+        "source": if known { "bridge_last_known" } else { "bridge_defaults" },
+    });
+    if !connected {
+        out["note"] = json!(format!(
+            "{DESKTOP_OFFLINE_HINT}; valores são {} e podem diferir do desktop",
+            if known { "os últimos conhecidos" } else { "os padrões" }
+        ));
+    }
+    out
+}
+
+/// Listagem de abas direto da ponte, sem executor Tauri: última listagem
+/// do desktop, ou as abas conhecidas pelo meta (título/favicon/URL), ou
+/// lista vazia — sempre com desktop_connected e instrução quando offline.
+fn tabs_from_bridge(s: &BridgeState) -> Value {
+    let connected = desktop_connected_state(s);
+    let (tabs, active, source) = if !s.known_tabs.is_empty() {
+        (
+            s.known_tabs.clone(),
+            s.known_active_tab.clone().unwrap_or(Value::Null),
+            "bridge_last_known",
+        )
+    } else if !s.meta.is_empty() {
+        let mut ids: Vec<u32> = s.meta.keys().copied().collect();
+        ids.sort_unstable();
+        let mut active = Value::Null;
+        let tabs: Vec<Value> = ids
+            .iter()
+            .map(|id| {
+                let meta = &s.meta[id];
+                let url = meta.get("url").and_then(Value::as_str).unwrap_or_default();
+                let is_active = s.ui_open && !url.is_empty() && url == s.ui_url;
+                if is_active {
+                    active = json!(id);
+                }
+                json!({
+                    "id": id,
+                    "url": url,
+                    "title": meta.get("title").cloned().unwrap_or(Value::Null),
+                    "favicon": meta.get("favicon").cloned().unwrap_or(Value::Null),
+                    "active": is_active,
+                })
+            })
+            .collect();
+        (tabs, active, "bridge_meta")
+    } else {
+        (Vec::new(), Value::Null, "bridge_empty")
+    };
+    let mut out = json!({
+        "tabs": tabs,
+        "active": active,
+        "desktop_connected": connected,
+        "browser_open": s.ui_open,
+        "url": s.ui_url,
+        "source": source,
+    });
+    if !connected {
+        out["note"] = json!(format!(
+            "{DESKTOP_OFFLINE_HINT}; lista é a última conhecida da ponte e pode estar desatualizada"
+        ));
+    }
+    out
+}
+
+fn remember_settings(value: &Value) {
+    if let Some(settings) = value.get("settings").filter(|v| v.is_object()) {
+        if let Ok(mut s) = state().lock() {
+            s.settings = settings.clone();
+        }
+    }
+}
+
+fn remember_tabs(value: &Value) {
+    if let Some(tabs) = value.get("tabs").and_then(Value::as_array) {
+        if let Ok(mut s) = state().lock() {
+            s.known_tabs = tabs.clone();
+            s.known_active_tab = value.get("active").cloned();
+        }
+    }
 }
 
 /// Enfileira uma ação estruturada e aguarda a UI desktop executar.
@@ -585,6 +692,63 @@ impl Tool for BrowserTool {
                 return Ok(match screenshot_diff(&workspace, &args).await {
                     Ok(v) => ok_json(v),
                     Err(e) => err_text(e),
+                });
+            }
+            "settings" => {
+                // Leitura responde da ponte sem desktop; escrita exige o
+                // executor Tauri (erro claro do dispatch quando fechado).
+                let writing = args.get("settings").is_some_and(|v| !v.is_null());
+                if !writing && !desktop_connected() {
+                    return Ok(ok_json(
+                        state().lock().map(|s| settings_from_bridge(&s)).unwrap_or_else(|_| {
+                            json!({ "settings": default_browser_settings(), "desktop_connected": false })
+                        }),
+                    ));
+                }
+                return Ok(match dispatch(action, args).await {
+                    Ok(value) => {
+                        remember_settings(&value);
+                        ok_json(value)
+                    }
+                    Err(message) if !writing => ok_json(
+                        state().lock().map(|s| settings_from_bridge(&s)).unwrap_or_else(|_| {
+                            json!({ "settings": default_browser_settings(), "desktop_connected": false, "note": message })
+                        }),
+                    ),
+                    Err(message) => err_text(message),
+                });
+            }
+            "tabs" => {
+                // list responde da ponte sem desktop; new/close/activate
+                // são escrita e exigem o executor Tauri.
+                let act = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("list")
+                    .to_string();
+                if !matches!(act.as_str(), "list" | "new" | "close" | "activate" | "switch") {
+                    return Err(ToolError::InvalidArgs(format!(
+                        "action inválida para tabs: {act} (use list|new|close|activate)"
+                    )));
+                }
+                if act == "list" && !desktop_connected() {
+                    return Ok(ok_json(
+                        state().lock().map(|s| tabs_from_bridge(&s)).unwrap_or_else(|_| {
+                            json!({ "tabs": [], "active": Value::Null, "desktop_connected": false, "note": DESKTOP_OFFLINE_HINT })
+                        }),
+                    ));
+                }
+                return Ok(match dispatch(action, args).await {
+                    Ok(value) => {
+                        remember_tabs(&value);
+                        ok_json(value)
+                    }
+                    Err(message) if act == "list" => ok_json(
+                        state().lock().map(|s| tabs_from_bridge(&s)).unwrap_or_else(|_| {
+                            json!({ "tabs": [], "active": Value::Null, "desktop_connected": false, "note": message })
+                        }),
+                    ),
+                    Err(message) => err_text(message),
                 });
             }
             "handoff" => {
@@ -1008,7 +1172,7 @@ pub fn register_browser_tools(registry: &mut ToolRegistry) {
         },
         BrowserTool {
             name: "browser_tabs",
-            description: "Abas reais do navegador nativo: action=list|new|close|activate; new abre aba e navega para url; close/activate usam tab (id da listagem; sem tab, a ativa).",
+            description: "Abas do navegador nativo: action=list|new|close|activate; list sem desktop responde da ponte (últimas conhecidas/meta ou vazia, com desktop_connected:false); new/close/activate exigem desktop. new abre aba e navega para url; close/activate usam tab (id da listagem; sem tab, a ativa).",
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -1079,7 +1243,7 @@ pub fn register_browser_tools(registry: &mut ToolRegistry) {
         },
         BrowserTool {
             name: "browser_settings",
-            description: "Lê/altera configurações do navegador nativo na UI (grupo de abas, cursor do agente, agrupamento). Sem args lê; settings={...} grava.",
+            description: "Lê/altera configurações do navegador nativo (grupo de abas, cursor do agente, agrupamento). Sem args lê — sem desktop responde da ponte (últimas conhecidas ou padrões, com desktop_connected:false); settings={...} grava e exige desktop.",
             schema: json!({ "type": "object", "properties": { "settings": { "type": "object" } } }),
             requires_approval: true,
         },
@@ -1164,6 +1328,47 @@ mod tests {
         assert!(!out.contains("abcdefghijklmnopqrstuvwxyz"), "{out}");
         assert!(out.contains("page=2"), "{out}");
         assert!(out.contains("[redacted]"), "{out}");
+    }
+
+    #[test]
+    fn settings_and_tabs_read_from_bridge_without_desktop() {
+        // Sem heartbeat = desktop fechado: leitura não pode falhar.
+        let mut s = BridgeState::default();
+        let out = settings_from_bridge(&s);
+        assert_eq!(out["desktop_connected"], false);
+        assert_eq!(out["settings"]["group"], "Agentes");
+        assert_eq!(out["source"], "bridge_defaults");
+        assert!(out["note"].as_str().unwrap().contains("desktop"));
+
+        s.settings = json!({ "group": "Pesquisa", "agent_cursor": false });
+        let out = settings_from_bridge(&s);
+        assert_eq!(out["settings"]["group"], "Pesquisa");
+        assert_eq!(out["settings"]["collapse_group"], false);
+        assert_eq!(out["source"], "bridge_last_known");
+
+        let out = tabs_from_bridge(&s);
+        assert_eq!(out["desktop_connected"], false);
+        assert_eq!(out["tabs"].as_array().unwrap().len(), 0);
+        assert!(out["note"].as_str().unwrap().contains("desktop"));
+
+        // Meta conhecida vira listagem; ativa é a da URL do heartbeat.
+        s.ui_open = true;
+        s.ui_url = "https://example.com".to_string();
+        s.meta.insert(2, json!({ "title": "Exemplo", "favicon": "", "url": "https://example.com" }));
+        s.meta.insert(1, json!({ "title": "Outra", "favicon": "", "url": "https://other.example" }));
+        let out = tabs_from_bridge(&s);
+        assert_eq!(out["source"], "bridge_meta");
+        assert_eq!(out["tabs"][0]["id"], 1);
+        assert_eq!(out["tabs"][1]["active"], true);
+        assert_eq!(out["active"], 2);
+
+        // Última listagem do desktop tem prioridade sobre o meta.
+        s.known_tabs = vec![json!({ "id": 7, "url": "https://a.example", "active": true })];
+        s.known_active_tab = Some(json!(7));
+        let out = tabs_from_bridge(&s);
+        assert_eq!(out["source"], "bridge_last_known");
+        assert_eq!(out["tabs"][0]["id"], 7);
+        assert_eq!(out["active"], 7);
     }
 
     #[test]
