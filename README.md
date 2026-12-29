@@ -138,7 +138,7 @@ No app desktop, o drawer **Navegador** é um WebView nativo do sistema (WebView2
 | `browser_upload` (upload) | ✅ funciona (arquivo do workspace até 5MB via DataTransfer) |
 | `browser_eval` / `browser_execute` (eval/execute) | ✅ funciona (com aprovação) |
 | `browser_back` / `browser_forward` / `browser_reload` | ✅ funciona |
-| `browser_tabs` (tabs) | ⚠️ parcial (uma única aba embutida: list/new/close) |
+| `browser_tabs` (tabs) | ✅ funciona (abas reais: list/new/close/activate) |
 | `browser_status` (status) | ✅ funciona |
 | `browser_handoff` (handoff) | ✅ funciona (abre o drawer para o usuário) |
 | `browser_screenshot` (screenshot) | ❌ limitação da plataforma (Tauri não captura o WebView filho) — erro claro; use o MCP `browse` |
@@ -147,7 +147,9 @@ No app desktop, o drawer **Navegador** é um WebView nativo do sistema (WebView2
 | `browser_network` (network) | ❌ limitação da plataforma (captura de rede exige CDP) — use o MCP `browse` |
 | `browser_recording` (recording) | ❌ limitação da plataforma (gravação exige CDP) — use o MCP `browse` |
 
-Limites honestos: uma aba só; páginas com CSP muito restritiva podem bloquear o retorno do script injetado (a tool dá timeout claro); screenshot/pdf/network/recording só pelo MCP `browse` nas abas reais.
+Recursos do drawer: múltiplas abas (Ctrl+T, ✕ fecha, só a ativa visível), perfil persistente (cookies/logins sobrevivem a fechar/abrir — pasta `browser-profile` no app data: Windows `%APPDATA%\<bundle>\browser-profile`, macOS `~/Library/Application Support/<bundle>/browser-profile`, Linux `~/.local/share/<bundle>/browser-profile`), downloads para a pasta Downloads do usuário com aviso de início/fim na linha de status, buscar na página (Ctrl+F, Enter/Shift+Enter, Esc), zoom por aba (botões +/−, Ctrl+/Ctrl−, Ctrl+scroll; `set_zoom` nativo do Tauri), histórico local com sugestões ao focar a barra de endereço, e barra de endereço sincronizada por eventos de navegação do Tauri (`on_navigation`/`on_page_load`). Fechar o drawer mantém as abas vivas (só esconde os WebViews).
+
+Limites honestos: páginas com CSP muito restritiva podem bloquear o retorno do script injetado (a tool dá timeout claro); screenshot/pdf/network/recording só pelo MCP `browse` nas abas reais.
 
 ### TUI Nativa em Rust (`onethy-tui`)
 - Construída com `ratatui` + `crossterm` seguindo o visual clássico do OnethyCode.

@@ -460,12 +460,13 @@ pub fn register_browser_tools(registry: &mut ToolRegistry) {
         },
         BrowserTool {
             name: "browser_tabs",
-            description: "Abas do navegador nativo (uma única aba embutida): action=list|new|close; new navega para url.",
+            description: "Abas reais do navegador nativo: action=list|new|close|activate; new abre aba e navega para url; close/activate usam tab (id da listagem; sem tab, a ativa).",
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["list", "new", "close"] },
-                    "url": { "type": "string" }
+                    "action": { "type": "string", "enum": ["list", "new", "close", "activate"] },
+                    "url": { "type": "string" },
+                    "tab": { "type": "integer" }
                 }
             }),
             requires_approval: false,

@@ -100,6 +100,7 @@
               <button id="browser-close" class="btn ghost small">Fechar</button>
             </div>
           </div>
+          <div class="browser-tabs" id="browser-tabs" role="tablist" aria-label="Abas"></div>
           <div class="browser-toolbar">
             <button id="browser-back" class="btn ghost small" aria-label="Voltar" title="Voltar">←</button>
             <button id="browser-forward" class="btn ghost small" aria-label="Avançar" title="Avançar">→</button>
@@ -108,7 +109,18 @@
               <span class="browser-lock" aria-hidden="true">🔒</span>
               <input id="browser-url" type="text" placeholder="Digite um endereço — ex.: github.com — e pressione Enter" aria-label="Endereço" spellcheck="false" autocomplete="off" />
               <button id="browser-go" class="btn primary small">Ir</button>
+              <div id="browser-history" class="browser-history hidden"></div>
             </div>
+            <button id="browser-find-btn" class="btn ghost small" aria-label="Buscar na página" title="Buscar na página (Ctrl+F)">🔍</button>
+            <button id="browser-zoom-out" class="btn ghost small" aria-label="Diminuir zoom" title="Zoom −">−</button>
+            <span id="browser-zoom-label" class="browser-zoom-label">100%</span>
+            <button id="browser-zoom-in" class="btn ghost small" aria-label="Aumentar zoom" title="Zoom +">+</button>
+          </div>
+          <div id="browser-find" class="browser-find hidden">
+            <input id="browser-find-input" type="text" placeholder="Buscar na página…" aria-label="Buscar na página" spellcheck="false" />
+            <button id="browser-find-prev" class="btn ghost small" title="Anterior">↑</button>
+            <button id="browser-find-next" class="btn ghost small" title="Próximo">↓</button>
+            <button id="browser-find-close" class="btn ghost small" title="Fechar (Esc)">✕</button>
           </div>
           <div id="browser-stage" class="browser-stage">
             <div id="browser-empty" class="browser-empty">

@@ -65,6 +65,11 @@
     browserGo: document.getElementById("browser-go"),
     browserStage: document.getElementById("browser-stage"),
     browserEmpty: document.getElementById("browser-empty"),
+    browserTabs: document.getElementById("browser-tabs"),
+    browserHistory: document.getElementById("browser-history"),
+    browserFind: document.getElementById("browser-find"),
+    browserFindInput: document.getElementById("browser-find-input"),
+    browserZoomLabel: document.getElementById("browser-zoom-label"),
     modal: document.getElementById("modal"),
     modalTitle: document.getElementById("modal-title"),
     modalBody: document.getElementById("modal-body"),
@@ -285,16 +290,21 @@
     };
   }
 
-  // --- Navegador nativo (WebView filho do Tauri) + status MCP do agente ---
+  // --- Navegador nativo completo: abas (child WebViews Tauri), perfil
+  // persistente, downloads, busca, zoom, histórico + status MCP do agente ---
   const tauriInvoke = () => window.__TAURI__?.core?.invoke ?? null;
-  let nativeBrowserOpen = false;
-  let nativeBrowserUrl = "";
+  let browserTabs = []; // { id, url, title, zoom, open }
+  let activeTabId = null;
+  let nextTabId = 0;
+  const activeTab = () => browserTabs.find((t) => t.id === activeTabId) ?? null;
+  // Compatibilidade com a ponte do agente: aba ativa.
+  const nativeBrowserOpen = () => !!activeTab()?.open;
+  const nativeBrowserUrl = () => activeTab()?.url ?? "";
 
   function normalizeBrowserUrl(raw) {
     const value = String(raw ?? "").trim();
     if (!value) return "";
     if (value === "about:blank" || /^https?:\/\//i.test(value)) return value;
-    // Sem esquema: domínio vira https://; texto com espaço vira busca.
     if (/\s/.test(value) || !value.includes(".")) {
       return `https://www.google.com/search?q=${encodeURIComponent(value)}`;
     }
@@ -306,12 +316,119 @@
     return { x: r.left, y: r.top, width: r.width, height: r.height };
   }
 
+  function tabTitle(tab) {
+    if (tab.title) return tab.title;
+    try { return new URL(tab.url).hostname || "Nova aba"; } catch { return "Nova aba"; }
+  }
+
+  function renderBrowserTabs() {
+    els.browserTabs.innerHTML = "";
+    for (const tab of browserTabs) {
+      const el = document.createElement("button");
+      el.className = "browser-tab" + (tab.id === activeTabId ? " active" : "");
+      el.setAttribute("role", "tab");
+      const title = document.createElement("span");
+      title.className = "tab-title";
+      title.textContent = tabTitle(tab);
+      title.title = tab.url || "";
+      const close = document.createElement("span");
+      close.className = "tab-close";
+      close.textContent = "✕";
+      close.title = "Fechar aba";
+      close.onclick = (e) => { e.stopPropagation(); void closeBrowserTab(tab.id); };
+      el.append(title, close);
+      el.onclick = () => void activateBrowserTab(tab.id);
+      els.browserTabs.appendChild(el);
+    }
+    const plus = document.createElement("button");
+    plus.className = "btn ghost small browser-tab-new";
+    plus.textContent = "+";
+    plus.title = "Nova aba";
+    plus.onclick = () => { newBrowserTab(); els.browserUrl.focus(); };
+    els.browserTabs.appendChild(plus);
+    const tab = activeTab();
+    els.browserZoomLabel.textContent = `${Math.round((tab?.zoom ?? 1) * 100)}%`;
+  }
+
+  function newBrowserTab(url = "") {
+    const tab = { id: nextTabId++, url, title: "", zoom: 1, open: false };
+    browserTabs.push(tab);
+    activeTabId = tab.id;
+    renderBrowserTabs();
+    return tab;
+  }
+
   async function syncNativeBrowserBounds() {
-    if (!nativeBrowserOpen || els.browserDrawer.classList.contains("hidden")) return;
+    const tab = activeTab();
+    if (!tab?.open || els.browserDrawer.classList.contains("hidden")) return;
     const invoke = tauriInvoke();
     if (!invoke) return;
-    try { await invoke("browser_native_bounds", browserStageBounds()); } catch { /* webview fechado */ }
+    try { await invoke("browser_native_bounds", { tab: tab.id, ...browserStageBounds() }); } catch { /* webview fechado */ }
   }
+
+  async function showOnlyActiveTab() {
+    const invoke = tauriInvoke();
+    if (!invoke) return;
+    for (const tab of browserTabs) {
+      if (!tab.open) continue;
+      try { await invoke("browser_native_show", { tab: tab.id, visible: tab.id === activeTabId }); } catch { /* ok */ }
+    }
+    await syncNativeBrowserBounds();
+  }
+
+  async function activateBrowserTab(id) {
+    activeTabId = id;
+    const tab = activeTab();
+    renderBrowserTabs();
+    els.browserUrl.value = tab?.url ?? "";
+    els.browserEmpty.classList.toggle("hidden", !!tab?.open);
+    if (tab?.url && !tab.open) await navigateNativeBrowser(tab.url);
+    else await showOnlyActiveTab();
+  }
+
+  async function closeBrowserTab(id) {
+    const invoke = tauriInvoke();
+    const idx = browserTabs.findIndex((t) => t.id === id);
+    if (idx < 0) return;
+    if (invoke && browserTabs[idx].open) {
+      try { await invoke("browser_native_close", { tab: id }); } catch { /* ja fechado */ }
+    }
+    browserTabs.splice(idx, 1);
+    if (activeTabId === id) {
+      const next = browserTabs[Math.min(idx, browserTabs.length - 1)];
+      if (next) { await activateBrowserTab(next.id); return; }
+      activeTabId = null;
+      newBrowserTab();
+      els.browserUrl.value = "";
+      els.browserEmpty.classList.remove("hidden");
+    }
+    renderBrowserTabs();
+  }
+
+  // Histórico simples local (localStorage da UI).
+  function loadBrowserHistory() {
+    try { return JSON.parse(localStorage.getItem("onethy-browser-history") || "[]"); }
+    catch { return []; }
+  }
+  function pushBrowserHistory(url) {
+    if (!url || url === "about:blank") return;
+    const list = [url, ...loadBrowserHistory().filter((u) => u !== url)].slice(0, 50);
+    try { localStorage.setItem("onethy-browser-history", JSON.stringify(list)); } catch { /* ok */ }
+  }
+  function renderBrowserHistory(filter = "") {
+    const list = loadBrowserHistory()
+      .filter((u) => !filter || u.toLowerCase().includes(filter.toLowerCase())).slice(0, 8);
+    els.browserHistory.innerHTML = "";
+    els.browserHistory.classList.toggle("hidden", list.length === 0);
+    for (const url of list) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = url;
+      btn.onmousedown = (e) => { e.preventDefault(); hideBrowserHistory(); void navigateNativeBrowser(url); };
+      els.browserHistory.appendChild(btn);
+    }
+  }
+  function hideBrowserHistory() { els.browserHistory.classList.add("hidden"); }
 
   async function navigateNativeBrowser(rawUrl) {
     const url = normalizeBrowserUrl(rawUrl);
@@ -322,60 +439,127 @@
         "Navegador nativo só funciona dentro do app desktop (Tauri). No navegador comum, use o OpenCode Browse pelo agente.";
       return;
     }
+    if (!activeTab()) newBrowserTab();
+    const tab = activeTab();
     try {
-      if (nativeBrowserOpen) {
-        const ok = await invoke("browser_native_navigate", { url });
+      if (tab.open) {
+        const ok = await invoke("browser_native_navigate", { tab: tab.id, url });
         if (!ok) throw new Error("webview nao encontrado");
       } else {
-        await invoke("browser_native_open", { url, ...browserStageBounds() });
-        nativeBrowserOpen = true;
+        await invoke("browser_native_open", { tab: tab.id, url, ...browserStageBounds() });
+        tab.open = true;
       }
-      nativeBrowserUrl = url;
-      els.browserUrl.value = url;
-      els.browserEmpty.classList.add("hidden");
-      els.browserBadge.textContent = "Navegador nativo ativo";
-    } catch (err) {
-      // Webview pode ter sido destruido (fechar): recria do zero uma vez.
+    } catch {
+      // Webview pode ter sido destruido: recria do zero uma vez.
       try {
-        await invoke("browser_native_open", { url, ...browserStageBounds() });
-        nativeBrowserOpen = true;
-        nativeBrowserUrl = url;
-        els.browserUrl.value = url;
-        els.browserEmpty.classList.add("hidden");
+        await invoke("browser_native_open", { tab: tab.id, url, ...browserStageBounds() });
+        tab.open = true;
       } catch (err2) {
         els.browserOutput.textContent = `Erro no navegador nativo: ${err2.message || err2}`;
+        return;
       }
     }
+    tab.url = url;
+    tab.title = "";
+    pushBrowserHistory(url);
+    els.browserUrl.value = url;
+    els.browserEmpty.classList.add("hidden");
+    els.browserBadge.textContent = "Navegador nativo ativo";
+    renderBrowserTabs();
+    await showOnlyActiveTab();
   }
 
   async function nativeBrowserEval(script) {
     const invoke = tauriInvoke();
-    if (!invoke || !nativeBrowserOpen) return;
-    try { await invoke("browser_native_eval", { script }); } catch { /* pagina sem historico */ }
+    const tab = activeTab();
+    if (!invoke || !tab?.open) return;
+    try { await invoke("browser_native_eval", { tab: tab.id, script }); } catch { /* pagina sem historico */ }
+  }
+
+  async function setBrowserZoom(delta) {
+    const tab = activeTab();
+    if (!tab) return;
+    tab.zoom = Math.min(3, Math.max(0.25, Math.round(((tab.zoom ?? 1) + delta) * 100) / 100));
+    renderBrowserTabs();
+    const invoke = tauriInvoke();
+    if (invoke && tab.open) {
+      try { await invoke("browser_native_zoom", { tab: tab.id, scale: tab.zoom }); } catch { /* ok */ }
+    }
+  }
+
+  function findInPage(backwards = false) {
+    const q = els.browserFindInput.value;
+    if (!q) return;
+    void nativeBrowserEval(
+      `window.find(${JSON.stringify(q)}, false, ${backwards ? "true" : "false"}, true)`);
+  }
+  function openFindBar() {
+    els.browserFind.classList.remove("hidden");
+    els.browserFindInput.focus();
+    els.browserFindInput.select();
+  }
+  function closeFindBar() { els.browserFind.classList.add("hidden"); }
+
+  // Eventos do Rust: navegação (sincroniza barra/aba/histórico) e downloads.
+  let browserEventsStarted = false;
+  function startBrowserEvents() {
+    const listen = window.__TAURI__?.event?.listen;
+    if (browserEventsStarted || !listen) return;
+    browserEventsStarted = true;
+    void listen("browser-native-event", (event) => {
+      const p = event.payload || {};
+      const tab = browserTabs.find((t) => t.id === p.tab);
+      if (p.type === "navigation" || p.type === "page_load") {
+        if (tab && p.url && p.url !== "about:blank") {
+          tab.url = p.url;
+          pushBrowserHistory(p.url);
+          if (tab.id === activeTabId && document.activeElement !== els.browserUrl) {
+            els.browserUrl.value = p.url;
+          }
+          renderBrowserTabs();
+        }
+      } else if (p.type === "download_started") {
+        els.browserOutput.textContent = `⬇ Baixando para ${p.path}…`;
+      } else if (p.type === "download_finished") {
+        els.browserOutput.textContent = p.success
+          ? `✅ Download concluído: ${p.path}`
+          : `⚠️ Download falhou: ${p.url}`;
+      }
+    }).catch(() => {});
   }
 
   async function openBrowserDrawer() {
     els.browserDrawer.classList.remove("hidden");
+    startBrowserEvents();
+    if (!browserTabs.length) newBrowserTab();
+    renderBrowserTabs();
     await refreshBrowserStatus();
     if (!tauriInvoke()) {
       els.browserOutput.textContent =
         "Você está no navegador comum: o navegador nativo abre só no app desktop. O agente continua usando o OpenCode Browse via MCP.";
       return;
     }
-    // Reabre na ultima pagina; sem pagina ainda, mostra o estado vazio.
-    if (nativeBrowserUrl) {
-      requestAnimationFrame(() => void navigateNativeBrowser(nativeBrowserUrl));
+    const tab = activeTab();
+    if (tab?.url) {
+      requestAnimationFrame(() => void navigateNativeBrowser(tab.url));
     } else {
       els.browserUrl.focus();
     }
   }
 
   async function closeBrowserDrawer() {
+    // Fecha o drawer mas mantém as abas vivas (perfil/estado persistem);
+    // só esconde os WebViews.
     els.browserDrawer.classList.add("hidden");
+    hideBrowserHistory();
+    closeFindBar();
     const invoke = tauriInvoke();
-    if (invoke && nativeBrowserOpen) {
-      try { await invoke("browser_native_close"); } catch { /* ja fechado */ }
-      nativeBrowserOpen = false;
+    if (invoke) {
+      for (const tab of browserTabs) {
+        if (tab.open) {
+          try { await invoke("browser_native_show", { tab: tab.id, visible: false }); } catch { /* ok */ }
+        }
+      }
     }
   }
 
@@ -384,7 +568,7 @@
       const mcps = await api("/api/mcp");
       const list = Array.isArray(mcps) ? mcps : (mcps?.data ?? []);
       const browse = list.find((m) => m.name === "browse");
-      if (!nativeBrowserOpen) {
+      if (!nativeBrowserOpen()) {
         els.browserBadge.textContent = browse ? "Nativo + OpenCode Browse" : "Navegador nativo";
       }
       els.browserOutput.textContent = browse
@@ -554,35 +738,52 @@
       return;
     }
     try {
-      if (cmd.action === "navigate" || (cmd.action === "tabs" && cmd.args?.action === "new")) {
+      if (cmd.action === "navigate") {
         await openBrowserDrawer();
         await navigateNativeBrowser(cmd.args?.url || "about:blank");
         await new Promise((r) => setTimeout(r, 900));
         await completeBrowserCommand(cmd.id, true,
-          { url: nativeBrowserUrl, open: nativeBrowserOpen });
+          { url: nativeBrowserUrl(), open: nativeBrowserOpen(), tab: activeTabId });
         return;
       }
       if (cmd.action === "tabs") {
-        if (cmd.args?.action === "close") await closeBrowserDrawer();
+        await openBrowserDrawer();
+        const act = cmd.args?.action || "list";
+        if (act === "new") {
+          newBrowserTab();
+          await navigateNativeBrowser(cmd.args?.url || "about:blank");
+          await new Promise((r) => setTimeout(r, 900));
+        } else if (act === "close") {
+          const id = cmd.args?.tab ?? activeTabId;
+          if (id != null) await closeBrowserTab(id);
+        } else if (act === "activate" || act === "switch") {
+          const id = cmd.args?.tab;
+          if (id != null && browserTabs.some((t) => t.id === id)) {
+            await activateBrowserTab(id);
+          }
+        }
         await completeBrowserCommand(cmd.id, true, {
-          tabs: nativeBrowserOpen ? [{ id: 0, url: nativeBrowserUrl, active: true }] : [],
-          note: "navegador nativo tem uma única aba embutida",
+          tabs: browserTabs.map((t) => ({
+            id: t.id, url: t.url, title: tabTitle(t), active: t.id === activeTabId,
+          })),
+          active: activeTabId,
         });
         return;
       }
       if (cmd.action === "handoff") {
         await openBrowserDrawer();
         await completeBrowserCommand(cmd.id, true,
-          { handed_off: true, url: nativeBrowserUrl, open: nativeBrowserOpen });
+          { handed_off: true, url: nativeBrowserUrl(), open: nativeBrowserOpen() });
         return;
       }
-      if (!nativeBrowserOpen) {
+      if (!nativeBrowserOpen()) {
         await completeBrowserCommand(cmd.id, false, null,
           "navegador nativo fechado: use browser_navigate primeiro (abre o drawer)");
         return;
       }
       // Demais ações: script estruturado na página posta o resultado sozinho.
       await invoke("browser_native_eval", {
+        tab: activeTabId,
         script: browserPageScript(cmd.id, cmd.action, cmd.args || {}),
       });
     } catch (err) {
@@ -596,7 +797,7 @@
     browserBridgeStarted = true;
     const heartbeat = () => void api("/api/browser-native/heartbeat", {
       method: "POST",
-      body: JSON.stringify({ open: nativeBrowserOpen, url: nativeBrowserUrl }),
+      body: JSON.stringify({ open: nativeBrowserOpen(), url: nativeBrowserUrl() }),
     }).catch(() => {});
     heartbeat();
     setInterval(heartbeat, 3000);
@@ -1082,6 +1283,34 @@
   els.browserUrl.addEventListener("keydown", (e) => {
     if (e.key === "Enter") { e.preventDefault(); void navigateNativeBrowser(els.browserUrl.value); }
   });
+  document.getElementById("browser-find-btn").onclick = () => openFindBar();
+  document.getElementById("browser-find-next").onclick = () => findInPage(false);
+  document.getElementById("browser-find-prev").onclick = () => findInPage(true);
+  document.getElementById("browser-find-close").onclick = () => closeFindBar();
+  els.browserFindInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); findInPage(e.shiftKey); }
+    if (e.key === "Escape") closeFindBar();
+  });
+  document.getElementById("browser-zoom-in").onclick = () => void setBrowserZoom(0.1);
+  document.getElementById("browser-zoom-out").onclick = () => void setBrowserZoom(-0.1);
+  els.browserUrl.addEventListener("focus", () => renderBrowserHistory(els.browserUrl.value));
+  els.browserUrl.addEventListener("input", () => renderBrowserHistory(els.browserUrl.value));
+  els.browserUrl.addEventListener("blur", () => setTimeout(hideBrowserHistory, 150));
+  document.addEventListener("keydown", (e) => {
+    if (els.browserDrawer.classList.contains("hidden")) return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+      e.preventDefault(); openFindBar();
+    } else if ((e.ctrlKey || e.metaKey) && (e.key === "+" || e.key === "=")) {
+      e.preventDefault(); void setBrowserZoom(0.1);
+    } else if ((e.ctrlKey || e.metaKey) && e.key === "-") {
+      e.preventDefault(); void setBrowserZoom(-0.1);
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "t") {
+      e.preventDefault(); newBrowserTab(); els.browserUrl.focus();
+    }
+  });
+  els.browserStage.addEventListener("wheel", (e) => {
+    if (e.ctrlKey) { e.preventDefault(); void setBrowserZoom(e.deltaY < 0 ? 0.1 : -0.1); }
+  }, { passive: false });
   els.browserBack.onclick = () => void nativeBrowserEval("history.back()");
   els.browserForward.onclick = () => void nativeBrowserEval("history.forward()");
   els.browserReload.onclick = () => void nativeBrowserEval("location.reload()");
@@ -1092,11 +1321,11 @@
   window.addEventListener("resize", () => void syncNativeBrowserBounds());
   // WebView nativo fica sempre por cima: esconde enquanto o modal esta aberto.
   els.modal.addEventListener("toggle", () => {
-    if (!nativeBrowserOpen) return;
+    if (!nativeBrowserOpen()) return;
     if (els.modal.open) {
-      void tauriInvoke()?.("browser_native_bounds", { x: -10000, y: -10000, width: 200, height: 150 }).catch(() => {});
+      void tauriInvoke()?.("browser_native_show", { tab: activeTabId, visible: false }).catch(() => {});
     } else {
-      void syncNativeBrowserBounds();
+      void showOnlyActiveTab();
     }
   });
   if (els.diffsToggle) els.diffsToggle.onclick = async () => { await loadDiffs(); };

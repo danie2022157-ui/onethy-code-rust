@@ -363,3 +363,25 @@ dialog {
 .browser-empty-icon { font-size: 34px; }
 .browser-shortcuts { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; justify-content: center; }
 .browser-status-line { font-size: 11.5px; color: var(--muted); white-space: pre-wrap; }
+
+/* Abas, busca, zoom e histórico do navegador nativo */
+.browser-tabs { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.browser-tab { display: inline-flex; align-items: center; gap: 6px; max-width: 220px;
+  padding: 4px 8px; border: 1px solid var(--border, #333); border-radius: 8px 8px 0 0;
+  background: transparent; color: inherit; cursor: pointer; font-size: 12px; }
+.browser-tab.active { background: var(--surface, rgba(127,127,127,.15)); font-weight: 600; }
+.browser-tab .tab-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.browser-tab .tab-close { opacity: .6; padding: 0 2px; }
+.browser-tab .tab-close:hover { opacity: 1; }
+.browser-tab-new { padding: 4px 10px; }
+.browser-find { display: flex; align-items: center; gap: 6px; }
+.browser-find input { flex: 1; }
+.browser-zoom-label { font-size: 11px; min-width: 38px; text-align: center; opacity: .8; }
+.browser-addr { position: relative; }
+.browser-history { position: absolute; top: calc(100% + 4px); left: 0; right: 0; z-index: 50;
+  background: var(--surface, #1c1c22); border: 1px solid var(--border, #333);
+  border-radius: 8px; overflow: hidden; box-shadow: 0 8px 24px rgba(0,0,0,.35); }
+.browser-history button { display: block; width: 100%; text-align: left; padding: 7px 10px;
+  background: transparent; border: 0; color: inherit; cursor: pointer; font-size: 12px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.browser-history button:hover { background: rgba(127,127,127,.18); }

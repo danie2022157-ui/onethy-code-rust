@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 struct DesktopState {
     server_url: String,
@@ -190,6 +190,36 @@ async fn browser_status(state: tauri::State<'_, DesktopState>) -> Result<Value, 
     Ok(state.engine.browse_status())
 }
 
+// --- Navegador nativo completo: abas (child WebViews), perfil persistente,
+// downloads, zoom e eventos de navegação. JS é só a casca da UI. ---
+
+fn browser_tab_label(tab: Option<u32>) -> String {
+    format!("native-browser-{}", tab.unwrap_or(0))
+}
+
+fn browser_profile_dir(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+    // Perfil persistente: cookies/logins sobrevivem a fechar/abrir o app.
+    // Windows: %APPDATA%\<bundle>\browser-profile · macOS: ~/Library/Application
+    // Support/<bundle>/browser-profile · Linux: ~/.local/share/<bundle>/browser-profile
+    let dir = app.path().app_data_dir().ok()?.join("browser-profile");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+fn browser_download_dir(app: &tauri::AppHandle) -> std::path::PathBuf {
+    if let Ok(dir) = app.path().download_dir() {
+        return dir;
+    }
+    app.path()
+        .home_dir()
+        .map(|h| h.join("Downloads"))
+        .unwrap_or_else(|_| std::path::PathBuf::from("."))
+}
+
+fn emit_browser_event(app: &tauri::AppHandle, payload: Value) {
+    let _ = app.emit("browser-native-event", payload);
+}
+
 #[tauri::command]
 fn browser_native_open(
     app: tauri::AppHandle,
@@ -198,6 +228,7 @@ fn browser_native_open(
     y: f64,
     width: f64,
     height: f64,
+    tab: Option<u32>,
 ) -> Result<bool, String> {
     let trimmed = url.trim();
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed == "about:blank") {
@@ -206,7 +237,8 @@ fn browser_native_open(
     let parsed: tauri::Url = trimmed.parse().map_err(|e| format!("URL invalida: {e}"))?;
     let w = width.max(200.0);
     let h = height.max(150.0);
-    if let Some(existing) = app.get_webview("native-browser") {
+    let label = browser_tab_label(tab);
+    if let Some(existing) = app.get_webview(&label) {
         let _ = existing.navigate(parsed);
         let _ = existing.set_position(tauri::LogicalPosition::new(x, y));
         let _ = existing.set_size(tauri::LogicalSize::new(w, h));
@@ -216,10 +248,76 @@ fn browser_native_open(
     let win = app
         .get_window("main")
         .ok_or_else(|| "main window not found".to_string())?;
-    let builder = tauri::webview::WebviewBuilder::new(
-        "native-browser",
+    let tab_id = tab.unwrap_or(0);
+    let nav_app = app.clone();
+    let load_app = app.clone();
+    let dl_app = app.clone();
+    let mut builder = tauri::webview::WebviewBuilder::new(
+        &label,
         tauri::WebviewUrl::External(parsed),
-    );
+    )
+    .on_navigation(move |url| {
+        let allowed = matches!(url.scheme(), "http" | "https" | "about");
+        if allowed {
+            emit_browser_event(
+                &nav_app,
+                json!({ "type": "navigation", "tab": tab_id, "url": url.to_string() }),
+            );
+        }
+        allowed
+    })
+    .on_page_load(move |_webview, payload| {
+        emit_browser_event(
+            &load_app,
+            json!({
+                "type": "page_load",
+                "tab": tab_id,
+                "url": payload.url().to_string(),
+                "event": format!("{:?}", payload.event()),
+            }),
+        );
+    })
+    .on_download(move |_webview, event| {
+        use tauri::webview::DownloadEvent;
+        match event {
+            DownloadEvent::Requested { url, destination } => {
+                let name = destination
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| "download".to_string());
+                let dir = browser_download_dir(&dl_app);
+                let _ = std::fs::create_dir_all(&dir);
+                *destination = dir.join(&name);
+                emit_browser_event(
+                    &dl_app,
+                    json!({
+                        "type": "download_started",
+                        "tab": tab_id,
+                        "url": url.to_string(),
+                        "path": destination.display().to_string(),
+                    }),
+                );
+                true
+            }
+            DownloadEvent::Finished { url, path, success } => {
+                emit_browser_event(
+                    &dl_app,
+                    json!({
+                        "type": "download_finished",
+                        "tab": tab_id,
+                        "url": url.to_string(),
+                        "path": path.map(|p| p.display().to_string()),
+                        "success": success,
+                    }),
+                );
+                true
+            }
+        }
+    });
+    if let Some(profile) = browser_profile_dir(&app) {
+        builder = builder.data_directory(profile);
+    }
     win.add_child(
         builder,
         tauri::LogicalPosition::new(x, y),
@@ -236,8 +334,9 @@ fn browser_native_bounds(
     y: f64,
     width: f64,
     height: f64,
+    tab: Option<u32>,
 ) -> bool {
-    if let Some(view) = app.get_webview("native-browser") {
+    if let Some(view) = app.get_webview(&browser_tab_label(tab)) {
         let _ = view.set_position(tauri::LogicalPosition::new(x, y));
         let _ = view.set_size(tauri::LogicalSize::new(width.max(200.0), height.max(150.0)));
         return true;
@@ -246,13 +345,25 @@ fn browser_native_bounds(
 }
 
 #[tauri::command]
-fn browser_native_navigate(app: tauri::AppHandle, url: String) -> Result<bool, String> {
+fn browser_native_show(app: tauri::AppHandle, tab: Option<u32>, visible: bool) -> bool {
+    if let Some(view) = app.get_webview(&browser_tab_label(tab)) {
+        return if visible { view.show() } else { view.hide() }.is_ok();
+    }
+    false
+}
+
+#[tauri::command]
+fn browser_native_navigate(
+    app: tauri::AppHandle,
+    url: String,
+    tab: Option<u32>,
+) -> Result<bool, String> {
     let trimmed = url.trim();
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed == "about:blank") {
         return Err("URL nao permitida no navegador nativo".to_string());
     }
     let parsed: tauri::Url = trimmed.parse().map_err(|e| format!("URL invalida: {e}"))?;
-    if let Some(view) = app.get_webview("native-browser") {
+    if let Some(view) = app.get_webview(&browser_tab_label(tab)) {
         view.navigate(parsed).map_err(|e| e.to_string())?;
         return Ok(true);
     }
@@ -260,20 +371,39 @@ fn browser_native_navigate(app: tauri::AppHandle, url: String) -> Result<bool, S
 }
 
 #[tauri::command]
-fn browser_native_close(app: tauri::AppHandle) -> bool {
-    if let Some(view) = app.get_webview("native-browser") {
+fn browser_native_close(app: tauri::AppHandle, tab: Option<u32>) -> bool {
+    if let Some(view) = app.get_webview(&browser_tab_label(tab)) {
         return view.close().is_ok();
     }
     false
 }
 
 #[tauri::command]
-fn browser_native_eval(app: tauri::AppHandle, script: String) -> Result<bool, String> {
-    if let Some(view) = app.get_webview("native-browser") {
+fn browser_native_eval(
+    app: tauri::AppHandle,
+    script: String,
+    tab: Option<u32>,
+) -> Result<bool, String> {
+    if let Some(view) = app.get_webview(&browser_tab_label(tab)) {
         view.eval(&script).map_err(|e| e.to_string())?;
         return Ok(true);
     }
     Ok(false)
+}
+
+#[tauri::command]
+fn browser_native_zoom(app: tauri::AppHandle, tab: Option<u32>, scale: f64) -> bool {
+    if let Some(view) = app.get_webview(&browser_tab_label(tab)) {
+        return view.set_zoom(scale.clamp(0.25, 5.0)).is_ok();
+    }
+    false
+}
+
+#[tauri::command]
+fn browser_native_url(app: tauri::AppHandle, tab: Option<u32>) -> Option<String> {
+    app.get_webview(&browser_tab_label(tab))
+        .and_then(|view| view.url().ok())
+        .map(|url| url.to_string())
 }
 
 #[tauri::command]
@@ -474,6 +604,9 @@ fn main() {
             browser_native_navigate,
             browser_native_close,
             browser_native_eval,
+            browser_native_show,
+            browser_native_zoom,
+            browser_native_url,
             open_browser_webview,
             close_browser_webview,
             daemon_service_status,
