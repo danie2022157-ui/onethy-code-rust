@@ -71,6 +71,10 @@ struct HeartbeatBody {
 }
 
 async fn heartbeat(Json(body): Json<HeartbeatBody>) -> Json<Value> {
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!("[browser] browser bridge desktop connected");
+    }
     browser_bridge::heartbeat(body.open, &body.url);
     let mut status = browser_bridge::status();
     status["ok"] = json!(true);
@@ -204,6 +208,9 @@ mod tests {
             "__ONETHY_TAURI_INVOKE__",
             "__TAURI_INTERNALS__",
             "inDesktop",
+            "bridgeDiagnostics",
+            "PANEL_BUILD",
+            "bridge-diag",
         ] {
             assert!(BROWSER_PANEL_UI_HTML.contains(marker), "missing {marker}");
         }

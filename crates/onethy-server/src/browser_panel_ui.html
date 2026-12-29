@@ -149,6 +149,7 @@
     <div class="card">
       <p><strong>Estado da ponte do navegador nativo</strong></p>
       <p id="bridge-status">Consultando /api/browser-native/status…</p>
+      <p id="bridge-diag" style="font-family:monospace;font-size:11px;white-space:pre-wrap;word-break:break-all"></p>
     </div>
   </div>
 
@@ -162,7 +163,7 @@
 // drawer do desktop UI) — sem duplicar a lógica de abas do drawer.
 const $ = (id) => document.getElementById(id);
 const els = { stage: $("stage"), empty: $("empty"), url: $("url"), status: $("status"),
-              fallback: $("fallback"), bridgeStatus: $("bridge-status") };
+              fallback: $("fallback"), bridgeStatus: $("bridge-status"), bridgeDiag: $("bridge-diag") };
 
 // Tauri injeta os scripts de inicialização SÓ no frame principal
 // (for_main_frame_only no tauri 2.13): este painel é um iframe, então
@@ -198,6 +199,22 @@ function inDesktop() {
   });
 }
 const invoke = (cmd, args) => tauri().core.invoke(cmd, args);
+const PANEL_BUILD = "2026-12-29-diag1";
+// Diagnóstico visível no fallback: um print mostra origem, flags da
+// ponte em cada frame e build do painel.
+function bridgeDiagnostics() {
+  const flag = (w, name) => { try { return w && w[name] !== undefined ? "sim" : "não"; } catch { return "cross-origin"; } };
+  const originOf = (w) => { try { return w.location.origin; } catch { return "cross-origin"; } };
+  const lines = [`build: ${PANEL_BUILD}`, `origin: ${location.origin}`,
+    `parent origin: ${originOf(window.parent)}`, `top origin: ${originOf(window.top)}`];
+  for (const [label, w] of [["window", window], ["parent", window.parent], ["top", window.top]]) {
+    lines.push(`${label}: __ONETHY_DESKTOP__=${flag(w, "__ONETHY_DESKTOP__")} isTauri=${flag(w, "isTauri")} ` +
+      `__TAURI__=${flag(w, "__TAURI__")} __TAURI_INTERNALS__=${flag(w, "__TAURI_INTERNALS__")} ` +
+      `__ONETHY_TAURI_INVOKE__=${flag(w, "__ONETHY_TAURI_INVOKE__")}`);
+  }
+  lines.push(`ua: ${navigator.userAgent.slice(0, 120)}`);
+  return lines.join("\n");
+}
 
 let open = false;       // WebView criado
 let currentUrl = "";
@@ -955,6 +972,7 @@ async function startBridgeExecutor() {
 async function showFallback() {
   els.stage.classList.add("hidden");
   els.fallback.style.display = "flex";
+  if (els.bridgeDiag) els.bridgeDiag.textContent = bridgeDiagnostics();
   setStatus("Fora do app desktop — navegador nativo indisponível aqui.");
   try {
     const r = await fetch("/api/browser-native/status");
@@ -969,9 +987,12 @@ async function showFallback() {
   }
 }
 
-if (!inDesktop()) {
-  void showFallback();
-} else {
+let desktopModeStarted = false;
+function startDesktopMode() {
+  if (desktopModeStarted) return;
+  desktopModeStarted = true;
+  els.fallback.style.display = "none";
+  els.stage.classList.remove("hidden");
   void syncPermissionsToRust();
   // Restaura a aba ativa da sessão compartilhada (drawer/painel).
   const sessTab = activeSessionTab();
@@ -984,6 +1005,20 @@ if (!inDesktop()) {
   els.url.focus();
   renderTabs();
   startBridgeExecutor();
+}
+// A ponte pode ser injetada depois do painel carregar (corrida de
+// injeção): re-checa por até 10s antes de desistir pro fallback; se
+// aparecer depois, sai do fallback e inicia o heartbeat.
+if (inDesktop()) {
+  startDesktopMode();
+} else {
+  void showFallback();
+  let tries = 0;
+  const poll = setInterval(() => {
+    if (inDesktop()) { clearInterval(poll); startDesktopMode(); }
+    else if (++tries >= 20) clearInterval(poll);
+    else if (els.bridgeDiag) els.bridgeDiag.textContent = bridgeDiagnostics();
+  }, 500);
 }
 </script>
 </body>

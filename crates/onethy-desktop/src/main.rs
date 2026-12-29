@@ -910,24 +910,37 @@ fn main() {
         let _ = onethy_core::daemon::write_service_record(&addr.ip().to_string(), addr.port());
     }
 
+    // Ponte de invoke pro frame principal mesmo após o redirect pra
+    // origem remota (127.0.0.1), onde window.__TAURI__ pode não
+    // existir. O painel Navegador (iframe mesma origem) lê esta
+    // função do parent. Lazy: __TAURI_INTERNALS__.invoke só existe
+    // depois dos scripts de inicialização do Tauri.
+    const BRIDGE_SCRIPT: &str = "window.__ONETHY_DESKTOP__ = true;\
+         window.__ONETHY_TAURI_INVOKE__ = function (cmd, args) {\
+           var label = window.__TAURI_INTERNALS__.metadata\
+             && window.__TAURI_INTERNALS__.metadata.currentWebview\
+             && window.__TAURI_INTERNALS__.metadata.currentWebview.label;\
+           if (label && label !== 'main') {\
+             return Promise.reject(new Error('invoke indisponivel nesta webview'));\
+           }\
+           return window.__TAURI_INTERNALS__.invoke(cmd, args);\
+         };";
+    let bridge_server_url = server_url.clone();
     tauri::Builder::default()
-        // Ponte de invoke pro frame principal mesmo após o redirect pra
-        // origem remota (127.0.0.1), onde window.__TAURI__ pode não
-        // existir. O painel Navegador (iframe mesma origem) lê esta
-        // função do parent. Lazy: __TAURI_INTERNALS__.invoke só existe
-        // depois dos scripts de inicialização do Tauri.
-        .append_invoke_initialization_script(
-            "window.__ONETHY_DESKTOP__ = true;\
-             window.__ONETHY_TAURI_INVOKE__ = function (cmd, args) {\
-               var label = window.__TAURI_INTERNALS__.metadata\
-                 && window.__TAURI_INTERNALS__.metadata.currentWebview\
-                 && window.__TAURI_INTERNALS__.metadata.currentWebview.label;\
-               if (label && label !== 'main') {\
-                 return Promise.reject(new Error('invoke indisponivel nesta webview'));\
-               }\
-               return window.__TAURI_INTERNALS__.invoke(cmd, args);\
-             };",
-        )
+        .append_invoke_initialization_script(BRIDGE_SCRIPT)
+        // Caminho alternativo: se o init script não for aplicado na
+        // origem remota, injeta a ponte via eval no frame principal
+        // quando a janela main carrega a origem do servidor local.
+        .on_page_load(move |webview, payload| {
+            if webview.label() != "main" {
+                return;
+            }
+            let url = payload.url();
+            let on_server = url.origin().ascii_serialization() == bridge_server_url;
+            if on_server {
+                let _ = webview.eval(BRIDGE_SCRIPT);
+            }
+        })
         .manage(DesktopState {
             server_url,
             engine,
