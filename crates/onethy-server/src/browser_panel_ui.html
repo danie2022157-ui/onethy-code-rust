@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Navegador</title>
+<style>
+  :root{
+    --bg:#111111;--surface:#181818;--surface2:#1f1f21;--line:rgba(255,255,255,.08);
+    --line-strong:rgba(255,255,255,.14);--text:#ececee;--text-sec:#a1a1aa;--text-dim:#71717a;
+    --acc:#38bdf8;--ok:#34d399;--warn:#fbbf24;--err:#f87171;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0;height:100%;width:100%;background:var(--bg);color:var(--text);
+    font:12px/1.45 -apple-system,BlinkMacSystemFont,"Inter","Segoe UI",Roboto,sans-serif;overflow:hidden}
+  .shell{height:100%;display:flex;flex-direction:column}
+  .toolbar{display:flex;align-items:center;gap:5px;padding:8px 10px;background:var(--surface);
+    border-bottom:1px solid var(--line)}
+  .btn{height:26px;min-width:26px;padding:0 7px;border-radius:6px;border:1px solid var(--line-strong);
+    background:var(--surface2);color:var(--text);cursor:pointer;font-size:12px;line-height:1}
+  .btn:hover{border-color:var(--acc)}
+  .btn:disabled{opacity:.45;cursor:default}
+  .addr{flex:1;display:flex;align-items:center;gap:5px;min-width:0;height:26px;padding:0 4px 0 8px;
+    border-radius:13px;border:1px solid var(--line-strong);background:var(--bg)}
+  .addr:focus-within{border-color:var(--acc)}
+  .addr input{flex:1;min-width:0;border:0;outline:0;background:transparent;color:var(--text);font-size:12px}
+  .addr .go{height:20px;border-radius:10px;padding:0 10px}
+  #stage{flex:1;min-height:0;position:relative;background:var(--bg)}
+  .empty{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;
+    gap:8px;padding:20px;text-align:center;color:var(--text-sec)}
+  .empty .icon{font-size:30px}
+  .empty strong{color:var(--text);font-size:13px}
+  .empty p{margin:0;max-width:320px}
+  .shortcuts{display:flex;gap:6px;flex-wrap:wrap;justify-content:center;margin-top:4px}
+  .status{padding:5px 10px;border-top:1px solid var(--line);background:var(--surface);
+    color:var(--text-dim);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .status.err{color:var(--err)}
+  .fallback{flex:1;overflow:auto;padding:16px;display:none;flex-direction:column;gap:10px}
+  .fallback h2{margin:0;font-size:14px}
+  .fallback p{margin:0;color:var(--text-sec)}
+  .fallback code{display:block;padding:8px 10px;border-radius:6px;background:var(--surface2);
+    border:1px solid var(--line);font-family:ui-monospace,Consolas,monospace;font-size:11.5px;
+    white-space:pre-wrap;word-break:break-all;color:var(--text)}
+  .fallback .card{padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--surface)}
+  .hidden{display:none!important}
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="toolbar">
+    <button class="btn" id="back" title="Voltar" aria-label="Voltar">←</button>
+    <button class="btn" id="forward" title="Avançar" aria-label="Avançar">→</button>
+    <button class="btn" id="reload" title="Recarregar" aria-label="Recarregar">↻</button>
+    <div class="addr">
+      <span aria-hidden="true">🔒</span>
+      <input id="url" type="text" placeholder="Digite um endereço — ex.: github.com — e Enter"
+             aria-label="Endereço" spellcheck="false" autocomplete="off" />
+      <button class="btn go" id="go">Ir</button>
+    </div>
+  </div>
+
+  <!-- O WebView nativo (Tauri) é posicionado sobre este stage. -->
+  <div id="stage">
+    <div class="empty" id="empty">
+      <div class="icon">🌐</div>
+      <strong>Navegador nativo</strong>
+      <p>Digite um endereço acima. A página abre aqui dentro, no WebView do
+         sistema, com perfil persistente (logins e cookies salvos).</p>
+      <div class="shortcuts">
+        <button class="btn" data-url="https://github.com">GitHub</button>
+        <button class="btn" data-url="https://www.google.com">Google</button>
+        <button class="btn" data-url="https://opencode.ai">OpenCode</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Fora do desktop Tauri não há WebView nativo: explica e mostra o
+       estado da ponte/MCP em vez de quebrar. -->
+  <div class="fallback" id="fallback">
+    <h2>🌐 Navegador nativo só no app desktop</h2>
+    <p>Este painel usa o WebView nativo do OnethyCode desktop (Tauri).
+       Num navegador comum ele não abre páginas — mas o agente continua
+       navegando nas suas abas reais pelo <strong>OpenCode Browse (MCP
+       <code style="display:inline;padding:0 4px">browse</code>)</strong>.</p>
+    <div class="card">
+      <p><strong>Estado da ponte do navegador nativo</strong></p>
+      <p id="bridge-status">Consultando /api/browser-native/status…</p>
+    </div>
+    <div class="card">
+      <p><strong>Instalar o OpenCode Browse</strong> (tools do agente nas
+         suas abas reais do Chrome/Edge, com seus logins):</p>
+      <code>curl -fsSL https://opencode.ai/browse/install | bash
+browse install</code>
+      <p>Depois instale a extensão do Browse no navegador e reinicie o
+         OnethyCode — o MCP <code style="display:inline;padding:0 4px">browse</code>
+         é injetado automaticamente quando o binário existe.</p>
+    </div>
+  </div>
+
+  <div class="status" id="status">Pronto</div>
+</div>
+
+<script>
+"use strict";
+// Painel Navegador da sidebar da Web UI. Usa a aba única padrão dos
+// comandos Tauri (tab omitido = native-browser-0, a mesma primeira aba do
+// drawer do desktop UI) — sem duplicar a lógica de abas do drawer.
+const $ = (id) => document.getElementById(id);
+const els = { stage: $("stage"), empty: $("empty"), url: $("url"), status: $("status"),
+              fallback: $("fallback"), bridgeStatus: $("bridge-status") };
+
+function tauri() {
+  try { if (window.__TAURI__?.core?.invoke) return window.__TAURI__; } catch { /* ok */ }
+  try { if (window.parent?.__TAURI__?.core?.invoke) return window.parent.__TAURI__; } catch { /* cross-origin */ }
+  return null;
+}
+const invoke = (cmd, args) => tauri().core.invoke(cmd, args);
+
+let open = false;       // WebView criado
+let currentUrl = "";
+let visible = true;     // painel visível na janela pai
+let lastBounds = null;
+
+function setStatus(text, isErr = false) {
+  els.status.textContent = text;
+  els.status.classList.toggle("err", !!isErr);
+}
+
+function normalizeUrl(raw) {
+  const value = String(raw ?? "").trim();
+  if (!value) return "";
+  if (value === "about:blank" || /^https?:\/\//i.test(value)) return value;
+  if (/\s/.test(value) || !value.includes(".")) {
+    return `https://www.google.com/search?q=${encodeURIComponent(value)}`;
+  }
+  return `https://${value}`;
+}
+
+// Coordenadas do stage na janela principal: rect dentro do iframe +
+// offset do próprio iframe na janela pai (mesma origem, frameElement
+// acessível). É onde o child WebView nativo deve ficar.
+function stageBounds() {
+  const r = els.stage.getBoundingClientRect();
+  let ox = 0, oy = 0;
+  try {
+    const fe = window.frameElement;
+    if (fe) { const fr = fe.getBoundingClientRect(); ox = fr.left; oy = fr.top; }
+  } catch { /* sem frameElement: assume origem da janela */ }
+  return { x: ox + r.left, y: oy + r.top, width: r.width, height: r.height };
+}
+
+function panelVisible() {
+  if (document.visibilityState === "hidden") return false;
+  const r = els.stage.getBoundingClientRect();
+  if (r.width < 10 || r.height < 10) return false;
+  try {
+    const fe = window.frameElement;
+    if (fe) {
+      const fr = fe.getBoundingClientRect();
+      if (fr.width < 10 || fr.height < 10) return false;
+      const st = window.parent.getComputedStyle(fe);
+      if (st.display === "none" || st.visibility === "hidden") return false;
+    }
+  } catch { /* assume visível */ }
+  return true;
+}
+
+async function syncBounds(force = false) {
+  if (!open || !tauri()) return;
+  const vis = panelVisible();
+  if (vis !== visible) {
+    visible = vis;
+    try { await invoke("browser_native_show", { visible: vis }); } catch { /* ok */ }
+    if (!vis) return;
+  }
+  if (!visible) return;
+  const b = stageBounds();
+  if (!force && lastBounds &&
+      Math.abs(b.x - lastBounds.x) < 1 && Math.abs(b.y - lastBounds.y) < 1 &&
+      Math.abs(b.width - lastBounds.width) < 1 && Math.abs(b.height - lastBounds.height) < 1) return;
+  lastBounds = b;
+  try { await invoke("browser_native_bounds", b); } catch { /* webview fechado */ }
+}
+
+async function navigate(rawUrl) {
+  const url = normalizeUrl(rawUrl);
+  if (!url) return;
+  if (!tauri()) { setStatus("Navegador nativo só dentro do app desktop (Tauri).", true); return; }
+  try {
+    if (open) {
+      const ok = await invoke("browser_native_navigate", { url });
+      if (!ok) throw new Error("webview nao encontrado");
+    } else {
+      await invoke("browser_native_open", { url, ...stageBounds() });
+      open = true;
+    }
+  } catch {
+    // WebView pode ter sido destruído (painel fechado/reaberto): recria.
+    try {
+      await invoke("browser_native_open", { url, ...stageBounds() });
+      open = true;
+    } catch (err) {
+      setStatus(`Erro no navegador nativo: ${err?.message || err}`, true);
+      return;
+    }
+  }
+  currentUrl = url;
+  els.url.value = url;
+  els.empty.classList.add("hidden");
+  try { localStorage.setItem("onethy-browser-panel-url", url); } catch { /* ok */ }
+  setStatus(`Navegador nativo ativo — ${url}`);
+  await syncBounds(true);
+}
+
+async function evalInPage(script) {
+  if (!open || !tauri()) return;
+  try { await invoke("browser_native_eval", { script }); }
+  catch (err) { setStatus(`Erro: ${err?.message || err}`, true); }
+}
+
+$("go").onclick = () => void navigate(els.url.value);
+els.url.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); void navigate(els.url.value); }
+});
+$("back").onclick = () => void evalInPage("history.back()");
+$("forward").onclick = () => void evalInPage("history.forward()");
+$("reload").onclick = () => void evalInPage("location.reload()");
+document.querySelectorAll("[data-url]").forEach((b) => {
+  b.onclick = () => void navigate(b.dataset.url);
+});
+
+// Bounds acompanham resize do painel/janela; o intervalo cobre troca de
+// aba da sidebar (iframe escondido sem resize) escondendo o WebView.
+new ResizeObserver(() => void syncBounds()).observe(els.stage);
+window.addEventListener("resize", () => void syncBounds());
+setInterval(() => void syncBounds(), 400);
+
+// Fechar o painel desmonta o iframe: fecha o WebView pra não vazar
+// página flutuando sobre a UI. A URL fica salva e reabre ao voltar.
+window.addEventListener("pagehide", () => {
+  if (open && tauri()) { try { void invoke("browser_native_close", {}); } catch { /* ok */ } }
+});
+
+// Eventos do Rust (navegação/downloads) atualizam barra e status.
+try {
+  const listen = tauri()?.event?.listen;
+  if (listen) {
+    void listen("browser-native-event", (ev) => {
+      const p = ev?.payload || {};
+      if ((p.type === "navigation" || p.type === "page_load") && p.url && (p.tab ?? 0) === 0) {
+        currentUrl = p.url;
+        if (document.activeElement !== els.url) els.url.value = p.url;
+        try { localStorage.setItem("onethy-browser-panel-url", p.url); } catch { /* ok */ }
+      } else if (p.type === "download_started") {
+        setStatus(`⬇ Baixando para ${p.path || "Downloads"}…`);
+      } else if (p.type === "download_finished") {
+        setStatus(p.success ? `✅ Download concluído: ${p.path || ""}` : "Download falhou", !p.success);
+      }
+    });
+  }
+} catch { /* sem eventos: barra atualiza na navegação manual */ }
+
+async function showFallback() {
+  els.stage.classList.add("hidden");
+  els.fallback.style.display = "flex";
+  setStatus("Fora do app desktop — navegador nativo indisponível aqui.");
+  try {
+    const r = await fetch("/api/browser-native/status");
+    const s = await r.json();
+    els.bridgeStatus.textContent =
+      `Desktop conectado: ${s.desktop_connected ? "sim" : "não"} · ` +
+      `navegador aberto: ${s.browser_open ? "sim" : "não"}` +
+      (s.url ? ` · URL: ${s.url}` : "") +
+      ` · comandos na fila: ${s.queued ?? 0}`;
+  } catch {
+    els.bridgeStatus.textContent = "Não consegui consultar o estado da ponte.";
+  }
+}
+
+if (!tauri()) {
+  void showFallback();
+} else {
+  // Reabre a última página do painel, se houver.
+  let saved = "";
+  try { saved = localStorage.getItem("onethy-browser-panel-url") || ""; } catch { /* ok */ }
+  if (saved) { els.url.value = saved; void navigate(saved); }
+  els.url.focus();
+}
+</script>
+</body>
+</html>

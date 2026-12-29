@@ -15,8 +15,25 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
 
+/// Painel "Navegador" da sidebar da Web UI (mesma sidebar de Contexto,
+/// Arquivos, Logs): iframe com barra de endereço que posiciona o WebView
+/// nativo do desktop sobre o stage via comandos Tauri. Fora do desktop,
+/// mostra estado da ponte + instruções do OpenCode Browse (MCP).
+const BROWSER_PANEL_UI_HTML: &str = include_str!("browser_panel_ui.html");
+
+async fn browser_panel_ui() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        BROWSER_PANEL_UI_HTML,
+    )
+}
+
 pub fn browser_native_router() -> Router<AppState> {
     Router::new()
+        .route("/api/browser-native/ui", get(browser_panel_ui))
         .route("/api/browser-native/pending", get(pending))
         .route("/api/browser-native/heartbeat", post(heartbeat))
         .route(
@@ -103,4 +120,26 @@ async fn result(Json(body): Json<ResultBody>) -> impl IntoResponse {
     };
     let delivered = browser_bridge::complete(&body.id, outcome);
     (pna_headers(), Json(json!({ "ok": delivered })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BROWSER_PANEL_UI_HTML;
+
+    #[test]
+    fn browser_panel_ui_wires_tauri_commands_and_fallback() {
+        // Painel da sidebar: comandos Tauri do WebView nativo + fallback
+        // fora do desktop consultando o status da ponte.
+        for marker in [
+            "browser_native_open",
+            "browser_native_bounds",
+            "browser_native_navigate",
+            "browser_native_close",
+            "browser_native_show",
+            "/api/browser-native/status",
+            "frameElement",
+        ] {
+            assert!(BROWSER_PANEL_UI_HTML.contains(marker), "missing {marker}");
+        }
+    }
 }

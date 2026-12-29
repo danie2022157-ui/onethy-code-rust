@@ -119,7 +119,7 @@ O AutoMode vive no core (`crates/onethy-core/src/automode.rs`) e é aplicado pel
 - Sem o `browse` instalado, o resto funciona normalmente; o agente ainda tem o navegador nativo embutido abaixo.
 
 ### Navegador nativo embutido (WebView Tauri) — tools do agente
-No app desktop, o drawer **Navegador** é um WebView nativo do sistema (WebView2 no Windows) e o agente controla a mesma aba pelas tools `browser_*` (ponte: fila de comandos no server local, UI desktop executa via Tauri, script estruturado na página devolve o resultado). Requer o app desktop aberto; sem ele, as tools retornam erro claro orientando abrir o desktop. Ações que mexem na página (click/fill/type/press/select/drag/dialog/upload/eval) pedem aprovação no modo interativo.
+Na Web UI, o painel **Navegador** fica na sidebar da sessão (mesma de Contexto/Arquivos/Logs, menu de painéis): um iframe (`/api/browser-native/ui`) com barra de endereço que posiciona o WebView nativo sobre o painel, usando a aba única padrão (sem a lógica de abas do drawer). Fora do desktop, o painel mostra o estado da ponte e as instruções do OpenCode Browse. No app desktop, o drawer **Navegador** também é um WebView nativo do sistema (WebView2 no Windows) e o agente controla a mesma aba pelas tools `browser_*` (ponte: fila de comandos no server local, UI desktop executa via Tauri, script estruturado na página devolve o resultado). Requer o app desktop aberto; sem ele, as tools retornam erro claro orientando abrir o desktop. Ações que mexem na página (click/fill/type/press/select/drag/dialog/upload/eval) pedem aprovação no modo interativo.
 
 | Tool (equivalente OpenCode Browse) | Estado |
 |---|---|
