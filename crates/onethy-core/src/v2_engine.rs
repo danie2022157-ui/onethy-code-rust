@@ -1277,10 +1277,10 @@ impl OnethyEngine {
                 .default_model_ref(&keys, &local)
         });
         // AutoMode lives in the engine so every client (TUI, Web UI,
-        // desktop, API) routes the same way. Subagent sessions never
-        // re-route: they inherit the parent turn's model.
+        // desktop, API) routes the same way, subagents included: each
+        // session routes by its own prompt complexity when enabled.
         let automode = self.config().automode;
-        let model_ref = if automode.enabled && session.parent_id.is_none() {
+        let model_ref = if automode.enabled {
             let prompt = self
                 .store
                 .list_messages_v2(session_id)
@@ -4071,7 +4071,7 @@ impl EngineToolBridge for EngineBridge {
                 .flatten()
                 .and_then(|s| s.parent_id);
         }
-        // Always inherit the exact model selected on the parent turn (never trigger AutoMode or swap models).
+        // Base model inherited from the parent turn; AutoMode may re-route below by prompt complexity.
         let inherited_model = active_model.cloned().or_else(|| {
             parent_session_id
                 .and_then(|pid| self.0.store.get_session_v2(pid).ok().flatten())
@@ -4118,7 +4118,7 @@ impl EngineToolBridge for EngineBridge {
 
         let keys = self.0.saved_keys_map();
         let local = self.0.v2.local_active.read().expect("local").clone();
-        let model_ref = inherited_model.or(child.model).unwrap_or_else(|| {
+        let base_model = inherited_model.or(child.model).unwrap_or_else(|| {
             self.0
                 .v2
                 .catalog
@@ -4126,6 +4126,21 @@ impl EngineToolBridge for EngineBridge {
                 .expect("catalog")
                 .default_model_ref(&keys, &local)
         });
+        // Subagents route too: with AutoMode on, the child's own prompt
+        // complexity picks model+effort; off, it inherits the parent model.
+        let automode = self.0.config().automode;
+        let model_ref = if automode.enabled {
+            crate::automode::route_for_prompt(
+                &self.0.models_v2(None),
+                &base_model,
+                None,
+                true,
+                crate::automode::AutoTier::parse(&automode.tier),
+                prompt,
+            )
+        } else {
+            base_model
+        };
         tracing::info!(
             "[subagent] spawned child={} parent={:?} agent={} model={}/{} variant={:?}",
             child.id,
