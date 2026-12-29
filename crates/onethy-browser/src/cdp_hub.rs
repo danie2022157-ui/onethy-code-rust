@@ -10,6 +10,8 @@ use tokio::sync::{broadcast, mpsc, oneshot, Mutex, RwLock};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
+type PendingCalls = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+
 #[derive(Debug, Clone)]
 pub enum HubEvent {
     ScreencastFrame {
@@ -112,7 +114,7 @@ impl CdpHub {
         let initialized_targets = Arc::new(RwLock::new(HashMap::<String, bool>::new()));
         let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
 
-        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>> =
+        let pending: PendingCalls =
             Arc::new(Mutex::new(HashMap::new()));
 
         let pending_writer = Arc::clone(&pending);

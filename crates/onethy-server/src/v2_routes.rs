@@ -1599,6 +1599,7 @@ fn safe_join_dir(base: &str, rel: &str) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod path_security_tests {
     use super::safe_join_dir;
     use std::fs;

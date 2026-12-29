@@ -771,7 +771,7 @@ mod tests {
             .json()
             .await
             .expect("export json");
-        println!("EXPORTED_JSON={}", exported.to_string());
+        println!("EXPORTED_JSON={exported}");
         println!("EXPORTED_STATUS={}", exported["data"]["session"].is_null());
 
         let imported: Value = client
@@ -783,7 +783,7 @@ mod tests {
             .json()
             .await
             .expect("import json");
-        println!("IMPORTED_JSON={}", imported.to_string());
+        println!("IMPORTED_JSON={imported}");
         let imported_id = imported["data"]["id"].as_str().unwrap_or("");
         assert!(!imported_id.is_empty());
         assert_ne!(imported_id, created.id);

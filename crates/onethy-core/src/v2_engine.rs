@@ -4008,10 +4008,10 @@ impl OnethyEngine {
     }
 }
 
-pub struct EngineBridge(
-    pub Arc<OnethyEngine>,
-    Option<(String, String, Arc<std::sync::Mutex<Option<String>>>)>,
-);
+/// (assistant message id, tool call id, child session slot) for progress events.
+pub type SubagentProgressSlot = (String, String, Arc<std::sync::Mutex<Option<String>>>);
+
+pub struct EngineBridge(pub Arc<OnethyEngine>, Option<SubagentProgressSlot>);
 
 #[async_trait]
 impl EngineToolBridge for EngineBridge {
