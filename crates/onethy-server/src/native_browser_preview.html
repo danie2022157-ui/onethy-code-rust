@@ -3,17 +3,91 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Navegador nativo — prévia experimental</title>
+<title>OnethyCode — Navegador nativo</title>
 <style>
-html,body{height:100%;margin:0;font:13px system-ui;background:#18181b;color:#eee}body{display:flex;flex-direction:column}.bar,.tabs{display:flex;gap:6px;padding:8px;background:#27272a}input{flex:1;min-width:0}button,input{background:#3f3f46;color:inherit;border:1px solid #52525b;border-radius:4px;padding:6px}button{cursor:pointer}.tabs{overflow:auto}.tab.active{border-color:#8ab4f8}.stage{flex:1;min-height:0;overflow:hidden}canvas{display:block;width:100%;height:100%}#status{padding:4px 8px;color:#fbbf24}
+:root{
+  --bg:#111113;--layer-01:#19191d;--layer-02:#232329;--hover:rgba(255,255,255,.06);
+  --pressed:rgba(255,255,255,.10);--border:rgba(255,255,255,.08);--border-strong:rgba(255,255,255,.16);
+  --focus:rgba(255,255,255,.42);--text:#ededef;--text-muted:#9c9ca6;--text-faint:#6c6c76;
+  --icon-muted:#9696a0;--accent:#38bdf8;--accent-bg:rgba(56,189,248,.14);
+  --warn:#fbbf24;--warn-bg:rgba(245,158,11,.12);--warn-border:rgba(245,158,11,.35);
+  --shadow-float:0 12px 32px rgba(0,0,0,.52),0 0 0 .5px rgba(255,255,255,.10);
+  --font:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif;
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--text);font:400 13px/1.38 var(--font);overflow:hidden;-webkit-font-smoothing:antialiased}
+body{display:flex;flex-direction:column}
+button,input{font-family:inherit;color:inherit}
+/* Tab strip */
+.tabs{display:flex;align-items:center;gap:2px;height:34px;padding:4px 8px 0;background:var(--bg);border-bottom:.5px solid var(--border);overflow-x:auto;scrollbar-width:none;flex-shrink:0}
+.tabs::-webkit-scrollbar{display:none}
+.tab{display:inline-flex;align-items:center;height:27px;padding:0 12px;border-radius:7px 7px 0 0;border:.5px solid transparent;border-bottom:none;background:transparent;color:var(--text-muted);font-size:12px;font-weight:440;max-width:210px;min-width:90px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer;transition:background 80ms ease,color 80ms ease}
+.tab:hover{background:var(--hover);color:var(--text)}
+.tab.active{background:var(--layer-01);color:var(--text);border-color:var(--border);box-shadow:inset 0 1.5px 0 var(--accent)}
+/* Toolbar */
+.bar{display:flex;align-items:center;gap:4px;height:46px;padding:0 10px;background:var(--bg);border-bottom:.5px solid var(--border);flex-shrink:0}
+.icon-btn{flex:none;width:30px;height:30px;padding:0;border:none;border-radius:7px;background:transparent;color:var(--icon-muted);font-size:15px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;transition:background 80ms ease,color 80ms ease}
+.icon-btn:hover:not(:disabled){background:var(--hover);color:var(--text)}
+.icon-btn:active:not(:disabled){background:var(--pressed)}
+.icon-btn:disabled{opacity:.32;cursor:default}
+.addr{flex:1;min-width:0;display:flex;align-items:center;gap:7px;height:32px;padding:0 6px 0 12px;border-radius:999px;background:var(--layer-01);border:.5px solid var(--border);transition:border-color 85ms ease,background 85ms ease}
+.addr:hover{background:var(--layer-02)}
+.addr:focus-within{border-color:var(--focus);background:var(--layer-01)}
+.addr .lock{flex:none;color:var(--text-faint);font-size:11px}
+#url{flex:1;min-width:0;border:none;outline:none;background:transparent;font-size:13px;letter-spacing:-.04px}
+#url::placeholder{color:var(--text-faint)}
+#go{flex:none;height:24px;padding:0 13px;border:none;border-radius:999px;background:var(--accent-bg);color:var(--accent);font-size:12px;font-weight:550;cursor:pointer;transition:background 80ms ease}
+#go:hover{background:rgba(56,189,248,.24)}
+.btn{flex:none;height:30px;padding:0 11px;border-radius:7px;border:.5px solid var(--border);background:var(--layer-01);color:var(--text-muted);font-size:12px;font-weight:500;cursor:pointer;transition:background 80ms ease,color 80ms ease}
+.btn:hover{background:var(--layer-02);color:var(--text)}
+/* Find bar */
+.findbar{display:flex;align-items:center;gap:4px;height:40px;padding:0 10px;background:var(--layer-01);border-bottom:.5px solid var(--border);flex-shrink:0}
+.findbar .addr{max-width:340px;height:28px}
+#find{flex:1;min-width:0;border:none;outline:none;background:transparent;font-size:12.5px}
+#find::placeholder{color:var(--text-faint)}
+#find-count{color:var(--text-muted);font-size:11.5px;font-variant-numeric:tabular-nums;min-width:44px;text-align:center}
+/* Status */
+#status{display:flex;align-items:center;gap:7px;padding:5px 12px;background:var(--warn-bg);border-bottom:.5px solid var(--warn-border);color:var(--warn);font-size:11.5px;font-weight:500;flex-shrink:0}
+#status::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--warn);flex:none}
+/* Stage */
+.stage{flex:1;min-height:0;overflow:hidden;background:var(--layer-01)}
+canvas{display:block;width:100%;height:100%;outline:none}
+canvas:focus-visible{box-shadow:inset 0 0 0 1.5px var(--accent)}
+/* Prompt modal */
+#prompt{display:none;position:fixed;inset:0;background:rgba(0,0,0,.62);backdrop-filter:blur(3px);align-items:center;justify-content:center;z-index:10}
+.prompt-card{background:var(--layer-01);border:.5px solid var(--border-strong);border-radius:14px;box-shadow:var(--shadow-float);padding:20px;max-width:430px;width:92%}
+#prompt-text{font-size:13.5px;line-height:1.5;margin-bottom:14px}
+#prompt-inputs input[type="text"],#prompt-inputs input:not([type]){width:100%}
+#prompt-inputs input{height:34px;padding:0 11px;border-radius:8px;border:.5px solid var(--border-strong);background:var(--layer-02);outline:none;font-size:13px}
+#prompt-inputs input:focus{border-color:var(--focus)}
+#prompt-inputs label{display:flex;align-items:center;gap:8px;color:var(--text-muted);font-size:12.5px;cursor:pointer}
+.prompt-actions{display:flex;gap:8px;justify-content:flex-end;margin-top:18px}
+#prompt-deny{height:32px;padding:0 15px;border-radius:8px;border:.5px solid var(--border-strong);background:transparent;color:var(--text-muted);font-size:12.5px;font-weight:500;cursor:pointer}
+#prompt-deny:hover{background:var(--hover);color:var(--text)}
+#prompt-allow{height:32px;padding:0 17px;border:none;border-radius:8px;background:var(--text);color:var(--bg);font-size:12.5px;font-weight:600;cursor:pointer}
+#prompt-allow:hover{opacity:.9}
 </style>
 </head>
 <body>
 <div class="tabs" id="tabs"></div>
-<div class="bar"><button id="back" aria-label="Voltar">←</button><button id="forward" aria-label="Avançar">→</button><button id="reload" aria-label="Recarregar">↻</button><button id="stop" aria-label="Parar carregamento">×</button><button id="new" aria-label="Nova aba">+</button><input id="url" aria-label="Endereço"><button id="go">Ir</button><button id="close">Fechar aba</button></div>
-<div class="bar"><input id="find" aria-label="Buscar na página" placeholder="Buscar na página" maxlength="4096"><button id="find-prev" aria-label="Ocorrência anterior">↑</button><button id="find-next" aria-label="Próxima ocorrência">↓</button><button id="find-close" aria-label="Encerrar busca">×</button><span id="find-count" aria-live="polite"></span></div>
+<div class="bar">
+  <button class="icon-btn" id="back" aria-label="Voltar" title="Voltar">←</button>
+  <button class="icon-btn" id="forward" aria-label="Avançar" title="Avançar">→</button>
+  <button class="icon-btn" id="reload" aria-label="Recarregar" title="Recarregar">↻</button>
+  <button class="icon-btn" id="stop" aria-label="Parar carregamento" title="Parar">×</button>
+  <div class="addr"><span class="lock">🔒</span><input id="url" aria-label="Endereço" placeholder="Digite um endereço e pressione Enter" spellcheck="false"><button id="go">Ir</button></div>
+  <button class="icon-btn" id="new" aria-label="Nova aba" title="Nova aba">+</button>
+  <button class="btn" id="close">Fechar aba</button>
+</div>
+<div class="findbar">
+  <div class="addr"><input id="find" aria-label="Buscar na página" placeholder="Buscar na página" maxlength="4096" spellcheck="false"></div>
+  <span id="find-count" aria-live="polite"></span>
+  <button class="icon-btn" id="find-prev" aria-label="Ocorrência anterior" title="Anterior">↑</button>
+  <button class="icon-btn" id="find-next" aria-label="Próxima ocorrência" title="Próxima">↓</button>
+  <button class="icon-btn" id="find-close" aria-label="Encerrar busca" title="Encerrar busca">×</button>
+</div>
 <div id="status">Prévia experimental: o motor precisa ser iniciado separadamente.</div>
-<div id="prompt" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.6);align-items:center;justify-content:center;z-index:10"><div style="background:#27272a;padding:16px;border-radius:8px;max-width:420px;width:90%"><div id="prompt-text" style="margin-bottom:12px"></div><div id="prompt-inputs"></div><div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px"><button id="prompt-deny">Negar</button><button id="prompt-allow">Permitir</button></div></div></div>
+<div id="prompt"><div class="prompt-card"><div id="prompt-text"></div><div id="prompt-inputs"></div><div class="prompt-actions"><button id="prompt-deny">Negar</button><button id="prompt-allow">Permitir</button></div></div></div>
 <div class="stage" id="stage"><canvas id="screen"></canvas></div>
 <script>
 (() => {
