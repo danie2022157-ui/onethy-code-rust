@@ -81,6 +81,11 @@ async fn run_loop(
         default_model,
     );
 
+    // AutoMode state comes from the persisted config (shared with Web UI).
+    let (fusion_enabled, fusion_tier) = backend.automode().await;
+    state.fusion_enabled = fusion_enabled;
+    state.fusion_tier = fusion_tier;
+
     // Preload catalogs for Home badges, sidebar, and pickers
     state.agents = backend.list_agents().await;
     state.models = backend.list_models().await;
@@ -1454,35 +1459,41 @@ async fn execute_slash_command(
             }
         }
         "/auto" | "/fusion" => {
-            match arg.trim().to_ascii_lowercase().as_str() {
+            let msg = match arg.trim().to_ascii_lowercase().as_str() {
                 "off" | "false" | "disable" | "desativar" => {
                     state.fusion_enabled = false;
-                    state.notify(ToastKind::Info, "AutoMode (Omni Fusion): OFF (Manual)");
+                    "AutoMode (Omni Fusion): OFF (Manual)".to_string()
                 }
                 "on" | "true" | "enable" | "ativar" => {
                     state.fusion_enabled = true;
-                    state.notify(
-                        ToastKind::Info,
-                        format!("AutoMode (Omni Fusion): ON ({})", state.fusion_tier.label()),
-                    );
+                    format!("AutoMode (Omni Fusion): ON ({})", state.fusion_tier.label())
                 }
                 _ => {
                     if !state.fusion_enabled {
                         state.fusion_enabled = true;
                         state.fusion_tier = AutoTier::Auto;
-                        state.notify(ToastKind::Info, "AutoMode (Omni Fusion): ON (Auto)");
+                        "AutoMode (Omni Fusion): ON (Auto)".to_string()
                     } else if state.fusion_tier == AutoTier::Intelligence {
                         state.fusion_enabled = false;
                         state.fusion_tier = AutoTier::Auto;
-                        state.notify(ToastKind::Info, "AutoMode (Omni Fusion): OFF (Manual)");
+                        "AutoMode (Omni Fusion): OFF (Manual)".to_string()
                     } else {
                         state.fusion_tier = state.fusion_tier.next();
-                        state.notify(
-                            ToastKind::Info,
-                            format!("AutoMode (Omni Fusion): {}", state.fusion_tier.label()),
-                        );
+                        format!("AutoMode (Omni Fusion): {}", state.fusion_tier.label())
                     }
                 }
+            };
+            // Persist to the shared config so the engine (and every other
+            // client) routes the same way; local toggle stands either way.
+            match backend
+                .set_automode(state.fusion_enabled, state.fusion_tier)
+                .await
+            {
+                Ok(()) => state.notify(ToastKind::Info, msg),
+                Err(e) => state.notify(
+                    ToastKind::Error,
+                    format!("{msg} — falha ao persistir na config: {e}"),
+                ),
             }
         }
         "/autopilot" => {

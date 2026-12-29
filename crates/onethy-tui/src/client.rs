@@ -1,5 +1,6 @@
 use anyhow::{anyhow, Result};
 use futures_util::StreamExt;
+use onethy_core::automode::AutoTier;
 use onethy_core::OnethyEngine;
 use onethy_protocol::v2::{
     AgentInfoV2, CommandInfoV2, CreateSessionRequestV2, EventEnvelopeV2, FileDiffInfoV2,
@@ -356,6 +357,60 @@ impl TuiBackend {
                     return Err(anyhow!("config patch returned {}", resp.status()));
                 }
                 Ok(())
+            }
+        }
+    }
+
+    /// Persist AutoMode (Omni Fusion) to the shared config, same path the
+    /// Web UI uses, so the engine routes identically for every client.
+    pub async fn set_automode(&self, enabled: bool, tier: AutoTier) -> Result<()> {
+        let payload = json!({ "automode": { "enabled": enabled, "tier": tier.as_str() } });
+        match self {
+            Self::Local(engine) => {
+                engine.patch_config_v2(&payload)?;
+                Ok(())
+            }
+            Self::Remote(remote) => {
+                let resp = remote
+                    .http
+                    .patch(remote.url("/api/experimental/config"))
+                    .json(&payload)
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    return Err(anyhow!("config patch returned {}", resp.status()));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Current persisted AutoMode state, for boot-time initialization.
+    /// Remote reads the existing GET /api/config entries
+    /// (info.experimental.automode); any failure falls back to OFF/Auto.
+    pub async fn automode(&self) -> (bool, AutoTier) {
+        match self {
+            Self::Local(engine) => {
+                let cfg = engine.config().automode;
+                (cfg.enabled, AutoTier::parse(&cfg.tier))
+            }
+            Self::Remote(remote) => {
+                let parsed = async {
+                    let resp = remote.http.get(remote.url("/api/config")).send().await.ok()?;
+                    if !resp.status().is_success() {
+                        return None;
+                    }
+                    let v = resp.json::<Value>().await.ok()?;
+                    let am = v
+                        .as_array()?
+                        .iter()
+                        .find_map(|e| e.pointer("/info/experimental/automode"))?;
+                    let enabled = am.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+                    let tier = am.get("tier").and_then(Value::as_str).unwrap_or("auto");
+                    Some((enabled, AutoTier::parse(tier)))
+                }
+                .await;
+                parsed.unwrap_or((false, AutoTier::Auto))
             }
         }
     }

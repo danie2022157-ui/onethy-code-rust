@@ -6506,6 +6506,15 @@ mod tests {
         assert_eq!(entries[0]["info"]["experimental"]["permissionMode"], "interactive");
         assert_eq!(entries[0]["info"]["shell"], "pwsh.exe");
         assert_eq!(entries[1]["type"], "directory");
+        // AutoMode roundtrip: patch -> config() -> entries (TUI/Web UI path).
+        engine
+            .patch_config_v2(&json!({ "automode": { "enabled": true, "tier": "balanced" } }))
+            .unwrap();
+        assert!(engine.config().automode.enabled);
+        assert_eq!(engine.config().automode.tier, "balanced");
+        let entries = engine.config_entries_v2(None);
+        assert_eq!(entries[0]["info"]["experimental"]["automode"]["enabled"], true);
+        assert_eq!(entries[0]["info"]["experimental"]["automode"]["tier"], "balanced");
 
         let _ = fs::remove_dir_all(root);
     }
