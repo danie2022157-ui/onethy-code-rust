@@ -1,5 +1,7 @@
-//! Rotas da ponte do navegador nativo: a UI desktop faz long-poll de
-//! comandos do agente, executa no WebView Tauri e devolve resultados.
+//! Rotas da ponte do navegador nativo: o executor no processo desktop
+//! Rust faz heartbeat + long-poll de comandos (agente e painel), executa
+//! direto nos WebViews filhos e devolve resultados. O painel não precisa
+//! de global Tauri: ações do usuário entram por POST .../command.
 //! O script injetado na página posta o resultado direto aqui (origem
 //! externa), por isso a rota de resultado responde CORS + Private Network
 //! Access para o fetch de uma página https para 127.0.0.1 passar no Chromium.
@@ -44,6 +46,7 @@ pub fn browser_native_router() -> Router<AppState> {
         .route("/api/browser-native/meta", post(meta).options(result_preflight))
         .route("/api/browser-native/telemetry", post(telemetry).options(result_preflight))
         .route("/api/browser-native/cancel", post(cancel))
+        .route("/api/browser-native/command", post(command))
 }
 
 async fn pending(State(_state): State<AppState>) -> Json<Value> {
@@ -53,7 +56,7 @@ async fn pending(State(_state): State<AppState>) -> Json<Value> {
         if !commands.is_empty() {
             let list: Vec<Value> = commands
                 .into_iter()
-                .map(|c| json!({ "id": c.id, "action": c.action, "args": c.args }))
+                .map(|c| json!({ "id": c.id, "action": c.action, "args": c.args, "origin": c.origin }))
                 .collect();
             return Json(json!({ "commands": list }));
         }
@@ -68,6 +71,15 @@ struct HeartbeatBody {
     open: bool,
     #[serde(default)]
     url: String,
+    /// "desktop-rust" quando quem bate é o executor do processo desktop.
+    #[serde(default)]
+    executor: String,
+    #[serde(default)]
+    tabs: Vec<Value>,
+    #[serde(default)]
+    active_tab: Option<Value>,
+    #[serde(default)]
+    browser_event: Option<Value>,
 }
 
 async fn heartbeat(Json(body): Json<HeartbeatBody>) -> Json<Value> {
@@ -75,7 +87,17 @@ async fn heartbeat(Json(body): Json<HeartbeatBody>) -> Json<Value> {
     if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         tracing::info!("[browser] browser bridge desktop connected");
     }
-    browser_bridge::heartbeat(body.open, &body.url);
+    if body.executor == "desktop-rust" {
+        browser_bridge::heartbeat_executor(
+            body.open,
+            &body.url,
+            body.tabs,
+            body.active_tab,
+            body.browser_event,
+        );
+    } else {
+        browser_bridge::heartbeat(body.open, &body.url);
+    }
     let mut status = browser_bridge::status();
     status["ok"] = json!(true);
     Json(status)
@@ -125,6 +147,34 @@ struct CancelBody {
 async fn cancel(Json(body): Json<CancelBody>) -> Json<Value> {
     let reason = if body.reason.is_empty() { "usuário retomou a aba" } else { &body.reason };
     Json(json!({ "ok": browser_bridge::cancel_active(reason), "status": browser_bridge::status() }))
+}
+
+#[derive(Deserialize)]
+struct CommandBody {
+    action: String,
+    #[serde(default)]
+    args: Value,
+    /// true = espera o desktop executar e devolve o resultado;
+    /// false = só enfileira (bounds/show/permissões).
+    #[serde(default)]
+    wait: bool,
+}
+
+/// Ação do usuário no painel pela mesma fila/claim das tools, com
+/// allowlist na ponte (nada de eval arbitrário vindo do painel).
+async fn command(Json(body): Json<CommandBody>) -> Json<Value> {
+    let args = match browser_bridge::validate_user_command(&body.action, &body.args) {
+        Ok(args) => args,
+        Err(message) => return Json(json!({ "ok": false, "error": message })),
+    };
+    if browser_bridge::is_ui_action(&body.action) || !body.wait {
+        let queued = browser_bridge::enqueue_ui(&body.action, args);
+        return Json(json!({ "ok": queued, "queued": queued }));
+    }
+    match browser_bridge::dispatch_user(&body.action, args).await {
+        Ok(output) => Json(json!({ "ok": true, "output": output, "status": browser_bridge::status() })),
+        Err(message) => Json(json!({ "ok": false, "error": message, "status": browser_bridge::status() })),
+    }
 }
 
 async fn status() -> Json<Value> {
@@ -182,37 +232,36 @@ mod tests {
     use super::BROWSER_PANEL_UI_HTML;
 
     #[test]
-    fn browser_panel_ui_wires_tauri_commands_and_fallback() {
-        // Painel da sidebar: comandos Tauri do WebView nativo + fallback
-        // fora do desktop consultando o status da ponte.
+    fn browser_panel_ui_wires_bridge_command_and_fallback() {
+        // Painel da sidebar sem global Tauri: estado e ações do usuário
+        // pela ponte HTTP; executor é o processo desktop Rust.
         for marker in [
-            "browser_native_open",
-            "browser_native_bounds",
-            "browser_native_navigate",
-            "browser_native_close",
-            "browser_native_show",
             "/api/browser-native/status",
-            "frameElement",
-            // Executor da ponte no painel + recursos compartilhados.
-            "/api/browser-native/pending",
-            "/api/browser-native/heartbeat",
-            "browser_native_screenshot",
-            "browser_native_set_permissions",
-            "onethy-browser-session",
-            "onethy-browser-bookmarks",
-            "browser_native_pdf",
+            "/api/browser-native/command",
+            "/api/browser-native/cancel",
+            "desktop_connected",
+            "ui_bounds",
+            "ui_hide_all",
+            "set_permissions",
             "handoff-continue",
             "agent-badge",
             "browser-group-chip",
-            "/api/browser-native/cancel",
-            "__ONETHY_TAURI_INVOKE__",
-            "__TAURI_INTERNALS__",
-            "inDesktop",
             "bridgeDiagnostics",
             "PANEL_BUILD",
             "bridge-diag",
+            "frameElement",
         ] {
             assert!(BROWSER_PANEL_UI_HTML.contains(marker), "missing {marker}");
+        }
+        // O painel não pode voltar a depender de invoke/global Tauri
+        // nem executar a fila do agente (claim é do executor Rust).
+        for forbidden in [
+            "browser_native_open",
+            "browser_native_eval",
+            "/api/browser-native/pending",
+            "runBridgeCommand",
+        ] {
+            assert!(!BROWSER_PANEL_UI_HTML.contains(forbidden), "forbidden {forbidden}");
         }
     }
 }

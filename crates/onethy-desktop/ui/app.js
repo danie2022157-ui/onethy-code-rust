@@ -1290,6 +1290,17 @@
   let browserBridgeStarted = false;
   async function startBrowserBridge() {
     if (browserBridgeStarted || !tauriInvoke()) return;
+    // Executor oficial é o processo desktop Rust: se ele está vivo,
+    // o drawer não disputa claim da fila nem sobrescreve heartbeat.
+    try {
+      const status = await api("/api/browser-native/status");
+      if (status?.executor === "desktop-rust" && status?.desktop_connected) {
+        renderBrowserAgentStatus(status);
+        setInterval(() => void api("/api/browser-native/status")
+          .then(renderBrowserAgentStatus).catch(() => {}), 1000);
+        return;
+      }
+    } catch { /* sem status: segue o caminho legado */ }
     browserBridgeStarted = true;
     const heartbeat = () => void api("/api/browser-native/heartbeat", {
       method: "POST",

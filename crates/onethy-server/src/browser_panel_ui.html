@@ -158,19 +158,13 @@
 
 <script>
 "use strict";
-// Painel Navegador da sidebar da Web UI. Usa a aba única padrão dos
-// comandos Tauri (tab omitido = native-browser-0, a mesma primeira aba do
-// drawer do desktop UI) — sem duplicar a lógica de abas do drawer.
+// Painel Navegador da sidebar da Web UI. Executor é o processo desktop
+// Rust (heartbeat + fila da ponte); este painel só mostra estado e manda
+// ações do usuário pela mesma fila — nenhum global Tauri necessário.
 const $ = (id) => document.getElementById(id);
 const els = { stage: $("stage"), empty: $("empty"), url: $("url"), status: $("status"),
               fallback: $("fallback"), bridgeStatus: $("bridge-status"), bridgeDiag: $("bridge-diag") };
 
-// Tauri injeta os scripts de inicialização SÓ no frame principal
-// (for_main_frame_only no tauri 2.13): este painel é um iframe, então
-// __TAURI__/__TAURI_INTERNALS__ vivem no parent (mesma origem). A janela
-// main redireciona pra origem remota 127.0.0.1, onde o global pode não
-// existir — por isso aceitamos também __TAURI_INTERNALS__.invoke e a
-// ponte __ONETHY_TAURI_INVOKE__ exposta pelo Builder do desktop.
 function tauriWindows() {
   const wins = [];
   for (const w of [window, window.parent, window.top]) {
@@ -178,28 +172,20 @@ function tauriWindows() {
   }
   return wins;
 }
-function tauri() {
-  for (const w of tauriWindows()) {
-    try {
-      const invokeFn = w.__ONETHY_TAURI_INVOKE__
-        || w.__TAURI__?.core?.invoke
-        || w.__TAURI_INTERNALS__?.invoke;
-      if (typeof invokeFn === "function") {
-        return { core: { invoke: (cmd, args) => invokeFn(cmd, args) },
-                 event: w.__TAURI__?.event };
-      }
-    } catch { /* cross-origin */ }
-  }
-  return null;
-}
-function inDesktop() {
-  if (tauri()) return true;
-  return tauriWindows().some((w) => {
-    try { return !!(w.__ONETHY_DESKTOP__ || w.isTauri); } catch { return false; }
+// Sem global Tauri: o executor vive no processo desktop Rust e o
+// painel fala só HTTP com a ponte (status + command). Diagnóstico
+// abaixo continua mostrando as flags, só pra leitura.
+async function bridgeCommand(action, args = {}, wait = true) {
+  const r = await fetch("/api/browser-native/command", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ action, args, wait }),
   });
+  return r.json();
 }
-const invoke = (cmd, args) => tauri().core.invoke(cmd, args);
-const PANEL_BUILD = "2026-12-29-diag1";
+let desktopConnected = false;
+let tabsCache = [];
+let lastEventSeq = 0;
+const PANEL_BUILD = "2026-12-29-rust-executor";
 // Diagnóstico visível no fallback: um print mostra origem, flags da
 // ponte em cada frame e build do painel.
 function bridgeDiagnostics() {
@@ -276,9 +262,8 @@ function loadAllowedPermissions() {
   try { return JSON.parse(localStorage.getItem(PERMISSIONS_KEY) || "{}"); } catch { return {}; }
 }
 async function syncPermissionsToRust() {
-  if (!tauri()) return;
-  try { await invoke("browser_native_set_permissions", { allowed: loadAllowedPermissions() }); }
-  catch { /* build antigo */ }
+  try { await bridgeCommand("set_permissions", { allowed: loadAllowedPermissions() }, false); }
+  catch { /* desktop fechado: sincroniza quando conectar */ }
 }
 let groupCollapsed = false;
 let agentStatus = null;
@@ -290,7 +275,9 @@ function browserSettings() {
 function renderTabs() {
   const box = $("tabs"); if (!box) return;
   const sess = loadSession() || { tabs: [], activeId: tabId };
-  const tabs = sess.tabs?.length ? sess.tabs : [{ id: tabId, url: currentUrl, title: currentTitle, favicon: currentFavicon, owner: "user" }];
+  const tabs = tabsCache.length ? tabsCache
+    : sess.tabs?.length ? sess.tabs
+    : [{ id: tabId, url: currentUrl, title: currentTitle, favicon: currentFavicon, owner: "user" }];
   const agentTabs = tabs.filter((t) => t.owner === "agent");
   $("group-count").textContent = String(agentTabs.length);
   box.innerHTML = "";
@@ -314,45 +301,44 @@ function renderTabs() {
   add.className = "btn tab-new"; add.textContent = "+"; add.title = "Nova aba";
   add.onclick = () => void newTab("about:blank", "user");
   box.appendChild(add);
-  void syncBounds(true);
 }
-async function newTab(url, owner = "agent", group = "Agentes") {
-  const sess = loadSession() || { tabs: [], activeId: tabId, nextId: tabId + 1 };
-  tabId = sess.nextId ?? (Math.max(0, ...sess.tabs.map((t) => t.id + 1)));
-  sess.tabs.push({ id: tabId, url: "", title: "", favicon: "", zoom: 1, owner, group });
-  sess.activeId = tabId; sess.nextId = tabId + 1;
-  try { localStorage.setItem(SESSION_KEY, JSON.stringify(sess)); } catch { /* ok */ }
-  open = false;
-  await navigate(url, { owner, group });
-  renderTabs();
+function applyTabsOutput(output) {
+  if (!output) return;
+  if (Array.isArray(output.tabs)) tabsCache = output.tabs;
+  if (output.active != null) tabId = output.active;
+  const active = tabsCache.find((t) => t.id === tabId);
+  if (active) {
+    open = !!active.url && active.url !== "about:blank";
+    currentUrl = active.url || "";
+    currentTitle = active.title || "";
+    currentFavicon = active.favicon || "";
+    if (document.activeElement !== els.url) els.url.value = currentUrl;
+    els.empty.classList.toggle("hidden", open);
+    saveSessionUrl(currentUrl);
+  }
+  updateStar(); renderTabs(); void syncBounds(true);
+}
+async function newTab(url, owner = "user", group = "Você") {
+  const data = await bridgeCommand("tabs", { action: "new", url: normalizeUrl(url) || "about:blank", owner, group });
+  if (!data.ok) { setStatus(data.error || "Não consegui abrir a aba.", true); return; }
+  applyTabsOutput(data.output);
 }
 async function activateTab(id) {
-  const sess = loadSession(); const tab = sess?.tabs?.find((t) => t.id === id);
-  if (!tab || id === tabId) { renderTabs(); return; }
-  try { await invoke("browser_native_show", { tab: tabId, visible: false }); } catch { /* ok */ }
-  tabId = id; open = false;
-  if (tab.url) await navigate(tab.url, { owner: tab.owner, group: tab.group });
-  else { currentUrl = ""; els.url.value = ""; els.empty.classList.remove("hidden"); }
-  renderTabs();
+  if (id === tabId) { renderTabs(); return; }
+  const data = await bridgeCommand("tabs", { action: "activate", tab: id });
+  if (!data.ok) { setStatus(data.error || "Não consegui trocar de aba.", true); return; }
+  applyTabsOutput(data.output);
 }
 async function closeTab(id) {
-  try { await invoke("browser_native_close", { tab: id }); } catch { /* ok */ }
-  const sess = loadSession() || { tabs: [], activeId: tabId, nextId: tabId + 1 };
-  sess.tabs = sess.tabs.filter((t) => t.id !== id);
-  try { localStorage.setItem(SESSION_KEY, JSON.stringify(sess)); } catch { /* ok */ }
-  if (id === tabId) {
-    const next = sess.tabs[sess.tabs.length - 1];
-    tabId = next?.id ?? 0; open = false;
-    if (next?.url) await navigate(next.url, { owner: next.owner, group: next.group });
-    else { currentUrl = ""; els.url.value = ""; els.empty.classList.remove("hidden"); }
-  }
-  renderTabs();
+  const data = await bridgeCommand("tabs", { action: "close", tab: id });
+  if (!data.ok) { setStatus(data.error || "Não consegui fechar a aba.", true); return; }
+  applyTabsOutput(data.output);
 }
 function renderAgentStatus(status) {
   if (!status) return;
   agentStatus = status;
   const badge = $("agent-badge"); const state = $("agent-state");
-  const label = status.badge || "OFF";
+  const label = status.desktop_connected && status.badge === "OFF" ? "ON" : (status.badge || "OFF");
   badge.textContent = label;
   badge.className = "agent-badge" + (label === "RUN" ? " run" : label === "WAIT" ? " wait" : label === "ON" ? " on" : "");
   const action = status.active_action ? ` · ${status.active_action}` : "";
@@ -414,17 +400,7 @@ function showPermissionBanner(p) {
   box.append(text, allow, dismiss);
   box.classList.remove("hidden");
 }
-function reportPageMeta() {
-  if (!open || !tauri()) return;
-  const script = `(() => { const link = document.querySelector('link[rel~="icon"]');
-    const favicon = link ? new URL(link.getAttribute("href"), location.href).href
-      : new URL("/favicon.ico", location.href).href;
-    fetch(location.origin + "/api/browser-native/meta", {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ tab: ${"${tabId}"}, title: document.title, favicon, url: location.href }),
-    }).catch(() => {}); })();`.replace("${tabId}", String(tabId));
-  void invoke("browser_native_eval", { tab: tabId, script }).catch(() => {});
-}
+function reportPageMeta() { /* meta vem do executor Rust (title/favicon) */ }
 let visible = true;     // painel visível na janela pai
 let lastBounds = null;
 
@@ -473,66 +449,41 @@ function panelVisible() {
 }
 
 async function syncBounds(force = false) {
-  if (!open || !tauri()) return;
+  if (!desktopConnected) return;
   const vis = panelVisible();
-  if (vis !== visible) {
-    visible = vis;
-    try { await invoke("browser_native_show", { tab: tabId, visible: vis }); } catch { /* ok */ }
-    if (!vis) return;
-  }
-  if (!visible) return;
   const b = stageBounds();
-  if (!force && lastBounds &&
+  if (!force && vis === visible && lastBounds &&
       Math.abs(b.x - lastBounds.x) < 1 && Math.abs(b.y - lastBounds.y) < 1 &&
       Math.abs(b.width - lastBounds.width) < 1 && Math.abs(b.height - lastBounds.height) < 1) return;
+  visible = vis;
   lastBounds = b;
-  try { await invoke("browser_native_bounds", { tab: tabId, ...b }); } catch { /* webview fechado */ }
+  try {
+    await bridgeCommand("ui_bounds", { tab: tabId, ...b, visible: vis && open }, false);
+  } catch { /* desktop fechado */ }
 }
-
 async function navigate(rawUrl, opts = {}) {
   const url = normalizeUrl(rawUrl);
   if (!url) return;
-  if (!tauri()) { setStatus("Navegador nativo só dentro do app desktop (Tauri).", true); return; }
-  try {
-    if (open) {
-      const ok = await invoke("browser_native_navigate", { tab: tabId, url });
-      if (!ok) throw new Error("webview nao encontrado");
-    } else {
-      await invoke("browser_native_open", { tab: tabId, url, ...stageBounds() });
-      open = true;
-    }
-  } catch {
-    // WebView pode ter sido destruído (painel fechado/reaberto): recria.
-    try {
-      await invoke("browser_native_open", { tab: tabId, url, ...stageBounds() });
-      open = true;
-    } catch (err) {
-      setStatus(`Erro no navegador nativo: ${err?.message || err}`, true);
-      return;
-    }
-  }
-  currentUrl = url;
+  if (!desktopConnected) { setStatus("Desktop fechado — abra o OnethyCode desktop.", true); return; }
+  const data = await bridgeCommand("navigate",
+    { url, tab: tabId, owner: opts.owner || "user", group: opts.group || "Você", ...stageBounds() });
+  if (!data.ok) { setStatus(`Erro no navegador nativo: ${data.error || "falhou"}`, true); return; }
+  open = true;
+  currentUrl = data.output?.url || url;
+  if (data.output?.tab != null) tabId = data.output.tab;
   currentTitle = ""; currentFavicon = "";
-  els.url.value = url;
+  els.url.value = currentUrl;
   els.empty.classList.add("hidden");
-  saveSessionUrl(url);
-  if (opts.owner) {
-    const sess = loadSession(); const tab = sess?.tabs?.find((t) => t.id === tabId);
-    if (tab) { tab.owner = opts.owner; tab.group = opts.group || (opts.owner === "agent" ? "Agentes" : "Você");
-      try { localStorage.setItem(SESSION_KEY, JSON.stringify(sess)); } catch { /* ok */ } }
-  }
+  saveSessionUrl(currentUrl);
   updateStar(); renderTabs();
-  setStatus(`Navegador nativo ativo — ${url}`);
+  setStatus(`Navegador nativo ativo — ${currentUrl}`);
   await syncBounds(true);
-  setTimeout(reportPageMeta, 1200);
 }
-
-async function evalInPage(script) {
-  if (!open || !tauri()) return;
-  try { await invoke("browser_native_eval", { tab: tabId, script }); }
-  catch (err) { setStatus(`Erro: ${err?.message || err}`, true); }
+async function userAction(action) {
+  if (!desktopConnected) { setStatus("Desktop fechado — abra o OnethyCode desktop.", true); return; }
+  const data = await bridgeCommand(action, { tab: tabId });
+  if (!data.ok) setStatus(data.error || `Erro: ${action}`, true);
 }
-
 $("go").onclick = () => void navigate(els.url.value);
 $("star").onclick = () => {
   if (!currentUrl) return;
@@ -547,9 +498,9 @@ $("bookmarks-btn").onclick = () => {
 els.url.addEventListener("keydown", (e) => {
   if (e.key === "Enter") { e.preventDefault(); void navigate(els.url.value); }
 });
-$("back").onclick = () => void evalInPage("history.back()");
-$("forward").onclick = () => void evalInPage("history.forward()");
-$("reload").onclick = () => void evalInPage("location.reload()");
+$("back").onclick = () => void userAction("back");
+$("forward").onclick = () => void userAction("forward");
+$("reload").onclick = () => void userAction("reload");
 document.querySelectorAll("[data-url]").forEach((b) => {
   b.onclick = () => void navigate(b.dataset.url);
 });
@@ -576,268 +527,16 @@ setInterval(() => void syncBounds(), 400);
 // Fechar o painel desmonta o iframe: fecha o WebView pra não vazar
 // página flutuando sobre a UI. A URL fica salva e reabre ao voltar.
 window.addEventListener("pagehide", () => {
-  if (open && tauri()) { try { void invoke("browser_native_close", { tab: tabId }); } catch { /* ok */ } }
+  try {
+    navigator.sendBeacon("/api/browser-native/command",
+      new Blob([JSON.stringify({ action: "ui_hide_all", args: {}, wait: false })],
+        { type: "application/json" }));
+  } catch { /* ok */ }
 });
 
-// Eventos do Rust (navegação/downloads) atualizam barra e status.
-try {
-  const listen = tauri()?.event?.listen;
-  if (listen) {
-    void listen("browser-native-event", (ev) => {
-      const p = ev?.payload || {};
-      if ((p.type === "navigation" || p.type === "page_load") && p.url && (p.tab ?? 0) === tabId) {
-        currentUrl = p.url;
-        if (document.activeElement !== els.url) els.url.value = p.url;
-        saveSessionUrl(p.url);
-        updateStar();
-        if (p.type === "page_load") setTimeout(reportPageMeta, 600);
-      } else if (p.type === "title" && (p.tab ?? 0) === tabId && p.title) {
-        currentTitle = p.title;
-        document.title = p.title;
-        saveSessionUrl(currentUrl);
-      } else if (p.type === "new_window" && p.url) {
-        // Pop-up vira aba nova na sessão compartilhada e abre aqui.
-        void newTab(p.url, "agent", "Agentes");
-      } else if (p.type === "permission_request") {
-        showPermissionBanner(p);
-      } else if (p.type === "download_started") {
-        setStatus(`⬇ Baixando para ${p.path || "Downloads"}…`);
-      } else if (p.type === "download_finished") {
-        setStatus(p.success ? `✅ Download concluído: ${p.path || ""}` : "Download falhou", !p.success);
-      }
-    });
-  }
-} catch { /* sem eventos: barra atualiza na navegação manual */ }
-
-
-// --- Executor da ponte do agente no painel: heartbeat + long-poll igual
-// ao drawer. Claim atômico no server (drain sob lock): se drawer e
-// painel estiverem vivos, só um executa cada comando browser_*.
-function browserPageScript(id, action, args) {
-    const payload = JSON.stringify({ id, action, args, base: location.origin });
-    return `(async () => {
-      const P = ${payload};
-      const post = (ok, output, error) => fetch(P.base + "/api/browser-native/result", {
-        method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ id: P.id, ok, output: output ?? null, error: error ?? null }),
-      }).catch(() => {});
-      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-      const visible = (el) => { const r = el.getBoundingClientRect(); const st = getComputedStyle(el);
-        return r.width > 0 && r.height > 0 && st.visibility !== "hidden" && st.display !== "none"; };
-      const label = (el) => (el.getAttribute("aria-label") || el.innerText || el.value ||
-        el.placeholder || el.name || el.title || "").trim().replace(/\s+/g, " ").slice(0, 120);
-      const findEl = (a) => {
-        if (a.ref != null) return document.querySelector('[data-onethy-ref="' + String(a.ref).replace(/^e/, "") + '"]');
-        if (a.x != null && a.y != null) return document.elementFromPoint(a.x, a.y);
-        if (a.selector) return document.querySelector(a.selector);
-        if (a.text) { const t = a.text.toLowerCase();
-          return [...document.querySelectorAll("a,button,[role=button],input,select,textarea")]
-            .find((el) => visible(el) && label(el).toLowerCase().includes(t)) || null; }
-        return null;
-      };
-      const need = (a) => { const el = findEl(a);
-        if (!el) throw new Error("elemento não encontrado (ref/seletor/texto); rode browser_snapshot de novo");
-        return el; };
-      const fire = (el, type) => el.dispatchEvent(new Event(type, { bubbles: true }));
-      const ghost = (el) => {
-        try {
-          if (localStorage.getItem("onethy-browser-settings")?.includes('"agent_cursor":false')) return;
-          const r = el.getBoundingClientRect();
-          let cur = document.getElementById("__onethy_cursor");
-          if (!cur) { cur = document.createElement("div"); cur.id = "__onethy_cursor";
-            cur.style.cssText = "position:fixed;z-index:2147483647;width:18px;height:18px;border:2px solid #38bdf8;border-radius:50%;pointer-events:none;transition:all .25s ease;box-shadow:0 0 0 4px rgba(56,189,248,.25)";
-            document.documentElement.appendChild(cur); }
-          cur.style.left = (r.left + r.width / 2 - 9) + "px";
-          cur.style.top = (r.top + r.height / 2 - 9) + "px";
-          el.style.outline = "2px solid rgba(56,189,248,.8)";
-          setTimeout(() => { el.style.outline = ""; }, 700);
-        } catch (e) {}
-      };
-      const coveredBy = (el) => {
-        const r = el.getBoundingClientRect();
-        const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-        if (!top || top === el || el.contains(top) || top.contains(el)) return null;
-        return label(top) || top.tagName.toLowerCase();
-      };
-      const guardCovered = (el, a) => {
-        if (a.force) return;
-        const cover = coveredBy(el);
-        if (cover) throw new Error("elemento coberto por: " + cover + " (use force=true para tentar mesmo assim)");
-      };
-      try {
-        const a = P.args || {};
-        let out;
-        if (P.action === "snapshot") {
-          const root = a.within ? document.querySelector(a.within) : document;
-          if (!root) throw new Error("within não encontrado: " + a.within);
-          const limit = Math.min(a.limit ?? 200, 500);
-          const all = [...root.querySelectorAll(
-            "a[href],button,input,select,textarea,[role=button],[onclick],[contenteditable=true]")].filter(visible);
-          const els = all.slice(0, limit);
-          const elements = els.map((el, i) => { el.setAttribute("data-onethy-ref", String(i));
-            const sensitive = /password|one-time-code|otp/i.test((el.type || "") + " " + (el.autocomplete || ""));
-            return { ref: "e" + i, tag: el.tagName.toLowerCase(),
-              type: el.getAttribute("type") || undefined, label: label(el),
-              href: el.href || undefined,
-              checked: (el.type === "checkbox" || el.type === "radio") ? !!el.checked : undefined,
-              value: sensitive ? "[redacted]" : undefined }; });
-          out = { url: location.href, title: document.title,
-            text: ((root.innerText || document.body?.innerText) || "").slice(0, 8000),
-            elements, omitted: Math.max(0, all.length - els.length) };
-        } else if (P.action === "click") {
-          const el = need(a); el.scrollIntoView({ block: "center" }); guardCovered(el, a); ghost(el); el.focus?.(); el.click();
-          await sleep(600); out = { clicked: label(el), url: location.href, title: document.title };
-        } else if (P.action === "fill" || P.action === "type") {
-          const el = need(a); el.scrollIntoView({ block: "center" }); guardCovered(el, a); ghost(el); el.focus();
-          if (P.action === "fill" || a.mode === "fill") {
-            const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-            const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
-            if (setter && "value" in el) setter.call(el, a.text); else el.value = a.text;
-            fire(el, "input"); fire(el, "change");
-          } else {
-            document.execCommand("selectAll", false, null);
-            for (const ch of a.text) { document.execCommand("insertText", false, ch); await sleep(8); }
-            fire(el, "input"); fire(el, "change");
-          }
-          if (a.submit) { el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
-            el.form?.requestSubmit?.(); await sleep(800); }
-          out = { filled: label(el), url: location.href };
-        } else if (P.action === "press") {
-          const el = (a.ref != null || a.selector) ? need(a) : document.activeElement;
-          el?.focus?.();
-          for (const type of ["keydown", "keyup"])
-            el?.dispatchEvent(new KeyboardEvent(type, { key: a.key, bubbles: true }));
-          if (a.key === "Enter") el?.form?.requestSubmit?.();
-          await sleep(400); out = { pressed: a.key, url: location.href };
-        } else if (P.action === "select") {
-          const el = need(a); const opts = [...el.options];
-          const opt = opts.find((o) => o.value === a.value) ||
-            opts.find((o) => o.text.trim().toLowerCase() === String(a.value).toLowerCase());
-          if (!opt) throw new Error("opção não encontrada: " + a.value);
-          el.value = opt.value; fire(el, "input"); fire(el, "change");
-          out = { selected: opt.text.trim(), value: opt.value };
-        } else if (P.action === "hover") {
-          const el = need(a); el.scrollIntoView({ block: "center" });
-          for (const type of ["mouseover", "mouseenter", "mousemove"])
-            el.dispatchEvent(new MouseEvent(type, { bubbles: true }));
-          await sleep(300); out = { hovered: label(el) };
-        } else if (P.action === "drag") {
-          const from = need({ ref: a.from_ref, selector: a.from_selector });
-          const to = need({ ref: a.to_ref, selector: a.to_selector });
-          const dt = new DataTransfer();
-          from.dispatchEvent(new DragEvent("dragstart", { bubbles: true, dataTransfer: dt }));
-          to.dispatchEvent(new DragEvent("dragenter", { bubbles: true, dataTransfer: dt }));
-          to.dispatchEvent(new DragEvent("dragover", { bubbles: true, dataTransfer: dt }));
-          to.dispatchEvent(new DragEvent("drop", { bubbles: true, dataTransfer: dt }));
-          from.dispatchEvent(new DragEvent("dragend", { bubbles: true, dataTransfer: dt }));
-          await sleep(400); out = { dragged: label(from), to: label(to), url: location.href };
-        } else if (P.action === "scroll") {
-          if (a.ref != null) need(a).scrollIntoView({ block: "center" });
-          else { const amt = a.amount ?? Math.round(innerHeight * 0.8);
-            if (a.direction === "top") scrollTo(0, 0);
-            else if (a.direction === "bottom") scrollTo(0, document.body.scrollHeight);
-            else scrollBy(0, a.direction === "up" ? -amt : amt); }
-          await sleep(300); out = { scrollY: Math.round(scrollY), url: location.href };
-        } else if (P.action === "wait_for") {
-          const deadline = Date.now() + Math.min(a.timeout_ms ?? 10000, 20000);
-          let found = false;
-          while (Date.now() < deadline) {
-            if (a.selector && document.querySelector(a.selector)) { found = true; break; }
-            if (a.text && document.body?.innerText.includes(a.text)) { found = true; break; }
-            if (!a.selector && !a.text) { await sleep(Math.min(a.timeout_ms ?? 1000, 20000)); found = true; break; }
-            await sleep(250);
-          }
-          out = { found, url: location.href, title: document.title };
-          if (!found) throw new Error("wait_for: condição não apareceu no prazo");
-        } else if (P.action === "dialog") {
-          const mode = a.mode || "status";
-          if (mode === "accept" || mode === "auto_accept") localStorage.setItem("onethy-dialog-mode", "accept");
-          if (mode === "dismiss" || mode === "auto_dismiss") localStorage.setItem("onethy-dialog-mode", "dismiss");
-          if (a.prompt_value != null) localStorage.setItem("onethy-dialog-prompt-value", String(a.prompt_value));
-          out = { mode: localStorage.getItem("onethy-dialog-mode") || "accept",
-            auto: mode.startsWith("auto_"),
-            note: "hook instalado no início da página; vale para alert/confirm/prompt desta origem" };
-        } else if (P.action === "upload") {
-          let el = need(a);
-          if (el.tagName !== "INPUT" || el.type !== "file") {
-            el = el.querySelector?.('input[type="file"]') ||
-              (el.id && document.querySelector('input[type="file"][id="' + CSS.escape(el.id) + '"]')) ||
-              el.closest("form")?.querySelector('input[type="file"]') ||
-              document.querySelector('input[type="file"]');
-          }
-          if (!el) throw new Error("input[type=file] não encontrado para upload");
-          const dt = new DataTransfer();
-          const files = a.files?.length ? a.files : [{ filename: a.filename, content_b64: a.content_b64 }];
-          let total = 0;
-          for (const f of files) {
-            const bin = atob(f.content_b64); const bytes = new Uint8Array(bin.length);
-            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-            total += bytes.length;
-            dt.items.add(new File([bytes], f.filename || "upload.bin"));
-          }
-          el.files = dt.files;
-          fire(el, "input"); fire(el, "change");
-          out = { uploaded: files.map((f) => f.filename), count: files.length, size: total, multiple: !!el.multiple };
-        } else if (P.action === "capture") {
-          localStorage.setItem("onethy-capture-" + a.kind, a.enabled ? "1" : "0");
-          out = { kind: a.kind, enabled: !!a.enabled, origin: location.origin };
-        } else if (P.action === "emulate") {
-          const applied = {};
-          if (a.color_scheme) {
-            document.documentElement.style.colorScheme = a.color_scheme;
-            applied.color_scheme = a.color_scheme;
-          }
-          if (a.viewport_width) {
-            let meta = document.querySelector('meta[name="viewport"]');
-            if (!meta) { meta = document.createElement("meta"); meta.name = "viewport"; document.head.appendChild(meta); }
-            meta.content = "width=" + a.viewport_width + ", initial-scale=1";
-            applied.viewport_width = a.viewport_width;
-          }
-          if (a.geolocation && navigator.geolocation) {
-            const pos = { coords: { latitude: a.geolocation.latitude, longitude: a.geolocation.longitude,
-              accuracy: 10, altitude: null, altitudeAccuracy: null, heading: null, speed: null },
-              timestamp: Date.now() };
-            navigator.geolocation.getCurrentPosition = (ok) => ok && ok(pos);
-            navigator.geolocation.watchPosition = (ok) => { ok && ok(pos); return 0; };
-            applied.geolocation = a.geolocation;
-          }
-          out = { applied, user_agent: navigator.userAgent,
-            note: "emulação parcial na página; user agent nativo não muda no WebView" };
-        } else if (P.action === "webmcp") {
-          const mc = navigator.modelContext || document.modelContext || window.modelContext;
-          if (!mc) throw new Error("esta página não oferece WebMCP");
-          if ((a.action || "list") === "list") {
-            const tools = mc.listTools ? await mc.listTools() : (mc.tools || []);
-            out = { tools: JSON.parse(JSON.stringify(tools || [])) };
-          } else {
-            const result = mc.callTool ? await mc.callTool(a.name, a.args || {})
-              : await mc.invoke?.(a.name, a.args || {});
-            out = { result: result === undefined ? null : JSON.parse(JSON.stringify(result)) };
-          }
-        } else if (P.action === "settings") {
-          const key = "onethy-browser-settings";
-          let current = {};
-          try { current = JSON.parse(localStorage.getItem(key) || "{}"); } catch (e) {}
-          if (a.settings) { current = { ...current, ...a.settings };
-            localStorage.setItem(key, JSON.stringify(current)); }
-          out = { settings: { group: "Agentes", agent_cursor: true, collapse_group: false, ...current } };
-        } else if (P.action === "eval" || P.action === "execute") {
-          const value = await (0, eval)(a.script);
-          out = { result: value === undefined ? null :
-            (typeof value === "object" ? JSON.parse(JSON.stringify(value)) : value),
-            url: location.href };
-        } else if (P.action === "back") { history.back(); await sleep(700);
-          out = { url: location.href, title: document.title };
-        } else if (P.action === "forward") { history.forward(); await sleep(700);
-          out = { url: location.href, title: document.title };
-        } else if (P.action === "reload") { out = { reloading: location.href };
-          await post(true, out); location.reload(); return;
-        } else { throw new Error("ação desconhecida: " + P.action); }
-        await post(true, out);
-      } catch (err) { await post(false, null, String(err?.message || err)); }
-    })();`;
-  }
-
+// --- Estado via ponte: poll de status decide modo desktop/fallback.
+// Executor (fila do agente) é o processo desktop Rust; aqui ninguém
+// faz claim de comando.
 async function completeCommand(id, ok, output, error) {
   try {
     await fetch("/api/browser-native/result", {
@@ -847,179 +546,66 @@ async function completeCommand(id, ok, output, error) {
   } catch { /* server fora: tool dá timeout claro */ }
 }
 
-async function runBridgeCommand(cmd) {
-  try {
-    if (cmd.action === "navigate") {
-      if (cmd.args?.new_tab) await newTab(cmd.args?.url || "about:blank", "agent", cmd.args?.group || "Agentes");
-      else if (cmd.args?.tab != null && cmd.args.tab !== tabId) {
-        await activateTab(cmd.args.tab);
-        await navigate(cmd.args?.url || "about:blank", { owner: "agent", group: cmd.args?.group || "Agentes" });
-      } else await navigate(cmd.args?.url || "about:blank", { owner: "agent", group: cmd.args?.group || "Agentes" });
-      await new Promise((r) => setTimeout(r, 900));
-      await completeCommand(cmd.id, true, { url: currentUrl, open, tab: tabId });
-      return;
-    }
-    if (cmd.action === "tabs") {
-      const act = cmd.args?.action || "list";
-      const sess = loadSession() || { tabs: [], activeId: tabId, nextId: tabId + 1 };
-      if (act === "new") {
-        await newTab(cmd.args?.url || "about:blank", "agent", cmd.args?.group || "Agentes");
-        await new Promise((r) => setTimeout(r, 900));
-      } else if (act === "close") {
-        const id = cmd.args?.tab ?? tabId;
-        try { await invoke("browser_native_close", { tab: id }); } catch { /* ok */ }
-        sess.tabs = sess.tabs.filter((t) => t.id !== id);
-        if (id === tabId) {
-          const next = sess.tabs[sess.tabs.length - 1];
-          tabId = next?.id ?? 0;
-          open = false;
-          if (next?.url) await navigate(next.url);
-          else { currentUrl = ""; els.url.value = ""; els.empty.classList.remove("hidden"); }
-        }
-        try { localStorage.setItem(SESSION_KEY, JSON.stringify(sess)); } catch { /* ok */ }
-      } else if ((act === "activate" || act === "switch") && cmd.args?.tab != null) {
-        const target = sess.tabs.find((t) => t.id === cmd.args.tab);
-        if (target) {
-          tabId = target.id;
-          open = false;
-          if (target.url) await navigate(target.url);
-        }
-      }
-      const after = loadSession() || { tabs: [] };
-      await completeCommand(cmd.id, true, {
-        tabs: after.tabs.map((t) => ({ id: t.id, url: t.url, title: t.title || t.url,
-          owner: t.owner || "user", group: t.group || (t.owner === "agent" ? "Agentes" : "Você"),
-          active: t.id === tabId })),
-        handoff: agentStatus?.handoff || null,
-        active: tabId,
-      });
-      return;
-    }
-    if (cmd.action === "screenshot") {
-      if (!open) {
-        await completeCommand(cmd.id, false, null,
-          "navegador nativo fechado: use browser_navigate primeiro");
-        return;
-      }
-      try { await invoke("browser_native_eval", { tab: tabId, script: "document.getElementById('__onethy_cursor')?.remove()" }); } catch { /* ok */ }
-      const path = await invoke("browser_native_screenshot",
-        { tab: tabId, path: cmd.args?.path || "screenshot.png" });
-      await completeCommand(cmd.id, true, { path, url: currentUrl });
-      return;
-    }
-    if (cmd.action === "pdf") {
-      if (!open) { await completeCommand(cmd.id, false, null, "navegador nativo fechado: use browser_navigate primeiro"); return; }
-      const path = await invoke("browser_native_pdf", { tab: tabId, path: cmd.args?.path || "page.pdf" });
-      await completeCommand(cmd.id, true, { path, url: currentUrl });
-      return;
-    }
-    if (cmd.action === "handoff") {
-      // Não completa: a ponte já marcou WAIT; só o Continue/Cancelar do
-      // usuário na chrome UI libera o agente (timeout na ponte).
-      groupCollapsed = false;
-      renderAgentStatus({ ...(agentStatus || {}), agent_state: "waiting", badge: "WAIT",
-        browser_open: open, handoff: { id: cmd.id, message: cmd.args?.message, url: currentUrl, started_ms: Date.now() } });
-      setStatus("✋ Sua vez: conclua na página e clique em Continue.");
-      return;
-    }
-    if (cmd.action === "settings" && !open) {
-      const key = "onethy-browser-settings";
-      let current = browserSettings();
-      if (cmd.args?.settings) { current = { ...current, ...cmd.args.settings };
-        try { localStorage.setItem(key, JSON.stringify(current)); } catch { /* ok */ } }
-      await completeCommand(cmd.id, true, { settings: current });
-      return;
-    }
-    if (!open) {
-      await completeCommand(cmd.id, false, null,
-        "navegador nativo fechado: use browser_navigate primeiro (abre o painel)");
-      return;
-    }
-    await invoke("browser_native_eval", {
-      tab: tabId,
-      script: browserPageScript(cmd.id, cmd.action, cmd.args || {}),
-    });
-  } catch (err) {
-    await completeCommand(cmd.id, false, null, String(err?.message || err));
+function handleBrowserEvent(ev) {
+  if (!ev || ev.seq == null || ev.seq <= lastEventSeq) return;
+  lastEventSeq = ev.seq;
+  if (ev.type === "permission_request") showPermissionBanner(ev);
+  else if (ev.type === "download_started") setStatus(`⬇ Baixando para ${ev.path || "Downloads"}…`);
+  else if (ev.type === "download_finished") {
+    setStatus(ev.success ? `✅ Download concluído: ${ev.path || ""}` : "Download falhou", !ev.success);
   }
 }
 
-let bridgeStarted = false;
-async function startBridgeExecutor() {
-  if (bridgeStarted || !inDesktop()) return;
-  bridgeStarted = true;
-  const heartbeat = () => void fetch("/api/browser-native/heartbeat", {
-    method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ open, url: currentUrl }),
-  }).then((r) => r.json()).then((data) => {
-    renderAgentStatus(data);
-    const meta = data?.meta?.[String(tabId)];
-    if (meta?.title) { currentTitle = meta.title; document.title = meta.title; }
-    if (meta?.favicon) currentFavicon = meta.favicon;
-  }).catch(() => {});
-  heartbeat();
-  setInterval(heartbeat, 3000);
-  setInterval(() => void fetch("/api/browser-native/status").then((r) => r.json()).then(renderAgentStatus).catch(() => {}), 1000);
-  for (;;) {
-    try {
-      const r = await fetch("/api/browser-native/pending");
-      const data = await r.json();
-      for (const cmd of data?.commands ?? []) await runBridgeCommand(cmd);
-    } catch { await new Promise((r) => setTimeout(r, 2000)); }
-  }
-}
-
-async function showFallback() {
-  els.stage.classList.add("hidden");
-  els.fallback.style.display = "flex";
-  if (els.bridgeDiag) els.bridgeDiag.textContent = bridgeDiagnostics();
-  setStatus("Fora do app desktop — navegador nativo indisponível aqui.");
+let modeDesktop = null;
+async function pollStatus() {
+  let status = null;
   try {
     const r = await fetch("/api/browser-native/status");
-    const s = await r.json();
-    els.bridgeStatus.textContent =
-      `Desktop conectado: ${s.desktop_connected ? "sim" : "não"} · ` +
-      `navegador aberto: ${s.browser_open ? "sim" : "não"}` +
-      (s.url ? ` · URL: ${s.url}` : "") +
-      ` · comandos na fila: ${s.queued ?? 0}`;
-  } catch {
-    els.bridgeStatus.textContent = "Não consegui consultar o estado da ponte.";
+    status = await r.json();
+  } catch { /* server fora */ }
+  desktopConnected = !!status?.desktop_connected;
+  if (desktopConnected) {
+    if (modeDesktop !== true) {
+      modeDesktop = true;
+      els.fallback.style.display = "none";
+      els.stage.classList.remove("hidden");
+      void syncPermissionsToRust();
+      els.url.focus();
+      setStatus("Desktop conectado — navegador nativo pronto.");
+    }
+    if (Array.isArray(status.tabs) && status.tabs.length) tabsCache = status.tabs;
+    if (status.active_tab != null) tabId = status.active_tab;
+    open = !!status.browser_open;
+    const meta = status.meta?.[String(tabId)];
+    if (meta?.title) { currentTitle = meta.title; document.title = meta.title; }
+    if (meta?.favicon) currentFavicon = meta.favicon;
+    if (status.url && status.url !== currentUrl) {
+      currentUrl = status.url;
+      if (document.activeElement !== els.url) els.url.value = status.url;
+      saveSessionUrl(status.url);
+      updateStar();
+    }
+    els.empty.classList.toggle("hidden", open);
+    handleBrowserEvent(status.browser_event);
+    renderAgentStatus(status);
+    void syncBounds();
+  } else if (modeDesktop !== false) {
+    modeDesktop = false;
+    els.stage.classList.add("hidden");
+    els.fallback.style.display = "flex";
+    setStatus("Fora do app desktop — navegador nativo indisponível aqui.");
+  }
+  if (!desktopConnected) {
+    if (els.bridgeDiag) els.bridgeDiag.textContent = bridgeDiagnostics();
+    els.bridgeStatus.textContent = status
+      ? `Desktop conectado: não · navegador aberto: ${status.browser_open ? "sim" : "não"}` +
+        (status.url ? ` · URL: ${status.url}` : "") +
+        ` · comandos na fila: ${status.queued ?? 0}`
+      : "Não consegui consultar o estado da ponte.";
   }
 }
-
-let desktopModeStarted = false;
-function startDesktopMode() {
-  if (desktopModeStarted) return;
-  desktopModeStarted = true;
-  els.fallback.style.display = "none";
-  els.stage.classList.remove("hidden");
-  void syncPermissionsToRust();
-  // Restaura a aba ativa da sessão compartilhada (drawer/painel).
-  const sessTab = activeSessionTab();
-  let saved = sessTab?.url || "";
-  if (!saved) {
-    try { saved = localStorage.getItem("onethy-browser-panel-url") || ""; } catch { /* ok */ }
-  }
-  if (sessTab) { currentTitle = sessTab.title || ""; currentFavicon = sessTab.favicon || ""; }
-  if (saved) { els.url.value = saved; void navigate(saved); }
-  els.url.focus();
-  renderTabs();
-  startBridgeExecutor();
-}
-// A ponte pode ser injetada depois do painel carregar (corrida de
-// injeção): re-checa por até 10s antes de desistir pro fallback; se
-// aparecer depois, sai do fallback e inicia o heartbeat.
-if (inDesktop()) {
-  startDesktopMode();
-} else {
-  void showFallback();
-  let tries = 0;
-  const poll = setInterval(() => {
-    if (inDesktop()) { clearInterval(poll); startDesktopMode(); }
-    else if (++tries >= 20) clearInterval(poll);
-    else if (els.bridgeDiag) els.bridgeDiag.textContent = bridgeDiagnostics();
-  }, 500);
-}
+void pollStatus();
+setInterval(() => void pollStatus(), 1000);
 </script>
 </body>
 </html>

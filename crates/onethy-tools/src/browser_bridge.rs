@@ -1,10 +1,13 @@
 //! Ponte de controle do agente sobre o navegador nativo (WebView Tauri).
 //!
 //! Arquitetura: as tools `browser_*` enfileiram comandos neste estado global
-//! (mesmo processo do engine/server); a UI desktop faz long-poll em
-//! `GET /api/browser-native/pending`, executa o comando no WebView filho via
-//! comandos Tauri (`browser_native_open/navigate/eval`) e devolve o resultado
-//! em `POST /api/browser-native/result`. Ações de leitura da página rodam um
+//! (mesmo processo do engine/server); o executor no processo desktop Rust
+//! faz heartbeat + long-poll em `GET /api/browser-native/pending`, executa o
+//! comando direto nos WebViews filhos que ele gerencia e devolve o resultado
+//! em `POST /api/browser-native/result`. Nenhum global JS/Tauri no iframe do
+//! painel é necessário (diagnóstico 2026-12-29: nenhuma flag chegava lá).
+//! Ações do usuário no painel entram pela mesma fila (origin="user").
+//! Ações de leitura da página rodam um
 //! script gerado internamente (nunca eval arbitrário do modelo) que posta o
 //! resultado de volta para o server local.
 //!
@@ -33,6 +36,8 @@ pub struct BrowserCommand {
     pub id: String,
     pub action: String,
     pub args: Value,
+    /// "agent" (tool browser_*), "user" (painel) ou "ui" (bounds/show).
+    pub origin: String,
 }
 
 #[derive(Default)]
@@ -64,6 +69,10 @@ struct BridgeState {
     /// responder sem executor (meta é o fallback quando nunca listou).
     known_tabs: Vec<Value>,
     known_active_tab: Option<Value>,
+    /// Quem executa a fila: "desktop-rust" (processo desktop) ou "ui".
+    executor: String,
+    /// Último evento do navegador (download/permissão/popup) p/ o painel.
+    browser_event: Option<Value>,
 }
 
 #[derive(Default)]
@@ -95,12 +104,43 @@ fn state() -> &'static Mutex<BridgeState> {
     STATE.get_or_init(|| Mutex::new(BridgeState::default()))
 }
 
-/// UI desktop avisa que está viva (e se o WebView está aberto).
+/// Heartbeat legado da UI JS. Se o executor Rust está vivo, ele é a
+/// fonte de verdade (open/url/abas) e o heartbeat JS não sobrescreve.
 pub fn heartbeat(open: bool, url: &str) {
+    if let Ok(mut s) = state().lock() {
+        if s.executor == "desktop-rust" && desktop_connected_state(&s) {
+            return;
+        }
+        s.last_heartbeat = Some(Instant::now());
+        s.ui_open = open;
+        s.ui_url = url.to_string();
+        if s.executor.is_empty() {
+            s.executor = "ui".to_string();
+        }
+    }
+}
+
+/// Heartbeat do executor no processo desktop Rust: marca conexão,
+/// aba ativa/aberta, listagem de abas e último evento do navegador.
+pub fn heartbeat_executor(
+    open: bool,
+    url: &str,
+    tabs: Vec<Value>,
+    active_tab: Option<Value>,
+    browser_event: Option<Value>,
+) {
     if let Ok(mut s) = state().lock() {
         s.last_heartbeat = Some(Instant::now());
         s.ui_open = open;
         s.ui_url = url.to_string();
+        s.executor = "desktop-rust".to_string();
+        if !tabs.is_empty() || !open {
+            s.known_tabs = tabs;
+            s.known_active_tab = active_tab;
+        }
+        if browser_event.is_some() {
+            s.browser_event = browser_event;
+        }
     }
 }
 
@@ -140,6 +180,10 @@ pub fn status() -> Value {
             "recording": recording,
             "last_dialog": s.last_dialog,
             "meta": s.meta.iter().map(|(k, v)| (k.to_string(), v.clone())).collect::<serde_json::Map<_, _>>(),
+            "executor": if s.executor.is_empty() { "none" } else { &s.executor },
+            "tabs": s.known_tabs,
+            "active_tab": s.known_active_tab,
+            "browser_event": s.browser_event,
         }),
         Err(_) => json!({ "desktop_connected": false, "browser_open": false, "url": "", "queued": 0 }),
     }
@@ -182,6 +226,10 @@ pub fn complete(id: &str, result: Result<Value, String>) -> bool {
         }
         Err(_) => None,
     };
+    if let Ok(value) = &result {
+        remember_tabs(value);
+        remember_settings(value);
+    }
     match waiter {
         Some(tx) => tx.send(result).is_ok(),
         None => false,
@@ -557,6 +605,7 @@ pub async fn dispatch_timeout(action: &str, args: Value, timeout: Duration) -> R
             id: id.clone(),
             action: action.to_string(),
             args,
+            origin: "agent".to_string(),
         });
     }
     match tokio::time::timeout(timeout, rx).await {
@@ -587,6 +636,106 @@ pub async fn dispatch_timeout(action: &str, args: Value, timeout: Duration) -> R
             }
         }
     }
+}
+
+
+/// Ação do usuário no painel (navegar, voltar, abas...): mesma fila e
+/// claim do agente, mas sem mexer no estado RUN/WAIT do agente.
+pub async fn dispatch_user(action: &str, args: Value) -> Result<Value, String> {
+    if !desktop_connected() {
+        return Err("desktop fechado: abra o OnethyCode desktop para usar o navegador nativo".to_string());
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let (tx, rx) = oneshot::channel();
+    {
+        let mut s = state().lock().map_err(|_| "browser bridge lock poisoned".to_string())?;
+        s.waiters.insert(id.clone(), tx);
+        s.queue.push_back(BrowserCommand {
+            id: id.clone(),
+            action: action.to_string(),
+            args,
+            origin: "user".to_string(),
+        });
+    }
+    match tokio::time::timeout(COMMAND_TIMEOUT, rx).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err("navegador nativo: canal de resultado fechado".to_string()),
+        Err(_) => {
+            if let Ok(mut s) = state().lock() {
+                s.waiters.remove(&id);
+                s.queue.retain(|c| c.id != id);
+            }
+            Err(format!("navegador nativo: timeout esperando o desktop executar `{action}`"))
+        }
+    }
+}
+
+/// Comando de UI sem espera (bounds/show/hide/permissões): enfileira e
+/// segue. Bounds/show repetidos da mesma aba são coalescidos pra fila
+/// não encher com o sync de 400ms do painel.
+pub fn enqueue_ui(action: &str, args: Value) -> bool {
+    if !desktop_connected() {
+        return false;
+    }
+    if let Ok(mut s) = state().lock() {
+        let tab = args.get("tab").cloned().unwrap_or(Value::Null);
+        s.queue.retain(|c| {
+            !(c.origin == "ui" && c.action == action
+                && c.args.get("tab").cloned().unwrap_or(Value::Null) == tab)
+        });
+        s.queue.push_back(BrowserCommand {
+            id: uuid::Uuid::new_v4().to_string(),
+            action: action.to_string(),
+            args,
+            origin: "ui".to_string(),
+        });
+        true
+    } else {
+        false
+    }
+}
+
+/// Allowlist das ações que o painel pode pedir pela rota de comando.
+/// URL de navegação continua validada (só http/https/about:blank).
+pub fn validate_user_command(action: &str, args: &Value) -> Result<Value, String> {
+    const WAIT_ACTIONS: &[&str] = &["navigate", "back", "forward", "reload", "tabs", "zoom"];
+    const UI_ACTIONS: &[&str] = &["ui_bounds", "ui_show", "ui_hide_all", "set_permissions"];
+    if !WAIT_ACTIONS.contains(&action) && !UI_ACTIONS.contains(&action) {
+        return Err(format!("ação não permitida pelo painel: {action}"));
+    }
+    let mut args = args.clone();
+    let raw_url = match action {
+        "navigate" => args.get("url").and_then(Value::as_str).map(str::to_string),
+        "tabs" if args.get("action").and_then(Value::as_str) == Some("new") => {
+            args.get("url").and_then(Value::as_str).map(str::to_string)
+        }
+        _ => None,
+    };
+    if let Some(raw) = raw_url {
+        if raw.trim() != "about:blank" {
+            let url = validate_http_url(&raw).map_err(|e| e.to_string())?;
+            args["url"] = json!(url);
+        }
+    }
+    Ok(args)
+}
+
+pub fn is_ui_action(action: &str) -> bool {
+    matches!(action, "ui_bounds" | "ui_show" | "ui_hide_all" | "set_permissions")
+}
+
+/// Script estruturado da página (fonte única em browser_page_script.js):
+/// o executor Rust injeta via webview.eval e o script posta o resultado
+/// em {base}/api/browser-native/result.
+pub fn page_script(id: &str, action: &str, args: &Value, base: &str) -> String {
+    const PAGE_SCRIPT_JS: &str = include_str!("browser_page_script.js");
+    format!(
+        "{PAGE_SCRIPT_JS}\nbrowserPageScript({}, {}, {}, {});",
+        json!(id),
+        json!(action),
+        args,
+        json!(base),
+    )
 }
 
 fn validate_http_url(raw: &str) -> Result<String, ToolError> {
@@ -1319,6 +1468,46 @@ mod tests {
         // Meta título/favicon por aba aparece no status.
         set_meta(3, "Exemplo", "https://example.com/favicon.ico", "https://example.com");
         assert_eq!(status()["meta"]["3"]["title"], "Exemplo");
+
+        // Executor Rust + ação do usuário na mesma fila (mesmo teste:
+        // estado global não pode ser disputado por testes paralelos).
+        if let Ok(mut s) = state().lock() {
+            s.queue.clear();
+            s.waiters.clear();
+            s.agent_state = "idle".to_string();
+        }
+        heartbeat_executor(
+            true,
+            "https://example.com",
+            vec![json!({ "id": 0, "url": "https://example.com", "active": true })],
+            Some(json!(0)),
+            None,
+        );
+        assert_eq!(status()["executor"], "desktop-rust");
+        assert_eq!(status()["tabs"][0]["id"], 0);
+        assert_eq!(status()["active_tab"], 0);
+
+        // Bounds repetidos coalescem: só o último fica na fila.
+        assert!(enqueue_ui("ui_bounds", json!({ "tab": 0, "x": 1 })));
+        assert!(enqueue_ui("ui_bounds", json!({ "tab": 0, "x": 2 })));
+        let pending = take_pending();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].origin, "ui");
+        assert_eq!(pending[0].args["x"], 2);
+
+        // Ação do usuário resolve pela mesma fila sem virar RUN.
+        let handle = tokio::spawn(async { dispatch_user("navigate", json!({ "url": "https://example.com" })).await });
+        let mut pending = Vec::new();
+        for _ in 0..100 {
+            pending = take_pending();
+            if !pending.is_empty() { break; }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].origin, "user");
+        assert_eq!(status()["agent_state"], "idle");
+        assert!(complete(&pending[0].id, Ok(json!({ "url": "https://example.com", "open": true, "tab": 0 }))));
+        assert_eq!(handle.await.unwrap().unwrap()["open"], true);
     }
 
     #[test]
@@ -1384,5 +1573,17 @@ mod tests {
         let har = har_document(&[json!({"method":"GET","url":"https://example.com/?token=[redacted]","status":200,"duration_ms":12.0})]);
         assert_eq!(har["log"]["entries"][0]["response"]["status"], 200);
         let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn user_command_allowlist_and_url_validation() {
+        assert!(validate_user_command("navigate", &json!({ "url": "example.com" })).unwrap()["url"]
+            .as_str().unwrap().starts_with("https://"));
+        assert!(validate_user_command("navigate", &json!({ "url": "javascript:alert(1)" })).is_err());
+        assert!(validate_user_command("eval", &json!({ "script": "1" })).is_err());
+        assert!(validate_user_command("ui_bounds", &json!({ "tab": 0 })).is_ok());
+        assert!(is_ui_action("ui_bounds") && !is_ui_action("navigate"));
+        let script = page_script("id-1", "snapshot", &json!({}), "http://127.0.0.1:4097");
+        assert!(script.contains("browserPageScript(\"id-1\", \"snapshot\""));
+        assert!(script.contains("/api/browser-native/result"));
     }
 }

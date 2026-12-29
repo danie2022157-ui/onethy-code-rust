@@ -10,6 +10,8 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager};
 
+mod browser_executor;
+
 struct DesktopState {
     server_url: String,
     engine: Arc<OnethyEngine>,
@@ -197,7 +199,7 @@ fn browser_tab_label(tab: Option<u32>) -> String {
     format!("native-browser-{}", tab.unwrap_or(0))
 }
 
-fn browser_profile_dir(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+pub(crate) fn browser_profile_dir(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
     // Perfil persistente: cookies/logins sobrevivem a fechar/abrir o app.
     // Dev (ONETHY_DATA_DIR, ex. onethydev): perfil isolado nos dados dev,
     // sem misturar login/cookies com produção.
@@ -233,8 +235,7 @@ fn allowed_permissions() -> &'static std::sync::Mutex<std::collections::HashMap<
     ALLOWED.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-#[tauri::command]
-fn browser_native_set_permissions(allowed: Value) -> bool {
+pub(crate) fn apply_permissions(allowed: &Value) -> bool {
     let mut map = std::collections::HashMap::new();
     if let Some(obj) = allowed.as_object() {
         for (origin, kinds) in obj {
@@ -250,6 +251,11 @@ fn browser_native_set_permissions(allowed: Value) -> bool {
         return true;
     }
     false
+}
+
+#[tauri::command]
+fn browser_native_set_permissions(allowed: Value) -> bool {
+    apply_permissions(&allowed)
 }
 
 fn permission_allowed(origin: &str, kind: &str) -> bool {
@@ -375,6 +381,21 @@ fn browser_native_open(
     height: f64,
     tab: Option<u32>,
 ) -> Result<bool, String> {
+    open_tab(&app, &url, x, y, width, height, tab)
+}
+
+/// Cria (ou reusa) o WebView filho da aba. Reutilizável pelo executor
+/// Rust; deve rodar na thread principal.
+pub(crate) fn open_tab(
+    app: &tauri::AppHandle,
+    url: &str,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    tab: Option<u32>,
+) -> Result<bool, String> {
+    let app = app.clone();
     let trimmed = url.trim();
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed == "about:blank") {
         return Err("URL nao permitida no navegador nativo".to_string());
@@ -411,6 +432,7 @@ fn browser_native_open(
     .on_navigation(move |url| {
         let allowed = matches!(url.scheme(), "http" | "https" | "about");
         if allowed {
+            browser_executor::note_navigation(tab_id, &url.to_string());
             emit_browser_event(
                 &nav_app,
                 json!({ "type": "navigation", "tab": tab_id, "url": url.to_string() }),
@@ -418,7 +440,8 @@ fn browser_native_open(
         }
         allowed
     })
-    .on_page_load(move |_webview, payload| {
+    .on_page_load(move |webview, payload| {
+        browser_executor::note_navigation(tab_id, &payload.url().to_string());
         emit_browser_event(
             &load_app,
             json!({
@@ -428,8 +451,23 @@ fn browser_native_open(
                 "event": format!("{:?}", payload.event()),
             }),
         );
+        // Título/favicon reais pra ponte (painel lê do status).
+        if let Some(state) = load_app.try_state::<DesktopState>() {
+            let script = format!(
+                "(() => {{ const link = document.querySelector('link[rel~="icon"]');\
+                 const favicon = link ? new URL(link.getAttribute('href'), location.href).href\
+                   : new URL('/favicon.ico', location.href).href;\
+                 fetch({:?} + '/api/browser-native/meta', {{ method: 'POST',\
+                   headers: {{ 'content-type': 'application/json' }},\
+                   body: JSON.stringify({{ tab: {}, title: document.title, favicon, url: location.href }})\
+                 }}).catch(() => {{}}); }})();",
+                state.server_url, tab_id
+            );
+            let _ = webview.eval(&script);
+        }
     })
     .on_document_title_changed(move |_webview, title| {
+        browser_executor::note_title(tab_id, &title);
         emit_browser_event(
             &title_app,
             json!({ "type": "title", "tab": tab_id, "title": title }),
@@ -439,6 +477,11 @@ fn browser_native_open(
         // Pop-up / target=_blank vira aba nova na UI (drawer/painel ouvem
         // o evento); janela solta nunca abre. Só http/https.
         if matches!(url.scheme(), "http" | "https") {
+            // Executor Rust abre a aba nova; evento fica pro drawer legado.
+            browser_executor::queue_popup(url.to_string());
+            browser_executor::note_event(
+                json!({ "type": "new_window", "tab": tab_id, "url": url.to_string() }),
+            );
             emit_browser_event(
                 &popup_app,
                 json!({ "type": "new_window", "tab": tab_id, "url": url.to_string() }),
@@ -461,6 +504,13 @@ fn browser_native_open(
         if permission_allowed(&origin, &kind_name) {
             return tauri::webview::PermissionResponse::Allow;
         }
+        browser_executor::note_event(json!({
+            "type": "permission_request",
+            "tab": tab_id,
+            "kind": kind_name.clone(),
+            "origin": origin.clone(),
+            "url": url.clone(),
+        }));
         emit_browser_event(
             &perm_app,
             json!({
@@ -485,6 +535,12 @@ fn browser_native_open(
                 let dir = browser_download_dir(&dl_app);
                 let _ = std::fs::create_dir_all(&dir);
                 *destination = dir.join(&name);
+                browser_executor::note_event(json!({
+                    "type": "download_started",
+                    "tab": tab_id,
+                    "url": url.to_string(),
+                    "path": destination.display().to_string(),
+                }));
                 emit_browser_event(
                     &dl_app,
                     json!({
@@ -497,6 +553,13 @@ fn browser_native_open(
                 true
             }
             DownloadEvent::Finished { url, path, success } => {
+                browser_executor::note_event(json!({
+                    "type": "download_finished",
+                    "tab": tab_id,
+                    "url": url.to_string(),
+                    "path": path.as_ref().map(|p| p.display().to_string()),
+                    "success": success,
+                }));
                 emit_browser_event(
                     &dl_app,
                     json!({
@@ -534,6 +597,10 @@ fn browser_native_bounds(
     height: f64,
     tab: Option<u32>,
 ) -> bool {
+    bounds_tab(&app, tab, x, y, width, height)
+}
+
+pub(crate) fn bounds_tab(app: &tauri::AppHandle, tab: Option<u32>, x: f64, y: f64, width: f64, height: f64) -> bool {
     if let Some(view) = app.get_webview(&browser_tab_label(tab)) {
         let _ = view.set_position(tauri::LogicalPosition::new(x, y));
         let _ = view.set_size(tauri::LogicalSize::new(width.max(200.0), height.max(150.0)));
@@ -544,6 +611,10 @@ fn browser_native_bounds(
 
 #[tauri::command]
 fn browser_native_show(app: tauri::AppHandle, tab: Option<u32>, visible: bool) -> bool {
+    show_tab(&app, tab, visible)
+}
+
+pub(crate) fn show_tab(app: &tauri::AppHandle, tab: Option<u32>, visible: bool) -> bool {
     if let Some(view) = app.get_webview(&browser_tab_label(tab)) {
         return if visible { view.show() } else { view.hide() }.is_ok();
     }
@@ -556,6 +627,10 @@ fn browser_native_navigate(
     url: String,
     tab: Option<u32>,
 ) -> Result<bool, String> {
+    navigate_tab(&app, tab, &url)
+}
+
+pub(crate) fn navigate_tab(app: &tauri::AppHandle, tab: Option<u32>, url: &str) -> Result<bool, String> {
     let trimmed = url.trim();
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed == "about:blank") {
         return Err("URL nao permitida no navegador nativo".to_string());
@@ -570,6 +645,10 @@ fn browser_native_navigate(
 
 #[tauri::command]
 fn browser_native_close(app: tauri::AppHandle, tab: Option<u32>) -> bool {
+    close_tab(&app, tab)
+}
+
+pub(crate) fn close_tab(app: &tauri::AppHandle, tab: Option<u32>) -> bool {
     if let Some(view) = app.get_webview(&browser_tab_label(tab)) {
         return view.close().is_ok();
     }
@@ -582,8 +661,12 @@ fn browser_native_eval(
     script: String,
     tab: Option<u32>,
 ) -> Result<bool, String> {
+    eval_tab(&app, tab, &script)
+}
+
+pub(crate) fn eval_tab(app: &tauri::AppHandle, tab: Option<u32>, script: &str) -> Result<bool, String> {
     if let Some(view) = app.get_webview(&browser_tab_label(tab)) {
-        view.eval(&script).map_err(|e| e.to_string())?;
+        view.eval(script).map_err(|e| e.to_string())?;
         return Ok(true);
     }
     Ok(false)
@@ -591,6 +674,10 @@ fn browser_native_eval(
 
 #[tauri::command]
 fn browser_native_zoom(app: tauri::AppHandle, tab: Option<u32>, scale: f64) -> bool {
+    zoom_tab(&app, tab, scale)
+}
+
+pub(crate) fn zoom_tab(app: &tauri::AppHandle, tab: Option<u32>, scale: f64) -> bool {
     if let Some(view) = app.get_webview(&browser_tab_label(tab)) {
         return view.set_zoom(scale.clamp(0.25, 5.0)).is_ok();
     }
@@ -613,12 +700,20 @@ async fn browser_native_screenshot(
     tab: Option<u32>,
     path: String,
 ) -> Result<String, String> {
+    screenshot_tab(&app, tab, &path).await
+}
+
+pub(crate) async fn screenshot_tab(
+    app: &tauri::AppHandle,
+    tab: Option<u32>,
+    path: &str,
+) -> Result<String, String> {
     let view = app
         .get_webview(&browser_tab_label(tab))
         .ok_or_else(|| "aba do navegador nativo não encontrada".to_string())?;
     #[cfg(windows)]
     {
-        capture_preview_png(&view, &path).await
+        capture_preview_png(&view, path).await
     }
     #[cfg(not(windows))]
     {
@@ -636,12 +731,20 @@ async fn browser_native_pdf(
     tab: Option<u32>,
     path: String,
 ) -> Result<String, String> {
+    pdf_tab(&app, tab, &path).await
+}
+
+pub(crate) async fn pdf_tab(
+    app: &tauri::AppHandle,
+    tab: Option<u32>,
+    path: &str,
+) -> Result<String, String> {
     let view = app
         .get_webview(&browser_tab_label(tab))
         .ok_or_else(|| "aba do navegador nativo não encontrada".to_string())?;
     #[cfg(windows)]
     {
-        print_to_pdf(&view, &path).await
+        print_to_pdf(&view, path).await
     }
     #[cfg(not(windows))]
     {
@@ -947,6 +1050,11 @@ fn main() {
             pending_deep_link: std::sync::Mutex::new(initial_deep_link),
         })
         .setup(|app| {
+            // Executor do navegador no processo desktop: heartbeat +
+            // fila da ponte, sem depender de global JS no painel.
+            if let Some(state) = app.try_state::<DesktopState>() {
+                browser_executor::spawn(app.handle().clone(), state.server_url.clone());
+            }
             if std::env::var_os("ONETHY_DEV_MODE").is_none() {
                 let _ = onethy_core::v2_engine::register_deep_link_v2(None);
             }
