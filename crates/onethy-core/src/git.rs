@@ -16,7 +16,8 @@ const MAX_UNTRACKED_BYTES: usize = 256 * 1024;
 
 async fn git_cmd(cwd: &Path, args: &[&str]) -> Result<(i32, String, String), String> {
     let mut cmd = Command::new("git");
-    cmd.arg("-c")
+    cmd.arg("--no-optional-locks")
+        .arg("-c")
         .arg("core.quotepath=false")
         .args(args)
         .current_dir(cwd)
@@ -27,7 +28,10 @@ async fn git_cmd(cwd: &Path, args: &[&str]) -> Result<(i32, String, String), Str
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let out = cmd.output().await.map_err(|e| e.to_string())?;
+    let out = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
+        .await
+        .map_err(|_| "git: timeout de 15s".to_string())?
+        .map_err(|e| e.to_string())?;
     Ok((
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).to_string(),
@@ -162,6 +166,13 @@ fn synthetic_added_patch(rel_path: &str, root: &Path) -> Option<(String, u64, bo
     if !meta.is_file() {
         return None;
     }
+    if meta.len() > 1024 * 1024 {
+        // Não lê arquivo gigante inteiro só pra gerar patch truncado.
+        let patch = format!(
+            "diff --git a/{rel_path} b/{rel_path}\nnew file mode 100644\nBinary files /dev/null and b/{rel_path} differ\n"
+        );
+        return Some((patch, 0, true, true));
+    }
     let bytes = std::fs::read(&full).ok()?;
     if bytes.iter().take(8192).any(|&b| b == 0) {
         let patch = format!(
@@ -187,18 +198,86 @@ fn synthetic_added_patch(rel_path: &str, root: &Path) -> Option<(String, u64, bo
     Some((patch, count, false, truncated))
 }
 
+fn git_dir_for(cwd: &Path) -> Option<PathBuf> {
+    for ancestor in cwd.ancestors() {
+        let dot = ancestor.join(".git");
+        if dot.is_dir() {
+            return Some(dot);
+        }
+        if dot.is_file() {
+            // Worktree/submodule: arquivo "gitdir: <path>".
+            let text = std::fs::read_to_string(&dot).ok()?;
+            let raw = text.trim().strip_prefix("gitdir:")?.trim();
+            let path = PathBuf::from(raw);
+            return Some(if path.is_absolute() { path } else { ancestor.join(path) });
+        }
+    }
+    None
+}
+
+/// Fingerprint do .git relevante pra branch: HEAD + origin/HEAD +
+/// packed-refs (conteúdo pequeno/mtime). Trocar de branch invalida na hora.
+fn vcs_fingerprint(cwd: &Path) -> String {
+    let Some(git_dir) = git_dir_for(cwd) else { return "nogit".to_string() };
+    let mut parts = Vec::new();
+    for rel in ["HEAD", "refs/remotes/origin/HEAD"] {
+        parts.push(std::fs::read_to_string(git_dir.join(rel)).unwrap_or_default());
+    }
+    let packed_mtime = std::fs::metadata(git_dir.join("packed-refs"))
+        .and_then(|m| m.modified()).ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis()).unwrap_or(0);
+    format!("{}|{}|{packed_mtime}", parts[0].trim(), parts[1].trim())
+}
+
+type VcsCache = std::sync::Mutex<HashMap<String, (std::time::Instant, String, VcsInfoV2)>>;
+
+fn vcs_cache() -> &'static VcsCache {
+    static CACHE: std::sync::OnceLock<VcsCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
 pub async fn vcs_info(cwd: &Path) -> VcsInfoV2 {
-    if !is_git_repo(cwd).await {
+    // Cache por diretório + fingerprint do .git (TTL 10s de segurança):
+    // /api/vcs era 3-4 processos git sequenciais a cada chamada (1,3-8,3s
+    // no Windows do dono). Hit = zero processo git.
+    let cache_key = cwd.to_string_lossy().to_string();
+    let fingerprint = vcs_fingerprint(cwd);
+    if let Ok(guard) = vcs_cache().lock() {
+        if let Some((ts, fp, info)) = guard.get(&cache_key) {
+            if fp == &fingerprint && ts.elapsed() <= std::time::Duration::from_secs(10) {
+                return info.clone();
+            }
+        }
+    }
+    let info = vcs_info_uncached(cwd).await;
+    if let Ok(mut guard) = vcs_cache().lock() {
+        if guard.len() > 64 { guard.clear(); }
+        guard.insert(cache_key, (std::time::Instant::now(), fingerprint, info.clone()));
+    }
+    info
+}
+
+async fn vcs_info_uncached(cwd: &Path) -> VcsInfoV2 {
+    if !has_git_repo(cwd) {
         return VcsInfoV2 {
             provider: None,
-            branch: VcsBranchInfoV2 {
-                current: None,
-                default: None,
-            },
+            branch: VcsBranchInfoV2 { current: None, default: None },
         };
     }
-    let current = git_cmd(cwd, &["symbolic-ref", "--short", "HEAD"])
-        .await
+    // Comandos independentes em paralelo (antes sequenciais).
+    let (inside, current_ref, default_ref) = tokio::join!(
+        git_cmd(cwd, &["rev-parse", "--is-inside-work-tree"]),
+        git_cmd(cwd, &["symbolic-ref", "--short", "HEAD"]),
+        git_cmd(cwd, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]),
+    );
+    if !matches!(inside, Ok((0, ref stdout, _)) if stdout.trim() == "true") {
+        return VcsInfoV2 {
+            provider: None,
+            branch: VcsBranchInfoV2 { current: None, default: None },
+        };
+    }
+    let current = current_ref
         .ok()
         .filter(|(c, _, _)| *c == 0)
         .map(|(_, s, _)| s.trim().to_string())
@@ -213,23 +292,17 @@ pub async fn vcs_info(cwd: &Path) -> VcsInfoV2 {
             .map(|(_, s, _)| s.trim().to_string())
             .filter(|s| !s.is_empty() && s != "HEAD")
     };
-    let default_branch = git_cmd(cwd, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
-        .await
+    let default_branch = default_ref
         .ok()
         .filter(|(c, _, _)| *c == 0)
         .map(|(_, s, _)| {
-            s.trim()
-                .strip_prefix("origin/")
-                .unwrap_or(s.trim())
-                .to_string()
+            s.trim().strip_prefix("origin/").unwrap_or(s.trim()).to_string()
         })
+        .filter(|s| !s.is_empty())
         .or_else(|| current.clone());
     VcsInfoV2 {
         provider: Some("git".to_string()),
-        branch: VcsBranchInfoV2 {
-            current,
-            default: default_branch,
-        },
+        branch: VcsBranchInfoV2 { current, default: default_branch },
     }
 }
 

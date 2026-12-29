@@ -8,17 +8,20 @@
 //! script gerado internamente (nunca eval arbitrário do modelo) que posta o
 //! resultado de volta para o server local.
 //!
-//! Limites honestos: sem screenshot, sem captura de network/recording
-//! (isso exige CDP, que o WebView nativo não expõe) — essas tools retornam
-//! erro claro. Páginas com CSP muito restritiva podem bloquear o retorno
-//! do script injetado.
+//! Network/console/demonstrate usam hooks instalados na página (fetch/XHR,
+//! console e eventos do usuário): capturam o que passa pelo JavaScript da
+//! página, não tudo que um CDP capturaria (documento inicial, imagens,
+//! WebSocket e requests de outras origens/frames podem faltar). Recording
+//! é uma sequência de frames PNG com manifesto, não vídeo. Páginas com CSP
+//! muito restritiva podem bloquear o retorno do script injetado.
 
 use crate::{Tool, ToolContext, ToolError, ToolExecutionResult, ToolRegistry};
 use async_trait::async_trait;
 use onethy_protocol::ToolDefinition;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
@@ -41,6 +44,43 @@ struct BridgeState {
     ui_url: String,
     /// Metadados por aba (título/favicon) reportados pelo script injetado.
     meta: HashMap<u32, Value>,
+    agent_state: String,
+    active_action: Option<String>,
+    active_command: Option<String>,
+    active_since_ms: Option<u64>,
+    handoff: Option<Value>,
+    network_enabled: bool,
+    network_started_ms: Option<u64>,
+    network_entries: Vec<Value>,
+    console_enabled: bool,
+    console_entries: Vec<Value>,
+    demonstrate_enabled: bool,
+    demonstrate_steps: Vec<Value>,
+    last_dialog: Option<Value>,
+}
+
+#[derive(Default)]
+struct RecordingState {
+    active: bool,
+    dir: Option<std::path::PathBuf>,
+    frames: Vec<Value>,
+    started_ms: Option<u64>,
+    interval_ms: u64,
+    max_frames: usize,
+    error: Option<String>,
+    stop: Option<Arc<AtomicBool>>,
+}
+
+fn recording_state() -> &'static Mutex<RecordingState> {
+    static STATE: OnceLock<Mutex<RecordingState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(RecordingState::default()))
+}
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn state() -> &'static Mutex<BridgeState> {
@@ -58,12 +98,40 @@ pub fn heartbeat(open: bool, url: &str) {
 }
 
 pub fn status() -> Value {
+    let recording = recording_status();
     match state().lock() {
         Ok(s) => json!({
             "desktop_connected": s.last_heartbeat.map(|t| t.elapsed() < HEARTBEAT_FRESH).unwrap_or(false),
             "browser_open": s.ui_open,
             "url": s.ui_url,
             "queued": s.queue.len(),
+            "agent_state": if s.agent_state.is_empty() { "idle" } else { &s.agent_state },
+            "badge": match s.agent_state.as_str() {
+                "running" => "RUN",
+                "waiting" => "WAIT",
+                "paused" => "PAUSED",
+                _ if s.ui_open => "ON",
+                _ => "OFF",
+            },
+            "active_action": s.active_action,
+            "active_command": s.active_command,
+            "active_since_ms": s.active_since_ms,
+            "handoff": s.handoff,
+            "network": {
+                "enabled": s.network_enabled,
+                "started_ms": s.network_started_ms,
+                "entries": s.network_entries.len(),
+            },
+            "console": {
+                "enabled": s.console_enabled,
+                "entries": s.console_entries.len(),
+            },
+            "demonstrate": {
+                "enabled": s.demonstrate_enabled,
+                "steps": s.demonstrate_steps.len(),
+            },
+            "recording": recording,
+            "last_dialog": s.last_dialog,
             "meta": s.meta.iter().map(|(k, v)| (k.to_string(), v.clone())).collect::<serde_json::Map<_, _>>(),
         }),
         Err(_) => json!({ "desktop_connected": false, "browser_open": false, "url": "", "queued": 0 }),
@@ -90,7 +158,21 @@ pub fn take_pending() -> Vec<BrowserCommand> {
 /// UI (ou o script injetado na página) devolve o resultado de um comando.
 pub fn complete(id: &str, result: Result<Value, String>) -> bool {
     let waiter = match state().lock() {
-        Ok(mut s) => s.waiters.remove(id),
+        Ok(mut s) => {
+            if s.handoff.as_ref().and_then(|h| h.get("id")).and_then(Value::as_str) == Some(id) {
+                s.handoff = None;
+                s.agent_state = "idle".to_string();
+            }
+            if s.active_command.as_deref() == Some(id) {
+                s.active_command = None;
+                s.active_action = None;
+                s.active_since_ms = None;
+                if s.handoff.is_none() && s.agent_state != "paused" {
+                    s.agent_state = "idle".to_string();
+                }
+            }
+            s.waiters.remove(id)
+        }
         Err(_) => None,
     };
     match waiter {
@@ -98,6 +180,226 @@ pub fn complete(id: &str, result: Result<Value, String>) -> bool {
         None => false,
     }
 }
+
+fn redact_url(raw: &str) -> String {
+    let sensitive = ["token", "key", "secret", "password", "passwd", "auth", "session", "code", "signature", "credential"];
+    let (base, query) = match raw.split_once('?') {
+        Some((base, query)) => (base, Some(query.split('#').next().unwrap_or_default())),
+        None => (raw.split('#').next().unwrap_or(raw), None),
+    };
+    // Segmentos longos/opacos de path costumam ser token de reset/download.
+    let base = base.split('/').map(|seg| {
+        let tokenish = seg.len() >= 32 && seg.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c));
+        if tokenish { "[redacted]".to_string() } else { seg.to_string() }
+    }).collect::<Vec<_>>().join("/");
+    match query {
+        Some(query) if !query.is_empty() => {
+            let redacted: Vec<String> = query.split('&').map(|pair| {
+                let (k, _) = pair.split_once('=').unwrap_or((pair, ""));
+                if sensitive.iter().any(|word| k.to_ascii_lowercase().contains(word)) {
+                    format!("{k}=[redacted]")
+                } else { pair.to_string() }
+            }).collect();
+            format!("{base}?{}", redacted.join("&"))
+        }
+        _ => base,
+    }
+}
+
+/// Telemetria dos hooks na página: network (fetch/XHR), console, dialog e
+/// passos do demonstrate. Sem headers/body: só metadados redigidos.
+pub fn record_telemetry(kind: &str, mut entry: Value) {
+    if let Some(obj) = entry.as_object_mut() {
+        obj.entry("at_ms".to_string()).or_insert_with(|| json!(now_ms()));
+        if let Some(url) = obj.get("url").and_then(Value::as_str).map(str::to_string) {
+            obj.insert("url".to_string(), json!(redact_url(&url)));
+        }
+        // Nunca persistir valores sensíveis vindos da página.
+        for key in ["headers", "body", "request_body", "response_body", "value", "password"] {
+            obj.remove(key);
+        }
+    }
+    if let Ok(mut s) = state().lock() {
+        match kind {
+            "network" if s.network_enabled => {
+                s.network_entries.push(entry);
+                if s.network_entries.len() > 1000 { s.network_entries.drain(..200); }
+            }
+            "console" if s.console_enabled => {
+                s.console_entries.push(entry);
+                if s.console_entries.len() > 500 { s.console_entries.drain(..100); }
+            }
+            "demonstrate" if s.demonstrate_enabled => {
+                s.demonstrate_steps.push(entry);
+                if s.demonstrate_steps.len() > 500 { s.demonstrate_steps.drain(..100); }
+            }
+            "dialog" => { s.last_dialog = Some(entry); }
+            _ => {}
+        }
+    }
+}
+
+pub fn set_capture(kind: &str, enabled: bool, clear: bool) {
+    if let Ok(mut s) = state().lock() {
+        match kind {
+            "network" => {
+                s.network_enabled = enabled;
+                s.network_started_ms = enabled.then(now_ms);
+                if clear { s.network_entries.clear(); }
+            }
+            "console" => {
+                s.console_enabled = enabled;
+                if clear { s.console_entries.clear(); }
+            }
+            "demonstrate" => {
+                s.demonstrate_enabled = enabled;
+                if clear { s.demonstrate_steps.clear(); }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn capture_entries(kind: &str) -> Vec<Value> {
+    state().lock().map(|s| match kind {
+        "network" => s.network_entries.clone(),
+        "console" => s.console_entries.clone(),
+        "demonstrate" => s.demonstrate_steps.clone(),
+        _ => Vec::new(),
+    }).unwrap_or_default()
+}
+
+/// Usuário retoma a aba (kill-switch): completa o comando ativo/handoff
+/// com erro claro. O script já injetado pode terminar na página, mas o
+/// agente é liberado imediatamente e o estado vira paused.
+pub fn cancel_active(reason: &str) -> bool {
+    let (id, waiter) = match state().lock() {
+        Ok(mut s) => {
+            let id = s.handoff.as_ref()
+                .and_then(|h| h.get("id")).and_then(Value::as_str).map(str::to_string)
+                .or_else(|| s.active_command.clone());
+            let waiter = id.as_ref().and_then(|id| s.waiters.remove(id));
+            if let Some(id) = &id { s.queue.retain(|c| &c.id != id); }
+            s.handoff = None;
+            s.agent_state = "paused".to_string();
+            s.active_action = None;
+            s.active_command = None;
+            s.active_since_ms = None;
+            (id, waiter)
+        }
+        Err(_) => (None, None),
+    };
+    match (id, waiter) {
+        (Some(_), Some(tx)) => tx.send(Err(format!("retomado pelo usuário: {reason}"))).is_ok(),
+        _ => false,
+    }
+}
+
+pub fn recording_status() -> Value {
+    match recording_state().lock() {
+        Ok(r) => json!({
+            "active": r.active,
+            "dir": r.dir.as_ref().map(|d| d.display().to_string()),
+            "frames": r.frames.len(),
+            "started_ms": r.started_ms,
+            "interval_ms": r.interval_ms,
+            "max_frames": r.max_frames,
+            "error": r.error,
+            "format": "png-frames+manifest",
+        }),
+        Err(_) => json!({ "active": false, "frames": 0 }),
+    }
+}
+
+fn write_recording_manifest(dir: &std::path::Path, frames: &[Value], started_ms: Option<u64>, interval_ms: u64) {
+    let manifest = json!({
+        "format": "onethy-browser-recording",
+        "kind": "png-frames",
+        "started_ms": started_ms,
+        "interval_ms": interval_ms,
+        "frames": frames,
+        "note": "Sequência de frames PNG do viewport; não é vídeo nem inclui áudio/cursor.",
+    });
+    let _ = std::fs::write(dir.join("manifest.json"), manifest.to_string());
+}
+
+pub async fn start_recording(dir: std::path::PathBuf, interval_ms: u64, max_frames: usize) -> Result<Value, String> {
+    if !desktop_connected() {
+        return Err("navegador nativo indisponível: abra o OnethyCode desktop e clique em Navegador".to_string());
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    {
+        let mut r = recording_state().lock().map_err(|_| "recording lock poisoned".to_string())?;
+        if r.active { return Err("recording já está ativo".to_string()); }
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        *r = RecordingState {
+            active: true,
+            dir: Some(dir.clone()),
+            frames: Vec::new(),
+            started_ms: Some(now_ms()),
+            interval_ms,
+            max_frames,
+            error: None,
+            stop: Some(Arc::clone(&stop)),
+        };
+    }
+    tokio::spawn(async move {
+        let mut index = 0usize;
+        while !stop.load(Ordering::SeqCst) && index < max_frames {
+            index += 1;
+            let frame_name = format!("frame-{index:04}.png");
+            let frame_path = dir.join(&frame_name);
+            let started = now_ms();
+            match dispatch("screenshot", json!({ "path": frame_path.display().to_string() })).await {
+                Ok(_) => {
+                    let frame = json!({
+                        "index": index,
+                        "file": frame_name,
+                        "path": frame_path.display().to_string(),
+                        "at_ms": started,
+                    });
+                    let snapshot = if let Ok(mut r) = recording_state().lock() {
+                        r.frames.push(frame);
+                        (r.frames.clone(), r.started_ms)
+                    } else { (Vec::new(), None) };
+                    write_recording_manifest(&dir, &snapshot.0, snapshot.1, interval_ms);
+                }
+                Err(err) => {
+                    if let Ok(mut r) = recording_state().lock() { r.error = Some(err); }
+                    break;
+                }
+            }
+            if index < max_frames {
+                tokio::time::sleep(Duration::from_millis(interval_ms)).await;
+            }
+        }
+        if let Ok(mut r) = recording_state().lock() {
+            r.active = false;
+            r.stop = None;
+            write_recording_manifest(&dir, &r.frames.clone(), r.started_ms, interval_ms);
+        }
+    });
+    Ok(recording_status())
+}
+
+pub async fn stop_recording() -> Value {
+    let stop = recording_state().lock().ok().and_then(|r| r.stop.clone());
+    if let Some(stop) = stop { stop.store(true, Ordering::SeqCst); }
+    // Espera o frame em andamento fechar (screenshot tem timeout próprio).
+    for _ in 0..100 {
+        if !recording_status()["active"].as_bool().unwrap_or(false) { break; }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut out = recording_status();
+    if let Ok(r) = recording_state().lock() {
+        out["frame_files"] = json!(r.frames);
+        if let Some(dir) = &r.dir {
+            out["manifest"] = json!(dir.join("manifest.json").display().to_string());
+        }
+    }
+    out
+}
+
 
 fn desktop_connected() -> bool {
     state()
@@ -112,6 +414,10 @@ fn desktop_connected() -> bool {
 
 /// Enfileira uma ação estruturada e aguarda a UI desktop executar.
 pub async fn dispatch(action: &str, args: Value) -> Result<Value, String> {
+    dispatch_timeout(action, args, COMMAND_TIMEOUT).await
+}
+
+pub async fn dispatch_timeout(action: &str, args: Value, timeout: Duration) -> Result<Value, String> {
     if !desktop_connected() {
         return Err(
             "navegador nativo indisponível: abra o OnethyCode desktop (a UI precisa estar rodando) \
@@ -124,25 +430,54 @@ pub async fn dispatch(action: &str, args: Value) -> Result<Value, String> {
     {
         let mut s = state().lock().map_err(|_| "browser bridge lock poisoned".to_string())?;
         s.waiters.insert(id.clone(), tx);
+        s.active_command = Some(id.clone());
+        s.active_action = Some(action.to_string());
+        s.active_since_ms = Some(now_ms());
+        if action == "handoff" {
+            s.agent_state = "waiting".to_string();
+            s.handoff = Some(json!({
+                "id": id,
+                "message": args.get("message").and_then(Value::as_str).unwrap_or("Sua vez: conclua a ação na página e clique em Continue."),
+                "reason": args.get("reason").and_then(Value::as_str).unwrap_or("human_action"),
+                "url": s.ui_url,
+                "started_ms": now_ms(),
+                "timeout_ms": timeout.as_millis() as u64,
+            }));
+        } else if s.handoff.is_none() {
+            s.agent_state = "running".to_string();
+        }
         s.queue.push_back(BrowserCommand {
             id: id.clone(),
             action: action.to_string(),
             args,
         });
     }
-    match tokio::time::timeout(COMMAND_TIMEOUT, rx).await {
+    match tokio::time::timeout(timeout, rx).await {
         Ok(Ok(result)) => result,
         Ok(Err(_)) => Err("navegador nativo: canal de resultado fechado".to_string()),
         Err(_) => {
             if let Ok(mut s) = state().lock() {
                 s.waiters.remove(&id);
                 s.queue.retain(|c| c.id != id);
+                if s.handoff.as_ref().and_then(|h| h.get("id")).and_then(Value::as_str) == Some(&id) {
+                    s.handoff = None;
+                }
+                if s.active_command.as_deref() == Some(&id) {
+                    s.active_command = None;
+                    s.active_action = None;
+                    s.active_since_ms = None;
+                }
+                s.agent_state = "idle".to_string();
             }
-            Err(format!(
-                "navegador nativo: timeout de {}s esperando a UI desktop executar `{action}`. \
-                 Verifique se o drawer Navegador está aberto e a página carregou.",
-                COMMAND_TIMEOUT.as_secs()
-            ))
+            if action == "handoff" {
+                Err("handoff: timeout esperando o usuário clicar em Continue".to_string())
+            } else {
+                Err(format!(
+                    "navegador nativo: timeout de {}s esperando a UI desktop executar `{action}`. \
+                     Verifique se o drawer Navegador está aberto e a página carregou.",
+                    timeout.as_secs()
+                ))
+            }
         }
     }
 }
@@ -180,95 +515,286 @@ impl Tool for BrowserTool {
 
     async fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
         if self.name == "browser_status" {
-            return Ok(ToolExecutionResult {
-                output: status().to_string(),
-                is_error: false,
-            });
-        }
-        // Limitações reais da plataforma WebView (sem CDP): erro claro,
-        // sem fingir: é limitação do WebView nativo, sem caminho alternativo.
-        if let Some(reason) = unsupported_reason(self.name) {
-            return Ok(ToolExecutionResult {
-                output: reason.to_string(),
-                is_error: true,
-            });
+            return Ok(ok_json(status()));
         }
         let action = self.name.strip_prefix("browser_").unwrap_or(self.name);
         let mut args = args;
+        let workspace = _ctx.workspace_dir.clone();
+
+        // Ações resolvidas na ponte (sem executor): estado/capturas locais.
+        match action {
+            "network" | "console" | "demonstrate" => {
+                let mode = args.get("mode").and_then(Value::as_str).unwrap_or("list");
+                match mode {
+                    "start" => {
+                        set_capture(action, true, args.get("clear").and_then(Value::as_bool).unwrap_or(true));
+                        let installed = dispatch("capture", json!({ "kind": action, "enabled": true })).await;
+                        return Ok(ok_json(json!({
+                            "capturing": true, "kind": action,
+                            "hook": installed.map(|_| "installed").unwrap_or("pending_next_page_load"),
+                            "scope": if action == "network" { "fetch/XHR da página (sem documento inicial, imagens, WebSocket ou frames de outra origem)" } else { "eventos da página atual e próximas navegações" },
+                        })));
+                    }
+                    "stop" | "list" => {
+                        if mode == "stop" {
+                            set_capture(action, false, false);
+                            let _ = dispatch("capture", json!({ "kind": action, "enabled": false })).await;
+                        }
+                        let entries = capture_entries(action);
+                        let mut out = json!({
+                            "kind": action, "capturing": mode != "stop" && status()[action]["enabled"].as_bool().unwrap_or(false),
+                            "count": entries.len(), "entries": entries,
+                        });
+                        if action == "network" && (args.get("export").and_then(Value::as_bool).unwrap_or(mode == "stop")) {
+                            let dir = workspace.join(".onethy-browser");
+                            let _ = std::fs::create_dir_all(&dir);
+                            let path = dir.join(format!("network-{}.har", now_ms()));
+                            let har = har_document(&capture_entries("network"));
+                            if std::fs::write(&path, har.to_string()).is_ok() {
+                                out["har_path"] = json!(path.display().to_string());
+                            }
+                        }
+                        return Ok(ok_json(out));
+                    }
+                    "clear" => {
+                        set_capture(action, status()[action]["enabled"].as_bool().unwrap_or(false), true);
+                        return Ok(ok_json(json!({ "kind": action, "cleared": true })));
+                    }
+                    _ => return Err(ToolError::InvalidArgs(format!("mode inválido para {action}: {mode}"))),
+                }
+            }
+            "recording" => {
+                let mode = args.get("mode").and_then(Value::as_str).unwrap_or("status");
+                return Ok(match mode {
+                    "start" => {
+                        let dir = workspace.join(".onethy-browser")
+                            .join(format!("recording-{}", now_ms()));
+                        let interval = args.get("interval_ms").and_then(Value::as_u64).unwrap_or(1000).clamp(250, 5000);
+                        let max_frames = args.get("max_frames").and_then(Value::as_u64).unwrap_or(120).clamp(1, 600) as usize;
+                        match start_recording(dir, interval, max_frames).await {
+                            Ok(v) => ok_json(v),
+                            Err(e) => err_text(e),
+                        }
+                    }
+                    "stop" => ok_json(stop_recording().await),
+                    "status" => ok_json(recording_status()),
+                    _ => err_text(format!("mode inválido para recording: {mode}")),
+                });
+            }
+            "screenshot_diff" => {
+                return Ok(match screenshot_diff(&workspace, &args).await {
+                    Ok(v) => ok_json(v),
+                    Err(e) => err_text(e),
+                });
+            }
+            "handoff" => {
+                let timeout_ms = args.get("timeout_ms").and_then(Value::as_u64).unwrap_or(600_000).clamp(1_000, 600_000);
+                return Ok(match dispatch_timeout("handoff", args, Duration::from_millis(timeout_ms)).await {
+                    Ok(v) => ok_json(v),
+                    Err(e) => err_text(e),
+                });
+            }
+            _ => {}
+        }
+
         if action == "upload" {
-            // Lê o arquivo no Rust e manda base64 pra UI montar o File no input.
-            let raw_path = args
-                .get("path")
-                .and_then(Value::as_str)
-                .ok_or_else(|| ToolError::InvalidArgs("path é obrigatório".to_string()))?;
-            let path = _ctx.workspace_dir.join(raw_path);
-            let bytes = std::fs::read(&path).map_err(|e| {
-                ToolError::Execution(format!("não consegui ler {}: {e}", path.display()))
-            })?;
-            if bytes.len() > 5 * 1024 * 1024 {
-                return Err(ToolError::InvalidArgs(
-                    "arquivo acima de 5MB para upload no navegador nativo".to_string(),
-                ));
+            // Um ou vários arquivos: lê no Rust, manda base64 pra UI montar File(s).
+            let mut raw_paths: Vec<String> = args.get("paths").and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            if let Some(path) = args.get("path").and_then(Value::as_str) {
+                raw_paths.insert(0, path.to_string());
+            }
+            if raw_paths.is_empty() {
+                return Err(ToolError::InvalidArgs("path ou paths é obrigatório".to_string()));
             }
             use base64::Engine as _;
-            args["filename"] = json!(path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "upload.bin".to_string()));
-            args["content_b64"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes));
+            let mut files = Vec::new();
+            let mut total = 0usize;
+            for raw_path in raw_paths {
+                let path = workspace.join(&raw_path);
+                let bytes = std::fs::read(&path).map_err(|e| {
+                    ToolError::Execution(format!("não consegui ler {}: {e}", path.display()))
+                })?;
+                total += bytes.len();
+                if bytes.len() > 10 * 1024 * 1024 || total > 20 * 1024 * 1024 {
+                    return Err(ToolError::InvalidArgs(
+                        "upload acima do limite (10MB por arquivo, 20MB total) no navegador nativo".to_string(),
+                    ));
+                }
+                files.push(json!({
+                    "filename": path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "upload.bin".to_string()),
+                    "content_b64": base64::engine::general_purpose::STANDARD.encode(bytes),
+                }));
+            }
+            args["files"] = json!(files);
             if let Some(obj) = args.as_object_mut() {
                 obj.remove("path");
+                obj.remove("paths");
             }
         }
-        if action == "screenshot" {
-            // PNG no workspace: path opcional relativo, senão pasta própria.
-            let dir = _ctx.workspace_dir.join(".onethy-browser");
+        if action == "screenshot" || action == "pdf" {
+            let ext = if action == "pdf" { "pdf" } else { "png" };
+            let dir = workspace.join(".onethy-browser");
             let _ = std::fs::create_dir_all(&dir);
             let name = args.get("path").and_then(Value::as_str)
-                .map(|p| p.rsplit(['/', '\\']).next().unwrap_or("screenshot.png").to_string())
-                .filter(|n| n.ends_with(".png"))
-                .unwrap_or_else(|| format!("screenshot-{}.png",
-                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis()).unwrap_or(0)));
+                .map(|p| p.rsplit(['/', '\\']).next().unwrap_or("capture").to_string())
+                .filter(|n| n.to_ascii_lowercase().ends_with(&format!(".{ext}")))
+                .unwrap_or_else(|| format!("{action}-{}.{ext}", now_ms()));
             args["path"] = json!(dir.join(name).display().to_string());
         }
         if action == "navigate" {
-            let raw = args
-                .get("url")
-                .and_then(Value::as_str)
+            let raw = args.get("url").and_then(Value::as_str)
                 .ok_or_else(|| ToolError::InvalidArgs("url é obrigatória".to_string()))?;
-            let url = validate_http_url(raw)?;
-            args["url"] = json!(url);
+            args["url"] = json!(validate_http_url(raw)?);
         }
-        match dispatch(action, args).await {
-            Ok(value) => Ok(ToolExecutionResult {
-                output: value.to_string(),
-                is_error: false,
-            }),
-            Err(message) => Ok(ToolExecutionResult {
-                output: message,
-                is_error: true,
-            }),
-        }
+        Ok(match dispatch(action, args).await {
+            Ok(value) => ok_json(value),
+            Err(message) => err_text(message),
+        })
     }
 }
 
-fn unsupported_reason(name: &str) -> Option<&'static str> {
-    match name {
-        "browser_screenshot_diff" => Some(
-            "screenshot_diff não é suportado (sem baseline gerenciado); use browser_screenshot e compare os arquivos.",
-        ),
-        "browser_pdf" => Some(
-            "pdf não é suportado no WebView nativo (sem API de impressão/captura no Tauri).",
-        ),
-        "browser_network" => Some(
-            "network não é suportado no WebView nativo (captura de rede exige CDP, que o WebView não expõe).",
-        ),
-        "browser_recording" => Some(
-            "recording não é suportado no WebView nativo (gravação de aba exige CDP, que o WebView não expõe).",
-        ),
-        _ => None,
+fn ok_json(value: Value) -> ToolExecutionResult {
+    ToolExecutionResult { output: value.to_string(), is_error: false }
+}
+
+fn err_text(message: String) -> ToolExecutionResult {
+    ToolExecutionResult { output: message, is_error: true }
+}
+
+fn har_document(entries: &[Value]) -> Value {
+    let har_entries: Vec<Value> = entries.iter().map(|e| {
+        let duration = e.get("duration_ms").and_then(Value::as_f64).unwrap_or(0.0);
+        json!({
+            "startedDateTime": e.get("started_at").cloned().unwrap_or_else(|| json!(chrono::Utc::now().to_rfc3339())),
+            "time": duration,
+            "request": {
+                "method": e.get("method").cloned().unwrap_or_else(|| json!("GET")),
+                "url": e.get("url").cloned().unwrap_or_else(|| json!("")),
+                "httpVersion": "HTTP/1.1",
+                "headers": [], "queryString": [], "cookies": [], "headersSize": -1, "bodySize": -1,
+            },
+            "response": {
+                "status": e.get("status").cloned().unwrap_or_else(|| json!(0)),
+                "statusText": e.get("status_text").cloned().unwrap_or_else(|| json!("")),
+                "httpVersion": "HTTP/1.1",
+                "headers": [], "cookies": [],
+                "content": { "size": e.get("size").cloned().unwrap_or_else(|| json!(-1)), "mimeType": e.get("mime").cloned().unwrap_or_else(|| json!("")) },
+                "redirectURL": "", "headersSize": -1, "bodySize": -1,
+            },
+            "cache": {},
+            "timings": { "send": 0, "wait": duration, "receive": 0 },
+            "_onethy": { "initiator": e.get("initiator").cloned().unwrap_or(Value::Null), "note": "fetch/XHR hook; headers/body omitidos" },
+        })
+    }).collect();
+    json!({
+        "log": {
+            "version": "1.2",
+            "creator": { "name": "OnethyCode native browser", "version": "1" },
+            "pages": [],
+            "entries": har_entries,
+        }
+    })
+}
+
+fn browser_file(workspace: &std::path::Path, raw: Option<&str>, fallback: &str) -> std::path::PathBuf {
+    let dir = workspace.join(".onethy-browser");
+    let _ = std::fs::create_dir_all(&dir);
+    let name = raw
+        .map(|p| p.rsplit(['/', '\\']).next().unwrap_or(fallback).to_string())
+        .filter(|n| n.to_ascii_lowercase().ends_with(".png"))
+        .unwrap_or_else(|| fallback.to_string());
+    dir.join(name)
+}
+
+fn decode_png_rgba(path: &std::path::Path) -> Result<(u32, u32, Vec<u8>), String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let decoder = png::Decoder::new(std::io::BufReader::new(file));
+    let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; reader.output_buffer_size().ok_or("PNG grande demais")?];
+    let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
+    buf.truncate(info.buffer_size());
+    let (w, h) = (info.width, info.height);
+    let rgba: Vec<u8> = match info.color_type {
+        png::ColorType::Rgba => buf,
+        png::ColorType::Rgb => buf.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
+        png::ColorType::Grayscale => buf.iter().flat_map(|g| [*g, *g, *g, 255]).collect(),
+        png::ColorType::GrayscaleAlpha => buf.as_chunks::<2>().0.iter().flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
+        png::ColorType::Indexed => return Err("PNG indexado não suportado no diff".to_string()),
+    };
+    Ok((w, h, rgba))
+}
+
+fn write_png_rgba(path: &std::path::Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+    writer.write_image_data(rgba).map_err(|e| e.to_string())
+}
+
+async fn screenshot_diff(workspace: &std::path::Path, args: &Value) -> Result<Value, String> {
+    let baseline = browser_file(workspace, args.get("baseline").and_then(Value::as_str), "baseline.png");
+    let current = browser_file(workspace, args.get("current").and_then(Value::as_str), "current.png");
+    let threshold = args.get("threshold").and_then(Value::as_f64).unwrap_or(0.1).clamp(0.0, 1.0);
+    if !baseline.exists() {
+        dispatch("screenshot", json!({ "path": baseline.display().to_string() })).await?;
+        return Ok(json!({
+            "baseline_created": true, "baseline": baseline.display().to_string(),
+            "matches": Value::Null,
+            "note": "baseline criado a partir da aba atual; rode de novo para comparar",
+        }));
     }
+    if args.get("current").is_none() || !current.exists() {
+        dispatch("screenshot", json!({ "path": current.display().to_string() })).await?;
+    }
+    let (bw, bh, base) = decode_png_rgba(&baseline)?;
+    let (cw, ch, cur) = decode_png_rgba(&current)?;
+    let width = bw.max(cw);
+    let height = bh.max(ch);
+    let total = (width as u64) * (height as u64);
+    let mut changed = 0u64;
+    let mut delta_sum = 0f64;
+    let mut diff = vec![0u8; (width as usize) * (height as usize) * 4];
+    for y in 0..height {
+        for x in 0..width {
+            let idx = ((y * width + x) as usize) * 4;
+            let bp = if x < bw && y < bh {
+                let i = ((y * bw + x) as usize) * 4;
+                [base[i], base[i + 1], base[i + 2], base[i + 3]]
+            } else { [0, 0, 0, 0] };
+            let cp = if x < cw && y < ch {
+                let i = ((y * cw + x) as usize) * 4;
+                [cur[i], cur[i + 1], cur[i + 2], cur[i + 3]]
+            } else { [0, 0, 0, 0] };
+            let delta: f64 = (0..4).map(|c| (bp[c] as f64 - cp[c] as f64).abs() / 255.0).sum::<f64>() / 4.0;
+            delta_sum += delta;
+            if delta > threshold {
+                changed += 1;
+                diff[idx..idx + 4].copy_from_slice(&[255, 0, 64, 255]);
+            } else {
+                let gray = ((cp[0] as u16 + cp[1] as u16 + cp[2] as u16) / 3) as u8;
+                diff[idx..idx + 4].copy_from_slice(&[gray, gray, gray, 255]);
+            }
+        }
+    }
+    let diff_path = browser_file(workspace, args.get("diff_path").and_then(Value::as_str), "diff.png");
+    write_png_rgba(&diff_path, width, height, &diff)?;
+    let ratio = if total == 0 { 0.0 } else { changed as f64 / total as f64 };
+    Ok(json!({
+        "matches": changed == 0,
+        "baseline": baseline.display().to_string(),
+        "current": current.display().to_string(),
+        "diff_path": diff_path.display().to_string(),
+        "width": width, "height": height,
+        "baseline_size": [bw, bh], "current_size": [cw, ch],
+        "changed_pixels": changed, "total_pixels": total,
+        "changed_ratio": ratio,
+        "mean_delta": if total == 0 { 0.0 } else { delta_sum / total as f64 },
+        "threshold": threshold,
+    }))
 }
 
 pub fn register_browser_tools(registry: &mut ToolRegistry) {
@@ -281,29 +807,29 @@ pub fn register_browser_tools(registry: &mut ToolRegistry) {
         },
         BrowserTool {
             name: "browser_navigate",
-            description: "Abre uma URL http/https no navegador nativo embutido do OnethyCode desktop (abre o drawer se fechado).",
+            description: "Abre uma URL http/https no navegador nativo. Sem tab usa a aba ativa; new_tab=true cria aba do grupo Agentes; tab ativa/navega naquela aba.",
             schema: json!({
                 "type": "object",
-                "properties": { "url": { "type": "string" } },
+                "properties": { "url": { "type": "string" }, "tab": { "type": "integer" }, "new_tab": { "type": "boolean" }, "group": { "type": "string" } },
                 "required": ["url"]
             }),
             requires_approval: false,
         },
         BrowserTool {
             name: "browser_snapshot",
-            description: "Lê a página atual do navegador nativo: URL, título, texto visível e elementos interativos numerados (ref) para browser_click/browser_type.",
-            schema: json!({ "type": "object", "properties": {} }),
+            description: "Outline da página: URL, título, texto e elementos com refs estáveis e12 para click/fill/type. within limita ao seletor; limit limita itens; valores editáveis/senha não são expostos.",
+            schema: json!({ "type": "object", "properties": { "within": { "type": "string" }, "limit": { "type": "integer" } } }),
             requires_approval: false,
         },
         BrowserTool {
             name: "browser_click",
-            description: "Clica num elemento da página do navegador nativo por ref do snapshot, seletor CSS ou texto visível.",
+            description: "Clica por ref e12, seletor, texto ou ponto x/y. Falha nomeando o elemento que cobre o alvo, salvo force=true.",
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "ref": { "type": "integer" },
+                    "ref": { "type": ["integer", "string"], "description": "ref do snapshot, ex. e12" },
                     "selector": { "type": "string" },
-                    "text": { "type": "string" }
+                    "text": { "type": "string" }, "x": { "type": "number" }, "y": { "type": "number" }, "force": { "type": "boolean" }
                 }
             }),
             requires_approval: true,
@@ -314,7 +840,7 @@ pub fn register_browser_tools(registry: &mut ToolRegistry) {
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "ref": { "type": "integer" },
+                    "ref": { "type": ["integer", "string"], "description": "ref do snapshot, ex. e12" },
                     "selector": { "type": "string" },
                     "text": { "type": "string" },
                     "mode": { "type": "string", "enum": ["fill", "type"] },
@@ -332,7 +858,7 @@ pub fn register_browser_tools(registry: &mut ToolRegistry) {
                 "properties": {
                     "direction": { "type": "string", "enum": ["up", "down", "top", "bottom"] },
                     "amount": { "type": "integer" },
-                    "ref": { "type": "integer" }
+                    "ref": { "type": ["integer", "string"], "description": "ref do snapshot, ex. e12" }
                 }
             }),
             requires_approval: false,
@@ -361,7 +887,7 @@ pub fn register_browser_tools(registry: &mut ToolRegistry) {
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "ref": { "type": "integer" },
+                    "ref": { "type": ["integer", "string"], "description": "ref do snapshot, ex. e12" },
                     "selector": { "type": "string" },
                     "text": { "type": "string" },
                     "submit": { "type": "boolean" }
@@ -377,7 +903,7 @@ pub fn register_browser_tools(registry: &mut ToolRegistry) {
                 "type": "object",
                 "properties": {
                     "key": { "type": "string" },
-                    "ref": { "type": "integer" },
+                    "ref": { "type": ["integer", "string"], "description": "ref do snapshot, ex. e12" },
                     "selector": { "type": "string" }
                 },
                 "required": ["key"]
@@ -390,7 +916,7 @@ pub fn register_browser_tools(registry: &mut ToolRegistry) {
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "ref": { "type": "integer" },
+                    "ref": { "type": ["integer", "string"], "description": "ref do snapshot, ex. e12" },
                     "selector": { "type": "string" },
                     "value": { "type": "string" }
                 },
@@ -404,7 +930,7 @@ pub fn register_browser_tools(registry: &mut ToolRegistry) {
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "ref": { "type": "integer" },
+                    "ref": { "type": ["integer", "string"], "description": "ref do snapshot, ex. e12" },
                     "selector": { "type": "string" },
                     "text": { "type": "string" }
                 }
@@ -417,8 +943,8 @@ pub fn register_browser_tools(registry: &mut ToolRegistry) {
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "from_ref": { "type": "integer" },
-                    "to_ref": { "type": "integer" },
+                    "from_ref": { "type": ["integer", "string"] },
+                    "to_ref": { "type": ["integer", "string"] },
                     "from_selector": { "type": "string" },
                     "to_selector": { "type": "string" }
                 }
@@ -440,24 +966,23 @@ pub fn register_browser_tools(registry: &mut ToolRegistry) {
         },
         BrowserTool {
             name: "browser_dialog",
-            description: "Controla diálogos JS (alert/confirm/prompt) do navegador nativo: mode=accept|dismiss para os próximos, e retorna o último diálogo visto. Parcial: só vale após a primeira injeção na página.",
+            description: "Dialogs JS alert/confirm/prompt: mode=status|accept|dismiss|auto_accept|auto_dismiss; prompt_value responde prompt. Hook instalado no início da página; dialog nativo anterior à instalação não é controlável.",
             schema: json!({
                 "type": "object",
-                "properties": { "mode": { "type": "string", "enum": ["accept", "dismiss"] } }
+                "properties": { "mode": { "type": "string", "enum": ["status", "accept", "dismiss", "auto_accept", "auto_dismiss"] }, "prompt_value": { "type": "string" } }
             }),
             requires_approval: true,
         },
         BrowserTool {
             name: "browser_upload",
-            description: "Envia um arquivo do workspace para um input[type=file] do navegador nativo (ref ou seletor, até 5MB).",
+            description: "Envia arquivo(s) do workspace para input[type=file] ou botão associado (ref/seletor; path ou paths; 10MB/arquivo, 20MB total).",
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "ref": { "type": "integer" },
+                    "ref": { "type": ["integer", "string"], "description": "ref do snapshot, ex. e12" },
                     "selector": { "type": "string" },
-                    "path": { "type": "string" }
-                },
-                "required": ["path"]
+                    "path": { "type": "string" }, "paths": { "type": "array", "items": { "type": "string" } }
+                }
             }),
             requires_approval: true,
         },
@@ -496,8 +1021,8 @@ pub fn register_browser_tools(registry: &mut ToolRegistry) {
         },
         BrowserTool {
             name: "browser_handoff",
-            description: "Entrega o navegador nativo para o usuário: abre o drawer na frente e retorna o estado atual.",
-            schema: json!({ "type": "object", "properties": {} }),
+            description: "Handoff de verdade: agente pausa (WAIT), banner pede ação humana (login/2FA/pagamento) e só retoma quando o usuário clica Continue; Cancelar retoma a aba. Timeout padrão 10min.",
+            schema: json!({ "type": "object", "properties": { "message": { "type": "string" }, "reason": { "type": "string" }, "timeout_ms": { "type": "integer" } } }),
             requires_approval: false,
         },
         BrowserTool {
@@ -508,27 +1033,64 @@ pub fn register_browser_tools(registry: &mut ToolRegistry) {
         },
         BrowserTool {
             name: "browser_screenshot_diff",
-            description: "Diff de screenshots. LIMITAÇÃO: sem baseline gerenciado; retorna erro claro. Use browser_screenshot.",
-            schema: json!({ "type": "object", "properties": {} }),
+            description: "Compara screenshot atual com baseline PNG em .onethy-browser (cria baseline se faltar), retorna changed_pixels/ratio/mean_delta e PNG diff com mudanças em vermelho.",
+            schema: json!({ "type": "object", "properties": { "baseline": { "type": "string" }, "current": { "type": "string" }, "diff_path": { "type": "string" }, "threshold": { "type": "number" } } }),
             requires_approval: false,
         },
         BrowserTool {
             name: "browser_pdf",
-            description: "Gerar PDF da página. LIMITAÇÃO: não suportado no WebView nativo; retorna erro claro (limitação do WebView nativo).",
-            schema: json!({ "type": "object", "properties": {} }),
+            description: "PDF da aba via WebView2 PrintToPdf no Windows, salvo em .onethy-browser. Fora do Windows retorna erro claro.",
+            schema: json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
             requires_approval: false,
         },
         BrowserTool {
             name: "browser_network",
-            description: "Captura de rede. LIMITAÇÃO: exige CDP, não suportado no WebView nativo; retorna erro claro (limitação do WebView nativo).",
-            schema: json!({ "type": "object", "properties": {} }),
+            description: "Captura network via hook fetch/XHR: mode=start|list|stop|clear, exporta HAR redigido (sem headers/body). Não captura documento inicial/imagens/WebSocket como CDP.",
+            schema: json!({ "type": "object", "properties": { "mode": { "type": "string", "enum": ["start", "list", "stop", "clear"] }, "export": { "type": "boolean" } } }),
             requires_approval: false,
         },
         BrowserTool {
             name: "browser_recording",
-            description: "Gravação da aba. LIMITAÇÃO: exige CDP, não suportado no WebView nativo; retorna erro claro (limitação do WebView nativo).",
-            schema: json!({ "type": "object", "properties": {} }),
+            description: "Recording da aba como sequência de frames PNG + manifest.json em .onethy-browser/recording-*: mode=start|stop|status, interval_ms e max_frames. Não é vídeo/áudio.",
+            schema: json!({ "type": "object", "properties": { "mode": { "type": "string", "enum": ["start", "stop", "status"] }, "interval_ms": { "type": "integer" }, "max_frames": { "type": "integer" } } }),
             requires_approval: false,
+        },
+        BrowserTool {
+            name: "browser_console",
+            description: "Captura console/erros da página via hook: mode=start|list|stop|clear. Sem redação do conteúdo das mensagens.",
+            schema: json!({ "type": "object", "properties": { "mode": { "type": "string", "enum": ["start", "list", "stop", "clear"] } } }),
+            requires_approval: false,
+        },
+        BrowserTool {
+            name: "browser_emulate",
+            description: "Emulação parcial na página: color_scheme dark|light, geolocation {latitude,longitude}, viewport_width (meta/CSS). User agent nativo não é alterável no WebView.",
+            schema: json!({ "type": "object", "properties": {
+                "color_scheme": { "type": "string", "enum": ["dark", "light"] },
+                "geolocation": { "type": "object", "properties": { "latitude": { "type": "number" }, "longitude": { "type": "number" } } },
+                "viewport_width": { "type": "integer" }
+            } }),
+            requires_approval: true,
+        },
+        BrowserTool {
+            name: "browser_demonstrate",
+            description: "Usuário demonstra um fluxo: mode=start grava cliques/fills/selects/navegações (valores sensíveis redigidos), stop retorna os passos, list/clear consultam.",
+            schema: json!({ "type": "object", "properties": { "mode": { "type": "string", "enum": ["start", "list", "stop", "clear"] } } }),
+            requires_approval: false,
+        },
+        BrowserTool {
+            name: "browser_settings",
+            description: "Lê/altera configurações do navegador nativo na UI (grupo de abas, cursor do agente, agrupamento). Sem args lê; settings={...} grava.",
+            schema: json!({ "type": "object", "properties": { "settings": { "type": "object" } } }),
+            requires_approval: true,
+        },
+        BrowserTool {
+            name: "browser_webmcp",
+            description: "Lista/chama tools WebMCP oferecidas pela própria página, se existirem (action=list|call, name, args). Resultado vem da página, não verificado.",
+            schema: json!({ "type": "object", "properties": {
+                "action": { "type": "string", "enum": ["list", "call"] },
+                "name": { "type": "string" }, "args": { "type": "object" }
+            } }),
+            requires_approval: true,
         },
     ];
     for tool in tools {
@@ -593,5 +1155,29 @@ mod tests {
         // Meta título/favicon por aba aparece no status.
         set_meta(3, "Exemplo", "https://example.com/favicon.ico", "https://example.com");
         assert_eq!(status()["meta"]["3"]["title"], "Exemplo");
+    }
+
+    #[test]
+    fn redact_url_hides_sensitive_query_and_token_path() {
+        let out = redact_url("https://example.com/reset/abcdefghijklmnopqrstuvwxyz123456?token=xyzsecret&page=2");
+        assert!(!out.contains("xyzsecret"), "{out}");
+        assert!(!out.contains("abcdefghijklmnopqrstuvwxyz"), "{out}");
+        assert!(out.contains("page=2"), "{out}");
+        assert!(out.contains("[redacted]"), "{out}");
+    }
+
+    #[test]
+    fn png_diff_math_and_har_shape() {
+        let dir = std::env::temp_dir().join(format!("onethy-diff-test-{}", now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("base.png");
+        let cur = dir.join("cur.png");
+        write_png_rgba(&base, 2, 1, &[0, 0, 0, 255, 255, 255, 255, 255]).unwrap();
+        write_png_rgba(&cur, 2, 1, &[255, 255, 255, 255, 255, 255, 255, 255]).unwrap();
+        let (w, h, rgba) = decode_png_rgba(&cur).unwrap();
+        assert_eq!((w, h, rgba.len()), (2, 1, 8));
+        let har = har_document(&[json!({"method":"GET","url":"https://example.com/?token=[redacted]","status":200,"duration_ms":12.0})]);
+        assert_eq!(har["log"]["entries"][0]["response"]["status"], 200);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

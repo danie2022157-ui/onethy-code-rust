@@ -32,6 +32,9 @@ pub type ToolStatsMap = HashMap<String, (u64, u64, u64, u64)>;
 
 const CUSTOM_PROVIDERS_SETTING: &str = "custom_providers_v2";
 
+type TimedArcCache<T> =
+    Arc<RwLock<HashMap<String, (std::time::Instant, Arc<Vec<T>>)>>>;
+
 pub struct V2Runtime {
     pub catalog: Arc<RwLock<ModelsCatalog>>,
     pub local_active: Arc<RwLock<Vec<String>>>,
@@ -47,7 +50,11 @@ pub struct V2Runtime {
     pub watcher: Arc<crate::watcher::FileWatcherManager>,
     pub ssh: Arc<crate::ssh::SshManager>,
     pub discovery_cache: Arc<RwLock<HashMap<String, (std::time::Instant, Value)>>>,
-    pub discovery_lock: Arc<std::sync::Mutex<()>>,
+    pub discovery_locks: Arc<std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<()>>>>>,
+    pub agents_cache: TimedArcCache<AgentInfoV2>,
+    pub skills_cache: TimedArcCache<SkillInfoV2>,
+    pub commands_cache: TimedArcCache<CommandInfoV2>,
+    pub breakdown_cache: Arc<RwLock<HashMap<String, (std::time::Instant, Value)>>>,
     pub persistent_ptys: Arc<RwLock<HashMap<String, String>>>,
     pub session_env: Arc<RwLock<HashMap<String, HashMap<String, String>>>>,
     pub session_reviews: Arc<RwLock<HashMap<String, Vec<Value>>>>,
@@ -144,7 +151,11 @@ impl V2Runtime {
             watcher: Arc::new(crate::watcher::FileWatcherManager::new()),
             ssh: Arc::new(crate::ssh::SshManager::new()),
             discovery_cache,
-            discovery_lock: Arc::new(std::sync::Mutex::new(())),
+            discovery_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            agents_cache: Arc::new(RwLock::new(HashMap::new())),
+            skills_cache: Arc::new(RwLock::new(HashMap::new())),
+            commands_cache: Arc::new(RwLock::new(HashMap::new())),
+            breakdown_cache: Arc::new(RwLock::new(HashMap::new())),
             persistent_ptys: Arc::new(RwLock::new(HashMap::new())),
             session_env: Arc::new(RwLock::new(HashMap::new())),
             session_reviews: Arc::new(RwLock::new(HashMap::new())),
@@ -173,9 +184,11 @@ impl OnethyEngine {
     }
 
     pub fn invalidate_discovery_cache(&self) {
-        if let Ok(mut guard) = self.v2.discovery_cache.write() {
-            guard.clear();
-        }
+        if let Ok(mut guard) = self.v2.discovery_cache.write() { guard.clear(); }
+        if let Ok(mut guard) = self.v2.agents_cache.write() { guard.clear(); }
+        if let Ok(mut guard) = self.v2.skills_cache.write() { guard.clear(); }
+        if let Ok(mut guard) = self.v2.commands_cache.write() { guard.clear(); }
+        if let Ok(mut guard) = self.v2.breakdown_cache.write() { guard.clear(); }
         tracing::debug!("[cache] Invalidated customization discovery cache");
     }
 
@@ -466,49 +479,168 @@ impl OnethyEngine {
         self.connect_integration_secret(integration_id, key, label, "key")
     }
 
+    /// Lock singleflight por chave: agent/skill/command/plugin descobrem em
+    /// paralelo; só a mesma chave espera (antes um lock global serializava
+    /// /api/agent + /api/skill + /api/reference na abertura da UI).
+    fn discovery_lock_for(&self, key: &str) -> Arc<std::sync::Mutex<()>> {
+        let mut guard = self.v2.discovery_locks.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entry(key.to_string()).or_insert_with(|| Arc::new(std::sync::Mutex::new(()))).clone()
+    }
+
+    /// Fingerprint barato (mtime das pastas de customização): muda quando
+    /// agente/skill/comando é criado/editado/removido, invalidando o cache
+    /// sem esperar o TTL. Só stat de diretórios, sem ler arquivos.
+    pub fn discovery_fingerprint(&self, workspace: Option<&Path>) -> String {
+        fn mtime_ms(path: &Path) -> u128 {
+            std::fs::metadata(path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        }
+        let mut roots: Vec<std::path::PathBuf> = vec![self.customizations.root().to_path_buf()];
+        if let Some(ws) = workspace {
+            for name in [".onethy", ".omnicode", ".opencode", ".claude", ".agents"] {
+                roots.push(ws.join(name));
+            }
+        }
+        if let Some(home) = dirs::home_dir() {
+            for name in [".onethy", ".claude", ".agents"] {
+                roots.push(home.join(name));
+            }
+            roots.push(home.join(".config").join("opencode"));
+        }
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for root in &roots {
+            for sub in ["", "agent", "agents", "mode", "modes", "skill", "skills", "command", "commands", "plugin", "plugins"] {
+                let path = if sub.is_empty() { root.clone() } else { root.join(sub) };
+                let value = mtime_ms(&path) as u64 ^ (path.to_string_lossy().len() as u64).wrapping_mul(0x9e3779b97f4a7c15);
+                hash ^= value.wrapping_add(0x9e3779b97f4a7c15).wrapping_add(hash << 6).wrapping_add(hash >> 2);
+            }
+        }
+        format!("{hash:016x}")
+    }
+
+    fn discovery_key(&self, kind: &str, workspace: Option<&Path>) -> String {
+        format!(
+            "{kind}:{}:{}",
+            workspace.map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+            self.discovery_fingerprint(workspace)
+        )
+    }
+
+    pub fn agents_v2_arc(&self, workspace: Option<&Path>) -> Arc<Vec<AgentInfoV2>> {
+        let key = self.discovery_key("agents", workspace);
+        if let Ok(guard) = self.v2.agents_cache.read() {
+            if let Some((ts, items)) = guard.get(&key) {
+                if ts.elapsed() <= std::time::Duration::from_secs(300) {
+                    return Arc::clone(items);
+                }
+            }
+        }
+        let lock = self.discovery_lock_for(&key);
+        let _singleflight = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(guard) = self.v2.agents_cache.read() {
+            if let Some((ts, items)) = guard.get(&key) {
+                if ts.elapsed() <= std::time::Duration::from_secs(300) {
+                    return Arc::clone(items);
+                }
+            }
+        }
+        let items = Arc::new(WindowsCustomizations::list_agents_v2(self.customizations.root(), workspace));
+        if let Ok(mut guard) = self.v2.agents_cache.write() {
+            if guard.len() > 32 { guard.clear(); }
+            guard.insert(key, (std::time::Instant::now(), Arc::clone(&items)));
+        }
+        items
+    }
+
     pub fn agents_v2(&self, workspace: Option<&Path>) -> Vec<AgentInfoV2> {
-        let key = format!(
-            "agents:{}",
-            workspace.map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
-        );
-        if let Some(cached) = self.read_discovery_cache::<Vec<AgentInfoV2>>(&key) {
-            return cached;
+        (*self.agents_v2_arc(workspace)).clone()
+    }
+
+    pub fn skills_v2_arc(&self, workspace: Option<&Path>) -> Arc<Vec<SkillInfoV2>> {
+        let key = self.discovery_key("skills", workspace);
+        if let Ok(guard) = self.v2.skills_cache.read() {
+            if let Some((ts, items)) = guard.get(&key) {
+                if ts.elapsed() <= std::time::Duration::from_secs(300) {
+                    return Arc::clone(items);
+                }
+            }
         }
-        let _singleflight = self.v2.discovery_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = self.read_discovery_cache::<Vec<AgentInfoV2>>(&key) {
-            return cached;
+        let lock = self.discovery_lock_for(&key);
+        let _singleflight = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(guard) = self.v2.skills_cache.read() {
+            if let Some((ts, items)) = guard.get(&key) {
+                if ts.elapsed() <= std::time::Duration::from_secs(300) {
+                    return Arc::clone(items);
+                }
+            }
         }
-        let items = WindowsCustomizations::list_agents_v2(self.customizations.root(), workspace);
-        self.write_discovery_cache(key, &items);
+        let items = Arc::new(WindowsCustomizations::list_skills_v2(self.customizations.root(), workspace));
+        if let Ok(mut guard) = self.v2.skills_cache.write() {
+            if guard.len() > 32 { guard.clear(); }
+            guard.insert(key, (std::time::Instant::now(), Arc::clone(&items)));
+        }
         items
     }
 
     pub fn skills_v2(&self, workspace: Option<&Path>) -> Vec<SkillInfoV2> {
-        let key = format!(
-            "skills:{}",
-            workspace.map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
-        );
-        if let Some(cached) = self.read_discovery_cache::<Vec<SkillInfoV2>>(&key) {
-            return cached;
+        (*self.skills_v2_arc(workspace)).clone()
+    }
+
+    pub fn commands_v2_arc(&self, workspace: Option<&Path>) -> Arc<Vec<CommandInfoV2>> {
+        let key = self.discovery_key("commands", workspace);
+        if let Ok(guard) = self.v2.commands_cache.read() {
+            if let Some((ts, items)) = guard.get(&key) {
+                if ts.elapsed() <= std::time::Duration::from_secs(300) {
+                    return Arc::clone(items);
+                }
+            }
         }
-        let _singleflight = self.v2.discovery_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = self.read_discovery_cache::<Vec<SkillInfoV2>>(&key) {
-            return cached;
+        let lock = self.discovery_lock_for(&key);
+        let _singleflight = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(guard) = self.v2.commands_cache.read() {
+            if let Some((ts, items)) = guard.get(&key) {
+                if ts.elapsed() <= std::time::Duration::from_secs(300) {
+                    return Arc::clone(items);
+                }
+            }
         }
-        let items = WindowsCustomizations::list_skills_v2(self.customizations.root(), workspace);
-        self.write_discovery_cache(key, &items);
+        let items = Arc::new(WindowsCustomizations::list_commands_v2(self.customizations.root(), workspace));
+        if let Ok(mut guard) = self.v2.commands_cache.write() {
+            if guard.len() > 32 { guard.clear(); }
+            guard.insert(key, (std::time::Instant::now(), Arc::clone(&items)));
+        }
         items
     }
 
+    pub fn commands_v2(&self, workspace: Option<&Path>) -> Vec<CommandInfoV2> {
+        (*self.commands_v2_arc(workspace)).clone()
+    }
+
+    /// Pré-aquece discovery em background na subida do server: a primeira
+    /// abertura da UI (/api/agent, /api/skill, /api/reference) bate no cache.
+    pub fn prewarm_discovery(self: &Arc<Self>, workspace: std::path::PathBuf) {
+        let engine = Arc::clone(self);
+        std::thread::spawn(move || {
+            let ws = Some(workspace.as_path());
+            let _ = engine.agents_v2_arc(ws);
+            let _ = engine.skills_v2_arc(ws);
+            let _ = engine.commands_v2_arc(ws);
+            let _ = engine.plugins_v2(ws);
+            let _ = engine.mcp_servers_v2(ws);
+        });
+    }
+
     pub fn plugins_v2(&self, workspace: Option<&Path>) -> Vec<PluginInfoV2> {
-        let key = format!(
-            "plugins:{}",
-            workspace.map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
-        );
+        let key = self.discovery_key("plugins", workspace);
         if let Some(cached) = self.read_discovery_cache::<Vec<PluginInfoV2>>(&key) {
             return cached;
         }
-        let _singleflight = self.v2.discovery_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = self.discovery_lock_for(&key);
+        let _singleflight = lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = self.read_discovery_cache::<Vec<PluginInfoV2>>(&key) {
             return cached;
         }
@@ -517,32 +649,13 @@ impl OnethyEngine {
         items
     }
 
-    pub fn commands_v2(&self, workspace: Option<&Path>) -> Vec<CommandInfoV2> {
-        let key = format!(
-            "commands:{}",
-            workspace.map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
-        );
-        if let Some(cached) = self.read_discovery_cache::<Vec<CommandInfoV2>>(&key) {
-            return cached;
-        }
-        let _singleflight = self.v2.discovery_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = self.read_discovery_cache::<Vec<CommandInfoV2>>(&key) {
-            return cached;
-        }
-        let items = WindowsCustomizations::list_commands_v2(self.customizations.root(), workspace);
-        self.write_discovery_cache(key, &items);
-        items
-    }
-
     pub fn hooks_v2(&self, workspace: Option<&Path>) -> Vec<Value> {
-        let key = format!(
-            "hooks:{}",
-            workspace.map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
-        );
+        let key = self.discovery_key("hooks", workspace);
         if let Some(cached) = self.read_discovery_cache::<Vec<Value>>(&key) {
             return cached;
         }
-        let _singleflight = self.v2.discovery_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = self.discovery_lock_for(&key);
+        let _singleflight = lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = self.read_discovery_cache::<Vec<Value>>(&key) {
             return cached;
         }
@@ -552,14 +665,12 @@ impl OnethyEngine {
     }
 
     pub fn mods_v2(&self, workspace: Option<&Path>) -> Vec<Value> {
-        let key = format!(
-            "mods:{}",
-            workspace.map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
-        );
+        let key = self.discovery_key("mods", workspace);
         if let Some(cached) = self.read_discovery_cache::<Vec<Value>>(&key) {
             return cached;
         }
-        let _singleflight = self.v2.discovery_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = self.discovery_lock_for(&key);
+        let _singleflight = lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = self.read_discovery_cache::<Vec<Value>>(&key) {
             return cached;
         }
@@ -635,20 +746,19 @@ impl OnethyEngine {
     fn write_discovery_cache<T: serde::Serialize>(&self, key: String, items: &T) {
         if let Ok(val) = serde_json::to_value(items) {
             if let Ok(mut guard) = self.v2.discovery_cache.write() {
+                if guard.len() > 128 { guard.clear(); }
                 guard.insert(key, (std::time::Instant::now(), val));
             }
         }
     }
 
     pub fn mcp_servers_v2(&self, workspace: Option<&Path>) -> Vec<McpServerV2> {
-        let key = format!(
-            "mcp:{}",
-            workspace.map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
-        );
+        let key = self.discovery_key("mcp", workspace);
         let discovered = if let Some(cached) = self.read_discovery_cache::<Vec<McpServerV2>>(&key) {
             cached
         } else {
-            let _singleflight = self.v2.discovery_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let lock = self.discovery_lock_for(&key);
+        let _singleflight = lock.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cached) = self.read_discovery_cache::<Vec<McpServerV2>>(&key) {
                 cached
             } else {
@@ -2778,8 +2888,23 @@ impl OnethyEngine {
             .store
             .get_session_v2(session_id)?
             .ok_or_else(|| EngineError::SessionNotFound(session_id.to_string()))?;
-        let context_msgs = self.session_context_v2(session_id)?;
         let ws_path = directory.unwrap_or_else(|| Path::new(&session.location.directory));
+        // Polling da UI (~2s): cache por sessão+updated+fingerprint, TTL 5s.
+        // Sem isso cada poll relia todas as mensagens e recalculava overhead.
+        let cache_key = format!(
+            "{session_id}:{}:{}:{}",
+            session.time.updated,
+            ws_path.to_string_lossy(),
+            self.discovery_fingerprint(Some(ws_path))
+        );
+        if let Ok(guard) = self.v2.breakdown_cache.read() {
+            if let Some((ts, value)) = guard.get(&cache_key) {
+                if ts.elapsed() <= std::time::Duration::from_secs(5) {
+                    return Ok(value.clone());
+                }
+            }
+        }
+        let context_msgs = self.session_context_v2(session_id)?;
 
         let keys = self.saved_keys_map();
         let local = self.v2.local_active.read().expect("local").clone();
@@ -3006,7 +3131,8 @@ impl OnethyEngine {
         // Config & rules overhead (real counts from engine registries).
         let mut tool_defs = self.tools.definitions();
         let mcp_defs = self.mcp.active_tool_definitions();
-        tool_defs.extend(mcp_defs.clone());
+        let mcp_count = mcp_defs.len();
+        tool_defs.extend(mcp_defs);
         let tools_catalog_tok: u64 = tool_defs
             .iter()
             .map(|d| {
@@ -3017,20 +3143,20 @@ impl OnethyEngine {
             .sum();
 
         let agent_id = session.agent.as_deref().unwrap_or("omni");
-        let system_prompt = self
-            .agents_v2(Some(ws_path))
-            .into_iter()
+        let agents = self.agents_v2_arc(Some(ws_path));
+        let system_prompt = agents
+            .iter()
             .find(|a| a.id == agent_id)
-            .and_then(|a| a.system)
-            .unwrap_or_else(|| "You are OnethyCode.".to_string());
-        let system_tok = est_tokens(&system_prompt);
+            .and_then(|a| a.system.as_deref())
+            .unwrap_or("You are OnethyCode.");
+        let system_tok = est_tokens(system_prompt);
 
         let skills_tok: u64 = self
-            .skills_v2(Some(ws_path))
+            .skills_v2_arc(Some(ws_path))
             .iter()
             .map(|s| est_tokens(&s.name) + est_tokens(s.description.as_deref().unwrap_or("")))
             .sum();
-        let mcp_instructions_tok: u64 = mcp_defs
+        let mcp_instructions_tok: u64 = tool_defs[tool_defs.len().saturating_sub(mcp_count)..]
             .iter()
             .map(|d| est_tokens(&d.name) + est_tokens(&d.description))
             .sum();
@@ -3056,7 +3182,7 @@ impl OnethyEngine {
             None
         };
 
-        Ok(json!({
+        let result = json!({
             "sessionID": session.id,
             "title": session.title,
             "model": {
@@ -3097,7 +3223,12 @@ impl OnethyEngine {
                 "toolCount": tool_defs.len(),
             },
             "timeline": timeline,
-        }))
+        });
+        if let Ok(mut guard) = self.v2.breakdown_cache.write() {
+            if guard.len() > 64 { guard.clear(); }
+            guard.insert(cache_key, (std::time::Instant::now(), result.clone()));
+        }
+        Ok(result)
     }
 
     pub fn compact_session_v2(

@@ -42,6 +42,8 @@ pub fn browser_native_router() -> Router<AppState> {
         )
         .route("/api/browser-native/status", get(status))
         .route("/api/browser-native/meta", post(meta).options(result_preflight))
+        .route("/api/browser-native/telemetry", post(telemetry).options(result_preflight))
+        .route("/api/browser-native/cancel", post(cancel))
 }
 
 async fn pending(State(_state): State<AppState>) -> Json<Value> {
@@ -70,7 +72,9 @@ struct HeartbeatBody {
 
 async fn heartbeat(Json(body): Json<HeartbeatBody>) -> Json<Value> {
     browser_bridge::heartbeat(body.open, &body.url);
-    Json(json!({ "ok": true, "meta": browser_bridge::status()["meta"].clone() }))
+    let mut status = browser_bridge::status();
+    status["ok"] = json!(true);
+    Json(status)
 }
 
 #[derive(Deserialize)]
@@ -90,6 +94,33 @@ struct MetaBody {
 async fn meta(Json(body): Json<MetaBody>) -> impl IntoResponse {
     browser_bridge::set_meta(body.tab, &body.title, &body.favicon, &body.url);
     (pna_headers(), Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct TelemetryBody {
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    entry: Value,
+}
+
+/// Network/console/dialog/demonstrate dos hooks na página (origem externa:
+/// CORS/PNA). A ponte redige URL e descarta headers/body/valores.
+async fn telemetry(Json(body): Json<TelemetryBody>) -> impl IntoResponse {
+    browser_bridge::record_telemetry(&body.kind, body.entry);
+    (pna_headers(), Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct CancelBody {
+    #[serde(default)]
+    reason: String,
+}
+
+/// Kill-switch do usuário (Parar/Retomar/Cancelar handoff) na chrome UI.
+async fn cancel(Json(body): Json<CancelBody>) -> Json<Value> {
+    let reason = if body.reason.is_empty() { "usuário retomou a aba" } else { &body.reason };
+    Json(json!({ "ok": browser_bridge::cancel_active(reason), "status": browser_bridge::status() }))
 }
 
 async fn status() -> Json<Value> {
@@ -165,6 +196,11 @@ mod tests {
             "browser_native_set_permissions",
             "onethy-browser-session",
             "onethy-browser-bookmarks",
+            "browser_native_pdf",
+            "handoff-continue",
+            "agent-badge",
+            "browser-group-chip",
+            "/api/browser-native/cancel",
         ] {
             assert!(BROWSER_PANEL_UI_HTML.contains(marker), "missing {marker}");
         }

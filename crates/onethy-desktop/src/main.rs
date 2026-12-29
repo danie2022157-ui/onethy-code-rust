@@ -199,9 +199,13 @@ fn browser_tab_label(tab: Option<u32>) -> String {
 
 fn browser_profile_dir(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
     // Perfil persistente: cookies/logins sobrevivem a fechar/abrir o app.
-    // Windows: %APPDATA%\<bundle>\browser-profile · macOS: ~/Library/Application
-    // Support/<bundle>/browser-profile · Linux: ~/.local/share/<bundle>/browser-profile
-    let dir = app.path().app_data_dir().ok()?.join("browser-profile");
+    // Dev (ONETHY_DATA_DIR, ex. onethydev): perfil isolado nos dados dev,
+    // sem misturar login/cookies com produção.
+    // Produção Windows: %APPDATA%\<bundle>\browser-profile.
+    let base = std::env::var_os("ONETHY_DATA_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| app.path().app_data_dir().ok())?;
+    let dir = base.join("browser-profile");
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir)
 }
@@ -255,6 +259,112 @@ fn permission_allowed(origin: &str, kind: &str) -> bool {
         .unwrap_or(false)
 }
 
+
+/// Hooks instalados no início de cada página (antes do JS do site):
+/// network fetch/XHR, console, dialog e demonstrate. Só registram quando
+/// a captura foi ligada (localStorage por origem); postam metadados
+/// redigidos para a ponte local. Não é CDP: documento inicial, imagens,
+/// scripts, WebSocket e frames de outra origem ficam de fora.
+fn browser_init_script(server_url: &str, tab_id: u32) -> String {
+    format!(r#"
+(() => {{
+  if (window.__onethyHooks) return; window.__onethyHooks = true;
+  const SERVER = {server_url:?}; const TAB = {tab_id};
+  const flag = (k) => {{ try {{ return localStorage.getItem('onethy-capture-' + k) === '1'; }} catch (e) {{ return false; }} }};
+  const post = (kind, entry) => {{
+    try {{
+      fetch(SERVER + '/api/browser-native/telemetry', {{
+        method: 'POST', headers: {{ 'content-type': 'application/json' }},
+        body: JSON.stringify({{ kind, entry: Object.assign({{ tab: TAB, page_url: location.href }}, entry) }}),
+        keepalive: true,
+      }}).catch(() => {{}});
+    }} catch (e) {{}}
+  }};
+  window.__onethyPost = post;
+  // Dialog: política persistida por origem (auto_accept/auto_dismiss),
+  // padrão accept; prompt usa o valor guardado por browser_dialog.
+  const dialogMode = () => {{ try {{ return localStorage.getItem('onethy-dialog-mode') || 'accept'; }} catch (e) {{ return 'accept'; }} }};
+  const nativeAlert = window.alert, nativeConfirm = window.confirm, nativePrompt = window.prompt;
+  window.alert = (msg) => {{ post('dialog', {{ type: 'alert', message: String(msg ?? ''), url: location.href }}); }};
+  window.confirm = (msg) => {{
+    const accepted = dialogMode() !== 'dismiss';
+    post('dialog', {{ type: 'confirm', message: String(msg ?? ''), accepted, url: location.href }});
+    return accepted;
+  }};
+  window.prompt = (msg, def) => {{
+    let value = null;
+    if (dialogMode() !== 'dismiss') {{
+      try {{ value = localStorage.getItem('onethy-dialog-prompt-value') ?? (def ?? ''); }} catch (e) {{ value = def ?? ''; }}
+    }}
+    post('dialog', {{ type: 'prompt', message: String(msg ?? ''), accepted: value !== null, url: location.href }});
+    return value;
+  }};
+  window.__onethyNativeDialogs = {{ nativeAlert, nativeConfirm, nativePrompt }};
+  // Network: fetch + XHR (método/URL/status/duração; sem headers/body).
+  const nativeFetch = window.fetch;
+  if (nativeFetch) {{
+    window.fetch = async (...args) => {{
+      const started = performance.now();
+      const input = args[0]; const init = args[1] || {{}};
+      const url = typeof input === 'string' ? input : (input && input.url) || '';
+      const method = (init.method || (input && input.method) || 'GET').toUpperCase();
+      try {{
+        const res = await nativeFetch(...args);
+        if (flag('network')) post('network', {{ method, url: new URL(url, location.href).href, status: res.status, status_text: res.statusText, duration_ms: performance.now() - started, initiator: 'fetch', mime: res.headers.get('content-type') || '' }});
+        return res;
+      }} catch (err) {{
+        if (flag('network')) post('network', {{ method, url: String(url), status: 0, status_text: String(err && err.message || err), duration_ms: performance.now() - started, initiator: 'fetch' }});
+        throw err;
+      }}
+    }};
+  }}
+  const NativeXHR = window.XMLHttpRequest;
+  if (NativeXHR) {{
+    const open = NativeXHR.prototype.open, send = NativeXHR.prototype.send;
+    NativeXHR.prototype.open = function (method, url, ...rest) {{
+      this.__onethy = {{ method: String(method || 'GET').toUpperCase(), url: String(url || '') }};
+      return open.call(this, method, url, ...rest);
+    }};
+    NativeXHR.prototype.send = function (...args) {{
+      const started = performance.now(); const meta = this.__onethy || {{}};
+      this.addEventListener('loadend', () => {{
+        if (flag('network')) post('network', {{ method: meta.method || 'GET', url: new URL(meta.url || '', location.href).href, status: this.status, status_text: this.statusText || '', duration_ms: performance.now() - started, initiator: 'xhr', mime: this.getResponseHeader && this.getResponseHeader('content-type') || '' }});
+      }});
+      return send.apply(this, args);
+    }};
+  }}
+  // Console + erros não tratados.
+  for (const level of ['log', 'info', 'warn', 'error', 'debug']) {{
+    const native = console[level];
+    console[level] = (...args) => {{
+      if (flag('console')) post('console', {{ level, message: args.map((a) => {{ try {{ return typeof a === 'string' ? a : JSON.stringify(a); }} catch (e) {{ return String(a); }} }}).join(' ').slice(0, 2000), url: location.href }});
+      return native.apply(console, args);
+    }};
+  }}
+  window.addEventListener('error', (e) => {{
+    if (flag('console')) post('console', {{ level: 'error', message: String(e.message || 'error').slice(0, 2000), url: location.href }});
+  }});
+  // Demonstrate: passos do usuário (valores sensíveis nunca saem da página).
+  const describe = (el) => {{
+    if (!el || el === document) return null;
+    const role = el.getAttribute && (el.getAttribute('role') || el.tagName.toLowerCase());
+    const name = (el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name'))) || (el.innerText || el.value || '').trim().slice(0, 80);
+    const selector = el.id ? '#' + CSS.escape(el.id) : el.tagName.toLowerCase();
+    return {{ role, name, selector, type: el.type || '' }};
+  }};
+  document.addEventListener('click', (e) => {{
+    if (flag('demonstrate')) post('demonstrate', {{ action: 'click', target: describe(e.target), url: location.href }});
+  }}, true);
+  document.addEventListener('change', (e) => {{
+    if (!flag('demonstrate')) return;
+    const el = e.target; const target = describe(el);
+    const sensitive = /password|otp|code|token|secret|card|cvv/i.test((el.type || '') + ' ' + (el.name || '') + ' ' + (el.id || ''));
+    post('demonstrate', {{ action: el.tagName === 'SELECT' ? 'select' : 'fill', target, value: sensitive ? '[redacted]' : String(el.value ?? '').slice(0, 200), url: location.href }});
+  }}, true);
+}})();
+"#, server = server_url, tab = tab_id)
+}
+
 #[tauri::command]
 fn browser_native_open(
     app: tauri::AppHandle,
@@ -284,6 +394,10 @@ fn browser_native_open(
         .get_window("main")
         .ok_or_else(|| "main window not found".to_string())?;
     let tab_id = tab.unwrap_or(0);
+    let server_url = app
+        .try_state::<DesktopState>()
+        .map(|state| state.server_url.clone())
+        .unwrap_or_else(|| "http://127.0.0.1:4096".to_string());
     let nav_app = app.clone();
     let load_app = app.clone();
     let dl_app = app.clone();
@@ -397,6 +511,7 @@ fn browser_native_open(
             }
         }
     });
+    builder = builder.initialization_script(browser_init_script(&server_url, tab_id));
     if let Some(profile) = browser_profile_dir(&app) {
         builder = builder.data_directory(profile);
     }
@@ -509,6 +624,91 @@ async fn browser_native_screenshot(
         let _ = (view, path);
         Err("screenshot do navegador nativo só no Windows (WebView2 CapturePreview); nesta plataforma não há captura do WebView filho".to_string())
     }
+}
+
+
+/// PDF da aba. Windows: WebView2 PrintToPdf via COM (ICoreWebView2_7).
+/// Outras plataformas: erro claro.
+#[tauri::command]
+async fn browser_native_pdf(
+    app: tauri::AppHandle,
+    tab: Option<u32>,
+    path: String,
+) -> Result<String, String> {
+    let view = app
+        .get_webview(&browser_tab_label(tab))
+        .ok_or_else(|| "aba do navegador nativo não encontrada".to_string())?;
+    #[cfg(windows)]
+    {
+        print_to_pdf(&view, &path).await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (view, path);
+        Err("pdf do navegador nativo só no Windows (WebView2 PrintToPdf); nesta plataforma não há impressão do WebView filho".to_string())
+    }
+}
+
+#[cfg(windows)]
+async fn print_to_pdf(view: &tauri::Webview, path: &str) -> Result<String, String> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_7;
+    use webview2_com::PrintToPdfCompletedHandler;
+    use windows::core::{Interface, PCWSTR};
+
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<bool, String>>();
+    let tx = std::sync::Mutex::new(Some(tx));
+    view.with_webview(move |platform| {
+        let send = |result: Result<bool, String>| {
+            if let Ok(mut guard) = tx.lock() {
+                if let Some(tx) = guard.take() {
+                    let _ = tx.send(result);
+                }
+            }
+        };
+        let controller = platform.controller();
+        let core = match unsafe { controller.CoreWebView2() } {
+            Ok(core) => core,
+            Err(e) => return send(Err(format!("CoreWebView2 indisponível: {e}"))),
+        };
+        let core7: ICoreWebView2_7 = match core.cast() {
+            Ok(core7) => core7,
+            Err(e) => return send(Err(format!("PrintToPdf não suportado neste WebView2: {e}"))),
+        };
+        let handler = PrintToPdfCompletedHandler::create(Box::new(move |result, success| {
+            let outcome = result
+                .map(|_| success)
+                .map_err(|e| format!("PrintToPdf falhou: {e}"));
+            if let Ok(mut guard) = tx.lock() {
+                if let Some(tx) = guard.take() {
+                    let _ = tx.send(outcome);
+                }
+            }
+            Ok(())
+        }));
+        if let Err(e) = unsafe {
+            core7.PrintToPdf(PCWSTR(wide.as_ptr()), None, &handler)
+        } {
+            send(Err(format!("PrintToPdf não iniciou: {e}")));
+        }
+    })
+    .map_err(|e| e.to_string())?;
+    let success = tokio::time::timeout(std::time::Duration::from_secs(30), rx)
+        .await
+        .map_err(|_| "pdf: timeout esperando o WebView2".to_string())?
+        .map_err(|_| "pdf: canal fechado".to_string())??;
+    if !success {
+        return Err("pdf: WebView2 retornou falha na impressão".to_string());
+    }
+    let metadata = std::fs::metadata(path)
+        .map_err(|e| format!("pdf não foi criado em {path}: {e}"))?;
+    if metadata.len() == 0 {
+        return Err(format!("pdf vazio em {path}"));
+    }
+    Ok(path.to_string())
 }
 
 #[cfg(windows)]
@@ -678,13 +878,24 @@ fn main() {
 
     let engine = OnethyEngine::open_default().expect("failed to open OnethyCode engine");
     engine.refresh_catalog_background();
-    let primary_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4096);
+    // Dev (onethydev): porta fixa pedida (4097) sem fallback silencioso,
+    // dados/perfil dev via ONETHY_DATA_DIR, sem registrar deep link nem
+    // daemon de produção. Produção segue 4096 com fallback aleatório.
+    let dev_mode = std::env::var_os("ONETHY_DEV_MODE").is_some();
+    let requested_port = std::env::var("ONETHY_DESKTOP_PORT")
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok());
+    let primary_addr = SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        requested_port.unwrap_or(4096),
+    );
     let fallback_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 
     let (addr, _handle) = runtime
         .block_on(async {
             match onethy_server::spawn_background(Arc::clone(&engine), primary_addr).await {
                 Ok(ok) => Ok(ok),
+                Err(err) if requested_port.is_some() => Err(err),
                 Err(_) => onethy_server::spawn_background(Arc::clone(&engine), fallback_addr).await,
             }
         })
@@ -692,7 +903,9 @@ fn main() {
 
     let server_url = format!("http://{addr}");
     std::env::set_var("ONETHY_CODEMODE_URL", &server_url);
-    let _ = onethy_core::daemon::write_service_record(&addr.ip().to_string(), addr.port());
+    if !dev_mode {
+        let _ = onethy_core::daemon::write_service_record(&addr.ip().to_string(), addr.port());
+    }
 
     tauri::Builder::default()
         .manage(DesktopState {
@@ -701,7 +914,9 @@ fn main() {
             pending_deep_link: std::sync::Mutex::new(initial_deep_link),
         })
         .setup(|app| {
-            let _ = onethy_core::v2_engine::register_deep_link_v2(None);
+            if std::env::var_os("ONETHY_DEV_MODE").is_none() {
+                let _ = onethy_core::v2_engine::register_deep_link_v2(None);
+            }
 
             let open_item = MenuItem::with_id(app, "open", "Abrir OnethyCode", true, None::<&str>)?;
             let updates_item =
@@ -796,6 +1011,7 @@ fn main() {
             browser_native_zoom,
             browser_native_url,
             browser_native_screenshot,
+            browser_native_pdf,
             browser_native_set_permissions,
             open_browser_webview,
             close_browser_webview,

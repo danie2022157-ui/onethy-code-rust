@@ -1,6 +1,8 @@
 param(
     [string]$Mode = "dev",
-    [int]$Port = 4097
+    [int]$Port = 4097,
+    [ValidateSet("desktop", "chrome")]
+    [string]$Shell = "desktop"
 )
 
 $ErrorActionPreference = "Stop"
@@ -11,6 +13,8 @@ $UiAppDir = Join-Path $UiRoot "packages\app"
 $UiDistDir = Join-Path $UiAppDir "dist"
 $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\OnethyCode"
 $DebugExe = Join-Path $RepoRoot "target\debug\onethy.exe"
+$DesktopTargetDir = "C:\Users\Public\onethy-target-dev"
+$DesktopExe = Join-Path $DesktopTargetDir "debug\onethy-desktop.exe"
 
 function Setup-Env {
     $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
@@ -38,6 +42,10 @@ function Setup-Env {
     if (-not $env:ONETHY_DATA_DIR) {
         $env:ONETHY_DATA_DIR = Join-Path $env:LOCALAPPDATA "onethycode-dev"
     }
+    # Dev isolado da producao: shell desktop usa esta porta/dados e nao
+    # registra deep link nem daemon de producao.
+    $env:ONETHY_DEV_MODE = "1"
+    $env:ONETHY_DESKTOP_PORT = "$Port"
 }
 
 function Stop-PreviousWatchers {
@@ -59,7 +67,7 @@ function Stop-OnethyPortOwner([int]$TargetPort) {
         Select-Object -ExpandProperty OwningProcess -Unique
     foreach ($pidVal in $pids) {
         $proc = Get-Process -Id $pidVal -ErrorAction SilentlyContinue
-        if ($proc -and $proc.ProcessName -match "^(OnethyCode|onethy)(\.old\.\d+)?$") {
+        if ($proc -and $proc.ProcessName -match "^(OnethyCode|onethy|onethy-desktop)(\.old\.\d+)?$") {
             Write-Host "[onethydev] Encerrando instancia anterior ($($proc.ProcessName), PID $pidVal) na porta $TargetPort..." -ForegroundColor DarkYellow
             Stop-Process -Id $pidVal -Force -ErrorAction SilentlyContinue
             try { $null = $proc.WaitForExit(3000) } catch {}
@@ -67,8 +75,9 @@ function Stop-OnethyPortOwner([int]$TargetPort) {
     }
     $devProcs = Get-Process -ErrorAction SilentlyContinue |
         Where-Object {
-            $_.ProcessName -match "^onethy(\.old\.\d+)?$" -and
-            $_.Path -and $_.Path -like "$RepoRoot\target\debug\onethy*"
+            $_.ProcessName -match "^onethy(-desktop)?(\.old\.\d+)?$" -and
+            $_.Path -and ($_.Path -like "$RepoRoot\target\debug\onethy*" -or
+                $_.Path -like "$DesktopTargetDir\debug\onethy*")
         }
     foreach ($proc in $devProcs) {
         Write-Host "[onethydev] Encerrando processo dev anterior (PID $($proc.Id)) para liberar lock do banco..." -ForegroundColor DarkYellow
@@ -98,6 +107,52 @@ function Build-DebugCli {
         Success = ($code -eq 0)
         Seconds = [Math]::Round($sw.Elapsed.TotalSeconds, 2)
     }
+}
+
+function Build-DesktopDev {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $env:CARGO_TARGET_DIR = $DesktopTargetDir
+    $debugDir = Join-Path $DesktopTargetDir "debug"
+    Get-ChildItem $debugDir -Filter "onethy-desktop.old.*.exe" -ErrorAction SilentlyContinue |
+        ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $DesktopExe) {
+        $bak = Join-Path $debugDir "onethy-desktop.old.$(Get-Random).exe"
+        try { Move-Item -Path $DesktopExe -Destination $bak -Force -ErrorAction Stop } catch {}
+    }
+    $drive = @("O:", "R:", "T:", "X:", "Y:", "Z:") |
+        Where-Object { -not (Test-Path "$_\") } | Select-Object -First 1
+    if (-not $drive) { throw "Nenhuma letra de unidade livre para subst" }
+    subst $drive $RepoRoot
+    if ($LASTEXITCODE -ne 0) { throw "subst falhou" }
+    try {
+        Push-Location "$drive\crates\onethy-desktop"
+        try {
+            & cargo build
+            $code = $LASTEXITCODE
+        } finally {
+            Pop-Location
+        }
+    } finally {
+        subst $drive /D | Out-Null
+    }
+    $sw.Stop()
+    return @{
+        Success = ($code -eq 0)
+        Seconds = [Math]::Round($sw.Elapsed.TotalSeconds, 2)
+    }
+}
+
+function Start-DesktopDev([string]$WorkingDirectory) {
+    $env:ONETHY_DEV_MODE = "1"
+    $env:ONETHY_DESKTOP_PORT = "$Port"
+    if (-not $env:ONETHY_DATA_DIR) {
+        $env:ONETHY_DATA_DIR = Join-Path $env:LOCALAPPDATA "onethycode-dev"
+    }
+    $repoWebUi = Join-Path $RepoRoot "web-ui"
+    if (Test-Path (Join-Path $repoWebUi "index.html")) {
+        $env:ONETHY_WEB_UI_DIR = $repoWebUi
+    }
+    return Start-Process -FilePath $DesktopExe -WorkingDirectory $WorkingDirectory -PassThru
 }
 
 function Wait-ServerReady([int]$TargetPort, [System.Diagnostics.Process]$Process = $null) {
@@ -134,7 +189,7 @@ function Open-AppWindow([string]$Url) {
 
 function Get-CrateStamp {
     $files = Get-ChildItem (Join-Path $RepoRoot "crates") -Recurse -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Extension -eq ".rs" -or $_.Extension -eq ".html" -or $_.Name -eq "Cargo.toml" }
+        Where-Object { $_.Extension -in @(".rs", ".html", ".js", ".css") -or $_.Name -eq "Cargo.toml" }
     $maxTicks = 0L
     $count = 0
     foreach ($f in $files) {
@@ -150,9 +205,11 @@ function Show-Help {
     Write-Host "onethydev - Modo desenvolvedor rapido do OnethyCode (100% Rust)" -ForegroundColor Cyan
     Write-Host ""
     Write-Host "Uso:"
-    Write-Host "  onethydev              Compila em debug rapido (sem LTO), abre a janela e recarrega automaticamente ao salvar .rs/Cargo.toml"
+    Write-Host "  onethydev              PADRAO: compila debug, abre o shell DESKTOP Tauri (porta 4097, dados dev, navegador nativo) e hot-reload ao salvar"
+    Write-Host "  onethydev chrome       Mesmo dev, mas janela Chrome/Edge --app (sem navegador nativo do agente)"
+    Write-Host "  onethydev -Shell chrome  Equivalente ao modo chrome"
     Write-Host "  onethydev tui          Compila incrementalmente e abre a TUI nativa em Rust"
-    Write-Host "  onethydev desktop      Compila debug do app Desktop Tauri nativo (sem tocar producao)"
+    Write-Host "  onethydev desktop      Compila/abre o Desktop Tauri dev uma vez, sem watcher (porta 4097, dados dev)"
     Write-Host "  onethydev ui           Sobe o backend Rust + Vite HMR (<100ms) para editar a UI sem recompilar Rust"
     Write-Host "  onethydev logs         Acompanha os logs organizados em tempo real (onethycode-dev/logs/onethy.log)"
     Write-Host "  onethydev sync         Compila ui/packages/app e sincroniza dist -> OnethyCode-Rust/web-ui (sem arquivos .map)"
@@ -234,26 +291,16 @@ switch ($normalized) {
         exit $LASTEXITCODE
     }
     "desktop" {
-        $env:CARGO_TARGET_DIR = "C:\Users\Public\onethy-target-dev"
-        $drive = @("O:", "R:", "T:", "X:", "Y:", "Z:") | Where-Object { -not (Test-Path "$_\\") } | Select-Object -First 1
-        if (-not $drive) { throw "Nenhuma letra de unidade livre para subst" }
-        subst $drive $RepoRoot
-        if ($LASTEXITCODE -ne 0) { throw "subst falhou" }
-        try {
-            Write-Host "[onethydev] Compilando onethy-desktop em debug (isolado da producao)..." -ForegroundColor Cyan
-            Push-Location "$drive\crates\onethy-desktop"
-            try {
-                & cargo build
-                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            } finally {
-                Pop-Location
-            }
-        } finally {
-            subst $drive /D | Out-Null
+        Stop-OnethyPortOwner $Port
+        Write-Host "[onethydev] Compilando onethy-desktop em debug (isolado da producao)..." -ForegroundColor Cyan
+        $build = Build-DesktopDev
+        if (-not $build.Success) { exit 1 }
+        Write-Host "[onethydev] Abrindo OnethyCode Desktop Dev em http://127.0.0.1:$Port (dados: $env:ONETHY_DATA_DIR)..." -ForegroundColor Green
+        $proc = Start-DesktopDev (Get-Location).Path
+        if (-not (Wait-ServerReady $Port $proc)) {
+            Write-Host "[onethydev] Desktop nao respondeu na porta $Port; veja os logs dev." -ForegroundColor Red
+            exit 1
         }
-        $desktopExe = "C:\Users\Public\onethy-target-dev\debug\onethy-desktop.exe"
-        Write-Host "[onethydev] Abrindo OnethyCode Desktop Dev..." -ForegroundColor Green
-        Start-Process -FilePath $desktopExe | Out-Null
         exit 0
     }
     "logs" {
@@ -312,9 +359,60 @@ switch ($normalized) {
         }
         exit 0
     }
-    "dev" {
+    { $_ -in @("dev", "chrome") } {
+        if ($normalized -eq "chrome") { $Shell = "chrome" }
+        if ($Shell -eq "desktop") {
+            Stop-OnethyPortOwner $Port
+            Write-Host "[onethydev] Compilando shell desktop Tauri em debug..." -ForegroundColor Cyan
+            $build = Build-DesktopDev
+            if (-not $build.Success) { exit 1 }
+            Write-Host "[onethydev] Compilado em $($build.Seconds)s." -ForegroundColor Green
+            $launchCwd = (Get-Location).Path
+            $desktop = $null
+            try {
+                Stop-OnethyPortOwner $Port
+                $desktop = Start-DesktopDev $launchCwd
+                if (-not (Wait-ServerReady $Port $desktop)) {
+                    throw "Desktop OnethyCode nao respondeu na porta $Port"
+                }
+                Write-Host "[onethydev] Desktop dev ativo em http://127.0.0.1:$Port (workspace: $launchCwd, dados: $env:ONETHY_DATA_DIR)" -ForegroundColor Green
+                Write-Host "[onethydev] Navegador nativo do agente disponivel no painel Navegador. Monitorando crates para hot-reload (Ctrl+C para sair)..." -ForegroundColor DarkCyan
+                $lastStamp = Get-CrateStamp
+                while ($true) {
+                    Start-Sleep -Milliseconds 800
+                    if ($desktop -and $desktop.HasExited) {
+                        Write-Host "[onethydev] Desktop fechado." -ForegroundColor Yellow
+                        break
+                    }
+                    $currentStamp = Get-CrateStamp
+                    if ($currentStamp -ne $lastStamp) {
+                        $lastStamp = $currentStamp
+                        Write-Host "[onethydev] Alteracao detectada. Recompilando desktop..." -ForegroundColor Yellow
+                        $rebuild = Build-DesktopDev
+                        if ($rebuild.Success) {
+                            if ($desktop -and -not $desktop.HasExited) {
+                                Stop-Process -Id $desktop.Id -Force -ErrorAction SilentlyContinue
+                                try { $null = $desktop.WaitForExit(3000) } catch {}
+                                Start-Sleep -Milliseconds 150
+                            }
+                            Stop-OnethyPortOwner $Port
+                            $desktop = Start-DesktopDev $launchCwd
+                            $null = Wait-ServerReady $Port $desktop
+                            Write-Host "[onethydev] Desktop recarregado em $($rebuild.Seconds)s (http://127.0.0.1:$Port/)" -ForegroundColor Green
+                        } else {
+                            Write-Host "[onethydev] Erro de compilacao; mantendo desktop anterior ativo." -ForegroundColor Red
+                        }
+                    }
+                }
+            } finally {
+                if ($desktop -and -not $desktop.HasExited) {
+                    Stop-Process -Id $desktop.Id -Force -ErrorAction SilentlyContinue
+                }
+            }
+            exit 0
+        }
         Stop-OnethyPortOwner $Port
-        Write-Host "[onethydev] Compilando build debug incremental..." -ForegroundColor Cyan
+        Write-Host "[onethydev] Compilando build debug incremental (Chrome --app)..." -ForegroundColor Cyan
         $build = Build-DebugCli
         if (-not $build.Success) { exit 1 }
         Write-Host "[onethydev] Compilado em $($build.Seconds)s." -ForegroundColor Green

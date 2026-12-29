@@ -389,14 +389,51 @@ async fn reference_list(
     }
 }
 
+fn reference_cache() -> &'static std::sync::Mutex<
+    std::collections::HashMap<String, (std::time::Instant, Value)>,
+> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Value)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 fn build_reference_list(state: &OnethyEngine, dir: String, q: Option<String>) -> Value {
+    // Cache 30s por diretório+query+fingerprint de discovery+mtime do
+    // diretório: /api/reference reconstruía agents+skills+commands+arquivos
+    // a cada tecla/chamada.
+    let dir_mtime = std::fs::metadata(&dir)
+        .and_then(|m| m.modified()).ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis()).unwrap_or(0);
+    let cache_key = format!(
+        "{dir}|{}|{}|{dir_mtime}",
+        q.as_deref().unwrap_or_default(),
+        state.discovery_fingerprint(Some(FsPath::new(&dir)))
+    );
+    if let Ok(guard) = reference_cache().lock() {
+        if let Some((ts, value)) = guard.get(&cache_key) {
+            if ts.elapsed() <= std::time::Duration::from_secs(30) {
+                return value.clone();
+            }
+        }
+    }
+    let value = build_reference_list_uncached(state, dir, q);
+    if let Ok(mut guard) = reference_cache().lock() {
+        if guard.len() > 64 { guard.clear(); }
+        guard.insert(cache_key, (std::time::Instant::now(), value.clone()));
+    }
+    value
+}
+
+fn build_reference_list_uncached(state: &OnethyEngine, dir: String, q: Option<String>) -> Value {
     let params = parse_query_params(q.as_deref());
     let filter = query_param(&params, "query").unwrap_or("").trim().to_ascii_lowercase();
     let ws_path = FsPath::new(&dir);
     let mut items: Vec<Value> = Vec::new();
     let ws_str = ws_path.to_string_lossy().replace('\\', "/");
 
-    for a in state.agents_v2(Some(ws_path)) {
+    for a in state.agents_v2_arc(Some(ws_path)).iter() {
         if filter.is_empty()
             || a.id.to_ascii_lowercase().contains(&filter)
             || a.name.to_ascii_lowercase().contains(&filter)
@@ -412,7 +449,8 @@ fn build_reference_list(state: &OnethyEngine, dir: String, q: Option<String>) ->
             }));
         }
     }
-    for s in state.skills_v2(Some(ws_path)) {
+    for s in state.skills_v2_arc(Some(ws_path)).iter() {
+        if items.len() >= 60 { break; }
         if filter.is_empty()
             || s.name.to_ascii_lowercase().contains(&filter)
             || s.description
@@ -433,7 +471,8 @@ fn build_reference_list(state: &OnethyEngine, dir: String, q: Option<String>) ->
             }));
         }
     }
-    for c in state.commands_v2(Some(ws_path)) {
+    for c in state.commands_v2_arc(Some(ws_path)).iter() {
+        if items.len() >= 60 { break; }
         if filter.is_empty() || c.name.to_ascii_lowercase().contains(&filter) {
             items.push(json!({
                 "name": format!("/{}", c.name),
@@ -987,8 +1026,8 @@ async fn agent_list(
     let dir = extract_directory(&headers, q.as_deref());
     let engine = Arc::clone(&state.engine);
     match tokio::task::spawn_blocking(move || {
-        let items = engine.agents_v2(Some(FsPath::new(&dir)));
-        loc_env(&dir, items).into_response()
+        let items = engine.agents_v2_arc(Some(FsPath::new(&dir)));
+        loc_env(&dir, &*items).into_response()
     }).await {
         Ok(response) => response,
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, format!("agent discovery failed: {error}")).into_response(),
@@ -1004,7 +1043,7 @@ async fn agent_get(
     let dir = extract_directory(&headers, q.as_deref());
     let engine = Arc::clone(&state.engine);
     match tokio::task::spawn_blocking(move || {
-        let found = engine.agents_v2(Some(FsPath::new(&dir))).into_iter().find(|a| a.id == id);
+        let found = engine.agents_v2_arc(Some(FsPath::new(&dir))).iter().find(|a| a.id == id).cloned();
         match found {
             Some(agent) => loc_env(&dir, agent).into_response(),
             None => tagged_error(StatusCode::NOT_FOUND, "AgentNotFoundError", &[("agentID", &id)], format!("Agent not found: {id}")),
@@ -1023,8 +1062,8 @@ async fn command_list(
     let dir = extract_directory(&headers, q.as_deref());
     let engine = Arc::clone(&state.engine);
     match tokio::task::spawn_blocking(move || {
-        let items = engine.commands_v2(Some(FsPath::new(&dir)));
-        loc_env(&dir, items).into_response()
+        let items = engine.commands_v2_arc(Some(FsPath::new(&dir)));
+        loc_env(&dir, &*items).into_response()
     }).await {
         Ok(response) => response,
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, format!("command discovery failed: {error}")).into_response(),
@@ -1039,8 +1078,8 @@ async fn skill_list(
     let dir = extract_directory(&headers, q.as_deref());
     let engine = Arc::clone(&state.engine);
     match tokio::task::spawn_blocking(move || {
-        let items = engine.skills_v2(Some(FsPath::new(&dir)));
-        loc_env(&dir, items).into_response()
+        let items = engine.skills_v2_arc(Some(FsPath::new(&dir)));
+        loc_env(&dir, &*items).into_response()
     }).await {
         Ok(response) => response,
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, format!("skill discovery failed: {error}")).into_response(),
@@ -3147,9 +3186,12 @@ async fn session_context_breakdown(
     RawQuery(q): RawQuery,
 ) -> Result<impl IntoResponse, ApiError> {
     let dir = extract_directory(&headers, q.as_deref());
-    let data = state
-        .engine
-        .session_context_breakdown_v2(&id, Some(FsPath::new(&dir)))?;
+    let engine = Arc::clone(&state.engine);
+    let data = tokio::task::spawn_blocking(move || {
+        engine.session_context_breakdown_v2(&id, Some(FsPath::new(&dir)))
+    })
+    .await
+    .map_err(|e| ApiError::message(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
     Ok(Json(DataEnvelope { data }))
 }
 

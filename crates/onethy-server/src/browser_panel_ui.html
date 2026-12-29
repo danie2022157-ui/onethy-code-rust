@@ -50,10 +50,62 @@
   .bookmarks .bm img{width:13px;height:13px;border-radius:3px}
   .bookmarks .bm-del{opacity:.55;padding:0 2px;cursor:pointer}
   .bookmarks .bm-del:hover{opacity:1}
+  .agent-bar{display:flex;align-items:center;gap:7px;padding:7px 10px;background:#141416;
+    border-bottom:1px solid var(--line);min-height:34px}
+  .group-chip{display:inline-flex;align-items:center;gap:6px;height:22px;padding:0 9px;
+    border-radius:11px;border:1px solid rgba(56,189,248,.45);background:rgba(56,189,248,.13);
+    color:#bae6fd;cursor:pointer;font-size:11px;font-weight:600}
+  .group-chip .count{background:rgba(56,189,248,.25);border-radius:8px;padding:0 5px}
+  .agent-badge{height:20px;padding:0 8px;border-radius:10px;border:1px solid var(--line-strong);
+    background:var(--surface2);color:var(--text-sec);font:700 10px/20px ui-monospace,Consolas,monospace;
+    letter-spacing:.06em;cursor:pointer}
+  .agent-badge.run{color:#0b1220;background:var(--acc);border-color:var(--acc);animation:pulse 1.2s infinite}
+  .agent-badge.wait{color:#1c1203;background:var(--warn);border-color:var(--warn)}
+  .agent-badge.on{color:var(--ok);border-color:rgba(52,211,153,.5)}
+  @keyframes pulse{50%{opacity:.55}}
+  .agent-state{flex:1;min-width:0;color:var(--text-sec);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .indicators{display:flex;gap:5px;color:var(--text-dim);font-size:11px}
+  .indicators .rec{color:var(--err)}
+  .tabs{display:flex;align-items:flex-end;gap:4px;padding:6px 8px 0;background:#141416;
+    border-bottom:1px solid var(--line);overflow-x:auto;min-height:34px}
+  .tab{display:flex;align-items:center;gap:6px;max-width:180px;height:28px;padding:0 8px;
+    border:1px solid var(--line);border-bottom:0;border-radius:8px 8px 0 0;background:var(--surface);
+    color:var(--text-sec);cursor:pointer;white-space:nowrap}
+  .tab.active{background:var(--surface2);color:var(--text);border-color:var(--line-strong)}
+  .tab img{width:13px;height:13px;border-radius:3px}
+  .tab .owner{font-size:9px;font-weight:700;color:var(--acc);letter-spacing:.05em}
+  .tab .close{opacity:.55;padding:0 2px}.tab .close:hover{opacity:1}
+  .tab-new{height:26px;width:26px;border-radius:7px}
+  .handoff{display:flex;align-items:center;gap:10px;padding:10px 12px;
+    background:linear-gradient(180deg,rgba(251,191,36,.16),rgba(251,191,36,.08));
+    border-bottom:1px solid rgba(251,191,36,.45)}
+  .handoff .card{flex:1;min-width:0}
+  .handoff strong{display:block;color:#fde68a;font-size:12.5px}
+  .handoff p{margin:2px 0 0;color:var(--text-sec);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .handoff .origin{color:var(--text-dim);font-size:11px}
+  .btn.primary{background:var(--warn);border-color:var(--warn);color:#1c1203;font-weight:700}
+  .btn.danger{color:var(--err)}
 </style>
 </head>
 <body>
 <div class="shell">
+  <div class="agent-bar">
+    <button class="group-chip" id="browser-group-chip" title="Grupo de abas do agente">🤖 Agentes <span class="count" id="group-count">0</span></button>
+    <button class="agent-badge" id="agent-badge" title="Estado do agente — clique para retomar a aba">OFF</button>
+    <span class="agent-state" id="agent-state">Agente ocioso</span>
+    <span class="indicators" id="indicators"></span>
+    <button class="btn danger hidden" id="agent-stop">Parar</button>
+  </div>
+  <div class="tabs" id="tabs" role="tablist" aria-label="Abas do navegador"></div>
+  <div class="handoff hidden" id="handoff">
+    <div class="card">
+      <strong>✋ Sua vez</strong>
+      <p id="handoff-message">Conclua a ação na página e clique em Continue.</p>
+      <span class="origin" id="handoff-origin"></span>
+    </div>
+    <button class="btn" id="handoff-cancel">Cancelar</button>
+    <button class="btn primary" id="handoff-continue">Continue</button>
+  </div>
   <div class="toolbar">
     <button class="btn" id="back" title="Voltar" aria-label="Voltar">←</button>
     <button class="btn" id="forward" title="Avançar" aria-label="Avançar">→</button>
@@ -143,6 +195,7 @@ function saveSessionUrl(url) {
     let tab = sess.tabs.find((t) => t.id === tabId);
     if (!tab) { tab = { id: tabId, url: "", title: "", favicon: "", zoom: 1 }; sess.tabs.push(tab); }
     tab.url = url; tab.title = currentTitle; tab.favicon = currentFavicon;
+    tab.owner = tab.owner || "user"; tab.group = tab.group || (tab.owner === "agent" ? "Agentes" : "Você");
     sess.activeId = tabId;
     sess.nextId = Math.max(sess.nextId || 0, tabId + 1);
     localStorage.setItem(SESSION_KEY, JSON.stringify(sess));
@@ -181,6 +234,117 @@ async function syncPermissionsToRust() {
   if (!tauri()) return;
   try { await invoke("browser_native_set_permissions", { allowed: loadAllowedPermissions() }); }
   catch { /* build antigo */ }
+}
+let groupCollapsed = false;
+let agentStatus = null;
+function browserSettings() {
+  try { return { group: "Agentes", agent_cursor: true, collapse_group: false,
+    ...JSON.parse(localStorage.getItem("onethy-browser-settings") || "{}") }; }
+  catch { return { group: "Agentes", agent_cursor: true, collapse_group: false }; }
+}
+function renderTabs() {
+  const box = $("tabs"); if (!box) return;
+  const sess = loadSession() || { tabs: [], activeId: tabId };
+  const tabs = sess.tabs?.length ? sess.tabs : [{ id: tabId, url: currentUrl, title: currentTitle, favicon: currentFavicon, owner: "user" }];
+  const agentTabs = tabs.filter((t) => t.owner === "agent");
+  $("group-count").textContent = String(agentTabs.length);
+  box.innerHTML = "";
+  for (const tab of tabs) {
+    if (groupCollapsed && tab.owner === "agent" && tab.id !== tabId) continue;
+    const el = document.createElement("div");
+    el.className = "tab" + (tab.id === tabId ? " active" : "");
+    el.title = tab.url || "";
+    if (tab.favicon) { const img = document.createElement("img"); img.src = tab.favicon; img.alt = ""; el.appendChild(img); }
+    const owner = document.createElement("span"); owner.className = "owner";
+    owner.textContent = tab.owner === "agent" ? "AGENTE" : "VOCÊ"; el.appendChild(owner);
+    const title = document.createElement("span");
+    title.textContent = tab.title || tab.url || "Nova aba"; el.appendChild(title);
+    const close = document.createElement("span"); close.className = "close"; close.textContent = "✕";
+    close.onclick = async (e) => { e.stopPropagation(); await closeTab(tab.id); };
+    el.appendChild(close);
+    el.onclick = () => void activateTab(tab.id);
+    box.appendChild(el);
+  }
+  const add = document.createElement("button");
+  add.className = "btn tab-new"; add.textContent = "+"; add.title = "Nova aba";
+  add.onclick = () => void newTab("about:blank", "user");
+  box.appendChild(add);
+  void syncBounds(true);
+}
+async function newTab(url, owner = "agent", group = "Agentes") {
+  const sess = loadSession() || { tabs: [], activeId: tabId, nextId: tabId + 1 };
+  tabId = sess.nextId ?? (Math.max(0, ...sess.tabs.map((t) => t.id + 1)));
+  sess.tabs.push({ id: tabId, url: "", title: "", favicon: "", zoom: 1, owner, group });
+  sess.activeId = tabId; sess.nextId = tabId + 1;
+  try { localStorage.setItem(SESSION_KEY, JSON.stringify(sess)); } catch { /* ok */ }
+  open = false;
+  await navigate(url, { owner, group });
+  renderTabs();
+}
+async function activateTab(id) {
+  const sess = loadSession(); const tab = sess?.tabs?.find((t) => t.id === id);
+  if (!tab || id === tabId) { renderTabs(); return; }
+  try { await invoke("browser_native_show", { tab: tabId, visible: false }); } catch { /* ok */ }
+  tabId = id; open = false;
+  if (tab.url) await navigate(tab.url, { owner: tab.owner, group: tab.group });
+  else { currentUrl = ""; els.url.value = ""; els.empty.classList.remove("hidden"); }
+  renderTabs();
+}
+async function closeTab(id) {
+  try { await invoke("browser_native_close", { tab: id }); } catch { /* ok */ }
+  const sess = loadSession() || { tabs: [], activeId: tabId, nextId: tabId + 1 };
+  sess.tabs = sess.tabs.filter((t) => t.id !== id);
+  try { localStorage.setItem(SESSION_KEY, JSON.stringify(sess)); } catch { /* ok */ }
+  if (id === tabId) {
+    const next = sess.tabs[sess.tabs.length - 1];
+    tabId = next?.id ?? 0; open = false;
+    if (next?.url) await navigate(next.url, { owner: next.owner, group: next.group });
+    else { currentUrl = ""; els.url.value = ""; els.empty.classList.remove("hidden"); }
+  }
+  renderTabs();
+}
+function renderAgentStatus(status) {
+  if (!status) return;
+  agentStatus = status;
+  const badge = $("agent-badge"); const state = $("agent-state");
+  const label = status.badge || "OFF";
+  badge.textContent = label;
+  badge.className = "agent-badge" + (label === "RUN" ? " run" : label === "WAIT" ? " wait" : label === "ON" ? " on" : "");
+  const action = status.active_action ? ` · ${status.active_action}` : "";
+  state.textContent =
+    status.agent_state === "running" ? `Agente controlando esta aba${action}` :
+    status.agent_state === "waiting" ? "Agente pausado — esperando você" :
+    status.agent_state === "paused" ? "Agente pausado por você" :
+    status.browser_open ? "Aba disponível para o agente" : "Agente ocioso";
+  $("agent-stop").classList.toggle("hidden", !(status.agent_state === "running" || status.agent_state === "waiting"));
+  const ind = [];
+  if (status.recording?.active) ind.push(`<span class="rec">● REC ${status.recording.frames || 0}</span>`);
+  if (status.network?.enabled) ind.push(`<span>⇅ rede ${status.network.entries || 0}</span>`);
+  if (status.console?.enabled) ind.push(`<span>⌘ console ${status.console.entries || 0}</span>`);
+  if (status.demonstrate?.enabled) ind.push(`<span>◉ demonstrando ${status.demonstrate.steps || 0}</span>`);
+  $("indicators").innerHTML = ind.join("");
+  const handoff = status.handoff;
+  $("handoff").classList.toggle("hidden", !handoff);
+  if (handoff) {
+    groupCollapsed = false;
+    $("handoff-message").textContent = handoff.message || "Conclua a ação na página e clique em Continue.";
+    let origin = "";
+    try { origin = new URL(handoff.url || currentUrl).origin; } catch { origin = handoff.url || ""; }
+    const elapsed = handoff.started_ms ? Math.max(0, Math.round((Date.now() - handoff.started_ms) / 1000)) : 0;
+    $("handoff-origin").textContent = `${origin}${elapsed ? ` · esperando há ${elapsed}s` : ""}`;
+  }
+  renderTabs();
+}
+async function cancelAgent(reason) {
+  try {
+    const r = await fetch("/api/browser-native/cancel", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ reason }),
+    });
+    const data = await r.json();
+    renderAgentStatus(data.status);
+    setStatus("Você retomou a aba. O agente foi pausado.");
+  } catch { setStatus("Não consegui pausar o agente.", true); }
 }
 function showPermissionBanner(p) {
   const box = $("permission");
@@ -280,7 +444,7 @@ async function syncBounds(force = false) {
   try { await invoke("browser_native_bounds", { tab: tabId, ...b }); } catch { /* webview fechado */ }
 }
 
-async function navigate(rawUrl) {
+async function navigate(rawUrl, opts = {}) {
   const url = normalizeUrl(rawUrl);
   if (!url) return;
   if (!tauri()) { setStatus("Navegador nativo só dentro do app desktop (Tauri).", true); return; }
@@ -307,7 +471,12 @@ async function navigate(rawUrl) {
   els.url.value = url;
   els.empty.classList.add("hidden");
   saveSessionUrl(url);
-  updateStar();
+  if (opts.owner) {
+    const sess = loadSession(); const tab = sess?.tabs?.find((t) => t.id === tabId);
+    if (tab) { tab.owner = opts.owner; tab.group = opts.group || (opts.owner === "agent" ? "Agentes" : "Você");
+      try { localStorage.setItem(SESSION_KEY, JSON.stringify(sess)); } catch { /* ok */ } }
+  }
+  updateStar(); renderTabs();
   setStatus(`Navegador nativo ativo — ${url}`);
   await syncBounds(true);
   setTimeout(reportPageMeta, 1200);
@@ -339,6 +508,19 @@ $("reload").onclick = () => void evalInPage("location.reload()");
 document.querySelectorAll("[data-url]").forEach((b) => {
   b.onclick = () => void navigate(b.dataset.url);
 });
+$("browser-group-chip").onclick = () => { groupCollapsed = !groupCollapsed; renderTabs(); };
+$("agent-badge").onclick = () => {
+  if (agentStatus?.agent_state === "running" || agentStatus?.agent_state === "waiting") void cancelAgent("usuário clicou no badge e retomou a aba");
+};
+$("agent-stop").onclick = () => void cancelAgent("usuário clicou em Parar");
+$("handoff-continue").onclick = async () => {
+  const id = agentStatus?.handoff?.id;
+  if (!id) return;
+  await completeCommand(id, true, { continued: true, outcome: "continued", url: currentUrl, open, tab: tabId,
+    note: "usuário clicou Continue; releia a página com browser_snapshot antes de agir" });
+  setStatus("Continue recebido — agente retomando.");
+};
+$("handoff-cancel").onclick = () => void cancelAgent("usuário cancelou o handoff");
 
 // Bounds acompanham resize do painel/janela; o intervalo cobre troca de
 // aba da sidebar (iframe escondido sem resize) escondendo o WebView.
@@ -370,10 +552,7 @@ try {
         saveSessionUrl(currentUrl);
       } else if (p.type === "new_window" && p.url) {
         // Pop-up vira aba nova na sessão compartilhada e abre aqui.
-        const sess = loadSession() || { tabs: [], activeId: tabId, nextId: tabId + 1 };
-        tabId = sess.nextId ?? (Math.max(0, ...sess.tabs.map((t) => t.id + 1)));
-        open = false;
-        void navigate(p.url);
+        void newTab(p.url, "agent", "Agentes");
       } else if (p.type === "permission_request") {
         showPermissionBanner(p);
       } else if (p.type === "download_started") {
@@ -403,7 +582,8 @@ function browserPageScript(id, action, args) {
       const label = (el) => (el.getAttribute("aria-label") || el.innerText || el.value ||
         el.placeholder || el.name || el.title || "").trim().replace(/\s+/g, " ").slice(0, 120);
       const findEl = (a) => {
-        if (a.ref != null) return document.querySelector('[data-onethy-ref="' + a.ref + '"]');
+        if (a.ref != null) return document.querySelector('[data-onethy-ref="' + String(a.ref).replace(/^e/, "") + '"]');
+        if (a.x != null && a.y != null) return document.elementFromPoint(a.x, a.y);
         if (a.selector) return document.querySelector(a.selector);
         if (a.text) { const t = a.text.toLowerCase();
           return [...document.querySelectorAll("a,button,[role=button],input,select,textarea")]
@@ -414,24 +594,56 @@ function browserPageScript(id, action, args) {
         if (!el) throw new Error("elemento não encontrado (ref/seletor/texto); rode browser_snapshot de novo");
         return el; };
       const fire = (el, type) => el.dispatchEvent(new Event(type, { bubbles: true }));
+      const ghost = (el) => {
+        try {
+          if (localStorage.getItem("onethy-browser-settings")?.includes('"agent_cursor":false')) return;
+          const r = el.getBoundingClientRect();
+          let cur = document.getElementById("__onethy_cursor");
+          if (!cur) { cur = document.createElement("div"); cur.id = "__onethy_cursor";
+            cur.style.cssText = "position:fixed;z-index:2147483647;width:18px;height:18px;border:2px solid #38bdf8;border-radius:50%;pointer-events:none;transition:all .25s ease;box-shadow:0 0 0 4px rgba(56,189,248,.25)";
+            document.documentElement.appendChild(cur); }
+          cur.style.left = (r.left + r.width / 2 - 9) + "px";
+          cur.style.top = (r.top + r.height / 2 - 9) + "px";
+          el.style.outline = "2px solid rgba(56,189,248,.8)";
+          setTimeout(() => { el.style.outline = ""; }, 700);
+        } catch (e) {}
+      };
+      const coveredBy = (el) => {
+        const r = el.getBoundingClientRect();
+        const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        if (!top || top === el || el.contains(top) || top.contains(el)) return null;
+        return label(top) || top.tagName.toLowerCase();
+      };
+      const guardCovered = (el, a) => {
+        if (a.force) return;
+        const cover = coveredBy(el);
+        if (cover) throw new Error("elemento coberto por: " + cover + " (use force=true para tentar mesmo assim)");
+      };
       try {
         const a = P.args || {};
         let out;
         if (P.action === "snapshot") {
-          const els = [...document.querySelectorAll(
-            "a[href],button,input,select,textarea,[role=button],[onclick]")].filter(visible).slice(0, 200);
+          const root = a.within ? document.querySelector(a.within) : document;
+          if (!root) throw new Error("within não encontrado: " + a.within);
+          const limit = Math.min(a.limit ?? 200, 500);
+          const all = [...root.querySelectorAll(
+            "a[href],button,input,select,textarea,[role=button],[onclick],[contenteditable=true]")].filter(visible);
+          const els = all.slice(0, limit);
           const elements = els.map((el, i) => { el.setAttribute("data-onethy-ref", String(i));
-            return { ref: i, tag: el.tagName.toLowerCase(),
+            const sensitive = /password|one-time-code|otp/i.test((el.type || "") + " " + (el.autocomplete || ""));
+            return { ref: "e" + i, tag: el.tagName.toLowerCase(),
               type: el.getAttribute("type") || undefined, label: label(el),
               href: el.href || undefined,
-              value: "value" in el ? String(el.value).slice(0, 80) : undefined }; });
+              checked: (el.type === "checkbox" || el.type === "radio") ? !!el.checked : undefined,
+              value: sensitive ? "[redacted]" : undefined }; });
           out = { url: location.href, title: document.title,
-            text: (document.body?.innerText || "").slice(0, 8000), elements };
+            text: ((root.innerText || document.body?.innerText) || "").slice(0, 8000),
+            elements, omitted: Math.max(0, all.length - els.length) };
         } else if (P.action === "click") {
-          const el = need(a); el.scrollIntoView({ block: "center" }); el.focus?.(); el.click();
+          const el = need(a); el.scrollIntoView({ block: "center" }); guardCovered(el, a); ghost(el); el.focus?.(); el.click();
           await sleep(600); out = { clicked: label(el), url: location.href, title: document.title };
         } else if (P.action === "fill" || P.action === "type") {
-          const el = need(a); el.scrollIntoView({ block: "center" }); el.focus();
+          const el = need(a); el.scrollIntoView({ block: "center" }); guardCovered(el, a); ghost(el); el.focus();
           if (P.action === "fill" || a.mode === "fill") {
             const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
             const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
@@ -493,25 +705,77 @@ function browserPageScript(id, action, args) {
           out = { found, url: location.href, title: document.title };
           if (!found) throw new Error("wait_for: condição não apareceu no prazo");
         } else if (P.action === "dialog") {
-          window.__onethyDialogMode = a.mode || "accept";
-          if (!window.__onethyDialogHooked) { window.__onethyDialogHooked = true;
-            window.__onethyLastDialog = null;
-            window.alert = (m) => { window.__onethyLastDialog = { type: "alert", message: String(m) }; };
-            window.confirm = (m) => { window.__onethyLastDialog = { type: "confirm", message: String(m) };
-              return window.__onethyDialogMode !== "dismiss"; };
-            window.prompt = (m, d) => { window.__onethyLastDialog = { type: "prompt", message: String(m) };
-              return window.__onethyDialogMode === "dismiss" ? null : (d ?? ""); };
-          }
-          out = { mode: window.__onethyDialogMode, last: window.__onethyLastDialog ?? null,
-            note: "vale para diálogos JS a partir de agora nesta página" };
+          const mode = a.mode || "status";
+          if (mode === "accept" || mode === "auto_accept") localStorage.setItem("onethy-dialog-mode", "accept");
+          if (mode === "dismiss" || mode === "auto_dismiss") localStorage.setItem("onethy-dialog-mode", "dismiss");
+          if (a.prompt_value != null) localStorage.setItem("onethy-dialog-prompt-value", String(a.prompt_value));
+          out = { mode: localStorage.getItem("onethy-dialog-mode") || "accept",
+            auto: mode.startsWith("auto_"),
+            note: "hook instalado no início da página; vale para alert/confirm/prompt desta origem" };
         } else if (P.action === "upload") {
-          const el = need(a);
-          const bin = atob(a.content_b64); const bytes = new Uint8Array(bin.length);
-          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-          const file = new File([bytes], a.filename || "upload.bin");
-          const dt = new DataTransfer(); dt.items.add(file); el.files = dt.files;
+          let el = need(a);
+          if (el.tagName !== "INPUT" || el.type !== "file") {
+            el = el.querySelector?.('input[type="file"]') ||
+              (el.id && document.querySelector('input[type="file"][id="' + CSS.escape(el.id) + '"]')) ||
+              el.closest("form")?.querySelector('input[type="file"]') ||
+              document.querySelector('input[type="file"]');
+          }
+          if (!el) throw new Error("input[type=file] não encontrado para upload");
+          const dt = new DataTransfer();
+          const files = a.files?.length ? a.files : [{ filename: a.filename, content_b64: a.content_b64 }];
+          let total = 0;
+          for (const f of files) {
+            const bin = atob(f.content_b64); const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            total += bytes.length;
+            dt.items.add(new File([bytes], f.filename || "upload.bin"));
+          }
+          el.files = dt.files;
           fire(el, "input"); fire(el, "change");
-          out = { uploaded: a.filename, size: bytes.length };
+          out = { uploaded: files.map((f) => f.filename), count: files.length, size: total, multiple: !!el.multiple };
+        } else if (P.action === "capture") {
+          localStorage.setItem("onethy-capture-" + a.kind, a.enabled ? "1" : "0");
+          out = { kind: a.kind, enabled: !!a.enabled, origin: location.origin };
+        } else if (P.action === "emulate") {
+          const applied = {};
+          if (a.color_scheme) {
+            document.documentElement.style.colorScheme = a.color_scheme;
+            applied.color_scheme = a.color_scheme;
+          }
+          if (a.viewport_width) {
+            let meta = document.querySelector('meta[name="viewport"]');
+            if (!meta) { meta = document.createElement("meta"); meta.name = "viewport"; document.head.appendChild(meta); }
+            meta.content = "width=" + a.viewport_width + ", initial-scale=1";
+            applied.viewport_width = a.viewport_width;
+          }
+          if (a.geolocation && navigator.geolocation) {
+            const pos = { coords: { latitude: a.geolocation.latitude, longitude: a.geolocation.longitude,
+              accuracy: 10, altitude: null, altitudeAccuracy: null, heading: null, speed: null },
+              timestamp: Date.now() };
+            navigator.geolocation.getCurrentPosition = (ok) => ok && ok(pos);
+            navigator.geolocation.watchPosition = (ok) => { ok && ok(pos); return 0; };
+            applied.geolocation = a.geolocation;
+          }
+          out = { applied, user_agent: navigator.userAgent,
+            note: "emulação parcial na página; user agent nativo não muda no WebView" };
+        } else if (P.action === "webmcp") {
+          const mc = navigator.modelContext || document.modelContext || window.modelContext;
+          if (!mc) throw new Error("esta página não oferece WebMCP");
+          if ((a.action || "list") === "list") {
+            const tools = mc.listTools ? await mc.listTools() : (mc.tools || []);
+            out = { tools: JSON.parse(JSON.stringify(tools || [])) };
+          } else {
+            const result = mc.callTool ? await mc.callTool(a.name, a.args || {})
+              : await mc.invoke?.(a.name, a.args || {});
+            out = { result: result === undefined ? null : JSON.parse(JSON.stringify(result)) };
+          }
+        } else if (P.action === "settings") {
+          const key = "onethy-browser-settings";
+          let current = {};
+          try { current = JSON.parse(localStorage.getItem(key) || "{}"); } catch (e) {}
+          if (a.settings) { current = { ...current, ...a.settings };
+            localStorage.setItem(key, JSON.stringify(current)); }
+          out = { settings: { group: "Agentes", agent_cursor: true, collapse_group: false, ...current } };
         } else if (P.action === "eval" || P.action === "execute") {
           const value = await (0, eval)(a.script);
           out = { result: value === undefined ? null :
@@ -541,7 +805,11 @@ async function completeCommand(id, ok, output, error) {
 async function runBridgeCommand(cmd) {
   try {
     if (cmd.action === "navigate") {
-      await navigate(cmd.args?.url || "about:blank");
+      if (cmd.args?.new_tab) await newTab(cmd.args?.url || "about:blank", "agent", cmd.args?.group || "Agentes");
+      else if (cmd.args?.tab != null && cmd.args.tab !== tabId) {
+        await activateTab(cmd.args.tab);
+        await navigate(cmd.args?.url || "about:blank", { owner: "agent", group: cmd.args?.group || "Agentes" });
+      } else await navigate(cmd.args?.url || "about:blank", { owner: "agent", group: cmd.args?.group || "Agentes" });
       await new Promise((r) => setTimeout(r, 900));
       await completeCommand(cmd.id, true, { url: currentUrl, open, tab: tabId });
       return;
@@ -550,9 +818,7 @@ async function runBridgeCommand(cmd) {
       const act = cmd.args?.action || "list";
       const sess = loadSession() || { tabs: [], activeId: tabId, nextId: tabId + 1 };
       if (act === "new") {
-        tabId = sess.nextId ?? (Math.max(0, ...sess.tabs.map((t) => t.id + 1)));
-        open = false;
-        await navigate(cmd.args?.url || "about:blank");
+        await newTab(cmd.args?.url || "about:blank", "agent", cmd.args?.group || "Agentes");
         await new Promise((r) => setTimeout(r, 900));
       } else if (act === "close") {
         const id = cmd.args?.tab ?? tabId;
@@ -577,7 +843,9 @@ async function runBridgeCommand(cmd) {
       const after = loadSession() || { tabs: [] };
       await completeCommand(cmd.id, true, {
         tabs: after.tabs.map((t) => ({ id: t.id, url: t.url, title: t.title || t.url,
+          owner: t.owner || "user", group: t.group || (t.owner === "agent" ? "Agentes" : "Você"),
           active: t.id === tabId })),
+        handoff: agentStatus?.handoff || null,
         active: tabId,
       });
       return;
@@ -588,13 +856,33 @@ async function runBridgeCommand(cmd) {
           "navegador nativo fechado: use browser_navigate primeiro");
         return;
       }
+      try { await invoke("browser_native_eval", { tab: tabId, script: "document.getElementById('__onethy_cursor')?.remove()" }); } catch { /* ok */ }
       const path = await invoke("browser_native_screenshot",
         { tab: tabId, path: cmd.args?.path || "screenshot.png" });
       await completeCommand(cmd.id, true, { path, url: currentUrl });
       return;
     }
+    if (cmd.action === "pdf") {
+      if (!open) { await completeCommand(cmd.id, false, null, "navegador nativo fechado: use browser_navigate primeiro"); return; }
+      const path = await invoke("browser_native_pdf", { tab: tabId, path: cmd.args?.path || "page.pdf" });
+      await completeCommand(cmd.id, true, { path, url: currentUrl });
+      return;
+    }
     if (cmd.action === "handoff") {
-      await completeCommand(cmd.id, true, { handed_off: true, url: currentUrl, open });
+      // Não completa: a ponte já marcou WAIT; só o Continue/Cancelar do
+      // usuário na chrome UI libera o agente (timeout na ponte).
+      groupCollapsed = false;
+      renderAgentStatus({ ...(agentStatus || {}), agent_state: "waiting", badge: "WAIT",
+        browser_open: open, handoff: { id: cmd.id, message: cmd.args?.message, url: currentUrl, started_ms: Date.now() } });
+      setStatus("✋ Sua vez: conclua na página e clique em Continue.");
+      return;
+    }
+    if (cmd.action === "settings" && !open) {
+      const key = "onethy-browser-settings";
+      let current = browserSettings();
+      if (cmd.args?.settings) { current = { ...current, ...cmd.args.settings };
+        try { localStorage.setItem(key, JSON.stringify(current)); } catch { /* ok */ } }
+      await completeCommand(cmd.id, true, { settings: current });
       return;
     }
     if (!open) {
@@ -619,12 +907,14 @@ async function startBridgeExecutor() {
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ open, url: currentUrl }),
   }).then((r) => r.json()).then((data) => {
+    renderAgentStatus(data);
     const meta = data?.meta?.[String(tabId)];
     if (meta?.title) { currentTitle = meta.title; document.title = meta.title; }
     if (meta?.favicon) currentFavicon = meta.favicon;
   }).catch(() => {});
   heartbeat();
   setInterval(heartbeat, 3000);
+  setInterval(() => void fetch("/api/browser-native/status").then((r) => r.json()).then(renderAgentStatus).catch(() => {}), 1000);
   for (;;) {
     try {
       const r = await fetch("/api/browser-native/pending");
@@ -664,6 +954,7 @@ if (!tauri()) {
   if (sessTab) { currentTitle = sessTab.title || ""; currentFavicon = sessTab.favicon || ""; }
   if (saved) { els.url.value = saved; void navigate(saved); }
   els.url.focus();
+  renderTabs();
   startBridgeExecutor();
 }
 </script>

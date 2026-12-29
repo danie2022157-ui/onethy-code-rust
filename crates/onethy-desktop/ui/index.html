@@ -100,7 +100,23 @@
               <button id="browser-close" class="btn ghost small">Fechar</button>
             </div>
           </div>
+          <div class="browser-agent-bar">
+            <button id="browser-group-chip" class="browser-group-chip" title="Grupo de abas do agente">🤖 Agentes <span id="browser-group-count">0</span></button>
+            <button id="agent-badge" class="agent-badge" title="Estado do agente — clique para retomar a aba">OFF</button>
+            <span id="browser-agent-state" class="browser-agent-state">Agente ocioso</span>
+            <span id="browser-indicators" class="browser-indicators"></span>
+            <button id="browser-agent-stop" class="btn ghost small hidden">Parar</button>
+          </div>
           <div class="browser-tabs" id="browser-tabs" role="tablist" aria-label="Abas"></div>
+          <div id="browser-handoff" class="browser-handoff hidden">
+            <div class="browser-handoff-card">
+              <strong>✋ Sua vez</strong>
+              <p id="browser-handoff-message">Conclua a ação na página e clique em Continue.</p>
+              <span id="browser-handoff-origin"></span>
+            </div>
+            <button id="browser-handoff-cancel" class="btn ghost small">Cancelar</button>
+            <button id="handoff-continue" class="btn primary small">Continue</button>
+          </div>
           <div class="browser-toolbar">
             <button id="browser-back" class="btn ghost small" aria-label="Voltar" title="Voltar">←</button>
             <button id="browser-forward" class="btn ghost small" aria-label="Avançar" title="Avançar">→</button>

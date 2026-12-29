@@ -73,9 +73,10 @@ Os ambientes ficam completamente isolados para você usar o app de produção no
 
 | Comando | O que faz |
 | :--- | :--- |
-| `onethydev` | Compila em modo debug rápido, sobe o servidor na porta `4097`, abre a janela e recarrega ao salvar `.rs`/`Cargo.toml` |
+| `onethydev` | **Padrão:** compila debug, abre o **shell desktop Tauri** (porta `4097`, dados dev, navegador nativo do agente) e hot-reload ao salvar `.rs`/`.html`/`.js`/`.css`/`Cargo.toml` |
+| `onethydev chrome` / `onethydev -Shell chrome` | Mesmo dev, mas janela Chrome/Edge `--app` (sem navegador nativo do agente) |
 | `onethydev tui` | Compila incrementalmente e abre a TUI nativa em Rust |
-| `onethydev desktop` | Compila e testa o shell Desktop Tauri v2 em debug (sem tocar produção) |
+| `onethydev desktop` | Compila/abre o shell Desktop Tauri dev uma vez, sem watcher (porta `4097`, dados dev, sem tocar produção) |
 | `onethydev ui` | Sobe o backend Rust + Vite HMR para editar a Web UI sem recompilar Rust |
 | `onethydev sync` | Compila `ui/packages/app` e sincroniza `dist` para `web-ui/` do repositório |
 | `onethydev logs` | Acompanha os logs estruturados em tempo real |
@@ -111,13 +112,14 @@ O AutoMode vive no core (`crates/onethy-core/src/automode.rs`) e é aplicado pel
 ### Navegador nativo embutido (WebView Tauri) — 100% autossuficiente
 
 O navegador do OnethyCode é totalmente próprio: WebView nativo do sistema dentro do app desktop, controlado pelo agente pelas tools `browser_*`. Não precisa instalar navegador externo, extensão nem servidor MCP — confira o estado com `onethy browser status` (ou no `doctor`).
+A linguagem visual segue o modelo de estados do Browse: chip de grupo **🤖 Agentes** com contador (colapsável), badge **OFF/ON/RUN/WAIT** clicável como kill-switch (retomar a aba), faixa "Agente controlando esta aba" com botão **Parar**, indicadores de recording/network/console/demonstrate, abas marcadas **AGENTE/VOCÊ**, barra de endereço pill e card **✋ Sua vez** com **Continue/Cancelar** no handoff. Nada disso é injetado na página: vive na chrome UI nativa, acima do WebView.
 Na Web UI, o painel **Navegador** fica na sidebar da sessão (mesma de Contexto/Arquivos/Logs, menu de painéis): um iframe (`/api/browser-native/ui`) com barra de endereço que posiciona o WebView nativo sobre o painel. O painel também é executor da ponte (heartbeat + long-poll igual ao drawer, com claim atômico no server — se os dois estiverem vivos, só um executa cada comando), então as tools `browser_*` funcionam usando só a Web UI no desktop. Drawer e painel compartilham o estado (mesma origem): sessão de abas restaurada ao reabrir, favoritos (☆ na barra de endereço, ★ lista com remover) e permissões liberadas por origem. Fora do desktop, o painel mostra o estado da ponte do navegador nativo. No app desktop, o drawer **Navegador** também é um WebView nativo do sistema (WebView2 no Windows) e o agente controla a mesma aba pelas tools `browser_*` (ponte: fila de comandos no server local, UI desktop executa via Tauri, script estruturado na página devolve o resultado). Requer o app desktop aberto; sem ele, as tools retornam erro claro orientando abrir o desktop. Ações que mexem na página (click/fill/type/press/select/drag/dialog/upload/eval) pedem aprovação no modo interativo.
 
 | Tool | Estado |
 |---|---|
 | `browser_navigate` (navigate) | ✅ funciona |
-| `browser_snapshot` (snapshot) | ✅ funciona (texto + elementos numerados por ref) |
-| `browser_click` (click) | ✅ funciona (ref/seletor/texto) |
+| `browser_snapshot` (snapshot) | ✅ funciona (outline + refs `e12`, `within`/`limit`, valores editáveis/senha não expostos) |
+| `browser_click` (click) | ✅ funciona (ref `e12`/seletor/texto/ponto; falha nomeando quem cobre o alvo, salvo `force`) |
 | `browser_fill` (fill) | ✅ funciona |
 | `browser_type` (type) | ✅ funciona |
 | `browser_press` (press) | ✅ funciona |
@@ -126,22 +128,31 @@ Na Web UI, o painel **Navegador** fica na sidebar da sessão (mesma de Contexto/
 | `browser_drag` (drag) | ⚠️ parcial (eventos HTML5/mouse; drag nativo de SO não) |
 | `browser_scroll` (scroll) | ✅ funciona |
 | `browser_wait_for` (wait_for) | ✅ funciona (texto/seletor/tempo) |
-| `browser_dialog` (dialog) | ⚠️ parcial (controla alert/confirm/prompt após a 1ª injeção na página) |
-| `browser_upload` (upload) | ✅ funciona (arquivo do workspace até 5MB via DataTransfer) |
+| `browser_dialog` (dialog) | ⚠️ parcial (hook no início da página: status/accept/dismiss/auto + `prompt_value`; dialog anterior à instalação não é controlável) |
+| `browser_upload` (upload) | ✅ funciona (`path`/`paths`, input ou botão associado, 10MB/arquivo e 20MB total via DataTransfer) |
 | `browser_eval` / `browser_execute` (eval/execute) | ✅ funciona (com aprovação) |
 | `browser_back` / `browser_forward` / `browser_reload` | ✅ funciona |
-| `browser_tabs` (tabs) | ✅ funciona (abas reais: list/new/close/activate) |
-| `browser_status` (status) | ✅ funciona |
-| `browser_handoff` (handoff) | ✅ funciona (abre o drawer para o usuário) |
+| `browser_tabs` (tabs) | ✅ funciona (abas reais list/new/close/activate, com owner/group e handoff esperando) |
+| `browser_status` (status) | ✅ funciona (badge ON/RUN/WAIT, ação ativa, handoff, network/console/recording) |
+| `browser_handoff` (handoff) | ✅ funciona de verdade (agente pausa em WAIT, card pede login/2FA/pagamento, **Continue** retoma, Cancelar retoma a aba, timeout 10min) |
 | `browser_screenshot` (screenshot) | ✅ funciona no Windows (WebView2 `CapturePreview` via COM, PNG em `.onethy-browser/` no workspace); fora do Windows, erro claro |
-| `browser_screenshot_diff` (screenshot_diff) | ❌ limitação (sem baseline gerenciado; use `browser_screenshot` e compare) |
-| `browser_pdf` (pdf) | ❌ limitação da plataforma (sem API de impressão no Tauri) |
-| `browser_network` (network) | ❌ limitação da plataforma (captura de rede exige CDP) |
-| `browser_recording` (recording) | ❌ limitação da plataforma (gravação exige CDP) |
+| `browser_screenshot_diff` (screenshot_diff) | ✅ funciona (baseline gerenciado em `.onethy-browser`, changed_pixels/ratio/mean_delta + PNG diff vermelho) |
+| `browser_pdf` (pdf) | ✅ funciona no Windows (WebView2 `PrintToPdf` via COM); fora do Windows, erro claro |
+| `browser_network` (network) | ⚠️ parcial (hook fetch/XHR: start/list/stop/clear + HAR redigido sem headers/body; não pega documento inicial/imagens/WebSocket como CDP) |
+| `browser_recording` (recording) | ⚠️ parcial (frames PNG periódicos + `manifest.json` em `.onethy-browser/recording-*`; não é vídeo/áudio) |
+| `browser_console` (console) | ⚠️ parcial (hook de console/erros da página: start/list/stop/clear) |
+| `browser_emulate` (emulate) | ⚠️ parcial (color scheme, geolocation e viewport na página; user agent nativo não muda) |
+| `browser_demonstrate` (demonstrate) | ⚠️ parcial (grava cliques/fills/selects do usuário com valores sensíveis redigidos) |
+| `browser_settings` (settings) | ✅ funciona (grupo, cursor do agente, colapsar grupo) |
+| `browser_webmcp` (webmcp) | ⚠️ parcial (lista/chama tools WebMCP se a página oferecer) |
 
-Recursos do drawer e do painel: múltiplas abas (Ctrl+T, ✕ fecha, só a ativa visível) com título e favicon reais na tab strip, sessão restaurada ao reabrir o app (abas, URLs e aba ativa), favoritos persistidos, pop-ups/`target=_blank` abrindo como aba nova (só http/https, nunca janela solta) e permissões de site negadas por padrão (câmera/microfone/localização/notificações — o pedido negado mostra banner para liberar por origem, valendo no próximo pedido da página), perfil persistente (cookies/logins sobrevivem a fechar/abrir — pasta `browser-profile` no app data: Windows `%APPDATA%\<bundle>\browser-profile`, macOS `~/Library/Application Support/<bundle>/browser-profile`, Linux `~/.local/share/<bundle>/browser-profile`), downloads para a pasta Downloads do usuário com aviso de início/fim na linha de status, buscar na página (Ctrl+F, Enter/Shift+Enter, Esc), zoom por aba (botões +/−, Ctrl+/Ctrl−, Ctrl+scroll; `set_zoom` nativo do Tauri), histórico local com sugestões ao focar a barra de endereço, e barra de endereço sincronizada por eventos de navegação do Tauri (`on_navigation`/`on_page_load`). Fechar o drawer mantém as abas vivas (só esconde os WebViews).
+Recursos do drawer e do painel: múltiplas abas (Ctrl+T, ✕ fecha, só a ativa visível) com título e favicon reais na tab strip, sessão restaurada ao reabrir o app (abas, URLs e aba ativa), favoritos persistidos, pop-ups/`target=_blank` abrindo como aba nova (só http/https, nunca janela solta) e permissões de site negadas por padrão (câmera/microfone/localização/notificações — o pedido negado mostra banner para liberar por origem, valendo no próximo pedido da página), perfil persistente (cookies/logins sobrevivem a fechar/abrir — pasta `browser-profile` nos dados do ambiente: dev em `%LOCALAPPDATA%\onethycode-dev\browser-profile`, produção no app data: Windows `%APPDATA%\<bundle>\browser-profile`, macOS `~/Library/Application Support/<bundle>/browser-profile`, Linux `~/.local/share/<bundle>/browser-profile`), downloads para a pasta Downloads do usuário com aviso de início/fim na linha de status, buscar na página (Ctrl+F, Enter/Shift+Enter, Esc), zoom por aba (botões +/−, Ctrl+/Ctrl−, Ctrl+scroll; `set_zoom` nativo do Tauri), histórico local com sugestões ao focar a barra de endereço, e barra de endereço sincronizada por eventos de navegação do Tauri (`on_navigation`/`on_page_load`). Fechar o drawer mantém as abas vivas (só esconde os WebViews).
 
-Limites honestos: páginas com CSP muito restritiva podem bloquear o retorno do script injetado (a tool dá timeout claro) e o reporte de título/favicon; screenshot só no Windows (WebView2); pdf/network/recording/screenshot_diff não são suportados no WebView nativo (exigem CDP/captura que o Tauri não expõe) e retornam erro claro; permissão liberada vale no próximo pedido da página (o pedido atual já foi negado); drawer e painel usando a mesma aba ao mesmo tempo disputam os bounds do WebView (último a sincronizar vence) — o claim de comandos do agente, esse sim, é atômico.
+Limites honestos: páginas com CSP muito restritiva podem bloquear o retorno do script injetado (a tool dá timeout claro) e o reporte de título/favicon; screenshot/pdf só no Windows (WebView2 CapturePreview/PrintToPdf); network/console/demonstrate são hooks na página (fetch/XHR/console/eventos), não CDP — documento inicial, imagens, scripts, WebSocket e frames de outra origem podem faltar, e HAR sai sem headers/body com URLs redigidas; recording é sequência de frames PNG com manifesto, não vídeo nem áudio; emulate não troca o user agent nativo; permissão liberada vale no próximo pedido da página (o pedido atual já foi negado); drawer e painel usando a mesma aba ao mesmo tempo disputam os bounds do WebView (último a sincronizar vence) — o claim de comandos do agente, esse sim, é atômico.
+
+### Performance das rotas pesadas
+
+`/api/vcs` tem cache por diretório + fingerprint do `.git` (HEAD/origin-HEAD/packed-refs, TTL 10s) e comandos git em paralelo no miss. `/api/agent`, `/api/skill`, `/api/command` e `/api/reference` usam cache tipado `Arc` com fingerprint por mtime das pastas de customização (invalida ao criar/editar agente/skill/comando), locks singleflight por chave (discovery em paralelo, sem serializar) e pré-aquecimento em background na subida do server. `context/breakdown` tem cache por sessão+updated+fingerprint (TTL 5s) para o polling da UI. Medido localmente (Linux, build debug, mediana após a 1ª chamada): `/api/vcs` 2,3ms, `/api/agent` 2,8ms, `/api/skill` 2,1ms, `/api/reference` 2,4ms, breakdown 2,1ms — no Windows os misses são mais caros, por isso o cache/pré-aquecimento importam mais lá.
 
 ### TUI Nativa em Rust (`onethy-tui`)
 - Construída com `ratatui` + `crossterm` seguindo o visual clássico do OnethyCode.

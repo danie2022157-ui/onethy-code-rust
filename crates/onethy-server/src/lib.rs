@@ -136,6 +136,11 @@ struct DirQuery {
 }
 
 pub fn build_router(engine: Arc<OnethyEngine>) -> Router {
+    // Pré-aquece agent/skill/command/plugin/mcp em background: primeira
+    // abertura da UI bate no cache em vez de esperar discovery no Windows.
+    if let Ok(cwd) = std::env::current_dir() {
+        engine.prewarm_discovery(cwd);
+    }
     let state = AppState {
         engine,
         worktree_last_output: Arc::new(std::sync::Mutex::new(None)),

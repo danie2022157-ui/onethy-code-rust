@@ -170,15 +170,15 @@ impl OnethyStore {
     }
 
     pub fn list_messages_v2(&self, session_id: &str) -> Result<Vec<PublicSessionMessage>> {
-        let prefix = format!("{session_id}\0");
+        // Range por prefixo (chave "{session}\0{created}\0{id}"): custo
+        // proporcional à sessão, não ao banco inteiro de mensagens.
+        let start = format!("{session_id}\0");
+        let end = format!("{session_id}\u{1}");
         let txn = self.db.begin_read()?;
         let table = txn.open_table(V2_MESSAGES_TABLE)?;
         let mut out = Vec::new();
-        for entry in table.iter()? {
-            let (k, val) = entry?;
-            if !k.value().starts_with(&prefix) {
-                continue;
-            }
+        for entry in table.range(start.as_str()..end.as_str())? {
+            let (_k, val) = entry?;
             let msg: PublicSessionMessage = serde_json::from_slice(val.value())
                 .map_err(|e| StorageError::Serialization(e.to_string()))?;
             out.push(msg);
