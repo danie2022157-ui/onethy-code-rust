@@ -1,3 +1,4 @@
+pub mod browser_native_routes;
 pub mod platform_routes;
 pub mod preview;
 pub mod v2_routes;
@@ -169,6 +170,7 @@ pub fn build_router(engine: Arc<OnethyEngine>) -> Router {
         .route("/api/terminals/:id", delete(close_terminal))
         .route("/api/terminals/:id/write", post(write_terminal))
         .route("/api/terminals/:id/ws", get(terminal_ws))
+        .merge(browser_native_routes::browser_native_router())
         .merge(platform_routes::platform_router())
         .merge(v2_routes::v2_router());
 

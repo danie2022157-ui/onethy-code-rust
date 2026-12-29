@@ -1,4 +1,5 @@
 pub mod advanced_tools;
+pub mod browser_bridge;
 pub mod extended;
 
 use async_trait::async_trait;
@@ -139,6 +140,7 @@ impl ToolRegistry {
         registry.register(Arc::new(MemoryReadTool));
         registry.register(Arc::new(MemoryWriteTool));
         extended::register_extended_tools(&mut registry);
+        browser_bridge::register_browser_tools(&mut registry);
         advanced_tools::register_advanced_tools(&mut registry);
         registry
     }

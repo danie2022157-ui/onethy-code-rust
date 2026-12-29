@@ -1,0 +1,106 @@
+//! Rotas da ponte do navegador nativo: a UI desktop faz long-poll de
+//! comandos do agente, executa no WebView Tauri e devolve resultados.
+//! O script injetado na página posta o resultado direto aqui (origem
+//! externa), por isso a rota de resultado responde CORS + Private Network
+//! Access para o fetch de uma página https para 127.0.0.1 passar no Chromium.
+
+use crate::AppState;
+use axum::extract::State;
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use onethy_tools::browser_bridge;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::time::Duration;
+
+pub fn browser_native_router() -> Router<AppState> {
+    Router::new()
+        .route("/api/browser-native/pending", get(pending))
+        .route("/api/browser-native/heartbeat", post(heartbeat))
+        .route(
+            "/api/browser-native/result",
+            post(result).options(result_preflight),
+        )
+        .route("/api/browser-native/status", get(status))
+}
+
+async fn pending(State(_state): State<AppState>) -> Json<Value> {
+    // Long-poll curto: espera até ~20s por um comando do agente.
+    for _ in 0..100 {
+        let commands = browser_bridge::take_pending();
+        if !commands.is_empty() {
+            let list: Vec<Value> = commands
+                .into_iter()
+                .map(|c| json!({ "id": c.id, "action": c.action, "args": c.args }))
+                .collect();
+            return Json(json!({ "commands": list }));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    Json(json!({ "commands": [] }))
+}
+
+#[derive(Deserialize)]
+struct HeartbeatBody {
+    #[serde(default)]
+    open: bool,
+    #[serde(default)]
+    url: String,
+}
+
+async fn heartbeat(Json(body): Json<HeartbeatBody>) -> Json<Value> {
+    browser_bridge::heartbeat(body.open, &body.url);
+    Json(json!({ "ok": true }))
+}
+
+async fn status() -> Json<Value> {
+    Json(browser_bridge::status())
+}
+
+#[derive(Deserialize)]
+struct ResultBody {
+    id: String,
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    output: Value,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+fn pna_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("POST, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("content-type"),
+    );
+    headers.insert(
+        "access-control-allow-private-network",
+        HeaderValue::from_static("true"),
+    );
+    headers
+}
+
+async fn result_preflight(method: Method) -> impl IntoResponse {
+    let _ = method;
+    (StatusCode::NO_CONTENT, pna_headers())
+}
+
+async fn result(Json(body): Json<ResultBody>) -> impl IntoResponse {
+    let outcome = if body.ok {
+        Ok(body.output)
+    } else {
+        Err(body
+            .error
+            .unwrap_or_else(|| "erro no navegador nativo".to_string()))
+    };
+    let delivered = browser_bridge::complete(&body.id, outcome);
+    (pna_headers(), Json(json!({ "ok": delivered })))
+}

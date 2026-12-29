@@ -395,6 +395,219 @@
     }
   }
 
+
+  // --- Ponte do agente: executa comandos browser_* no WebView nativo ---
+  function browserPageScript(id, action, args) {
+    const payload = JSON.stringify({ id, action, args, base: apiBase });
+    return `(async () => {
+      const P = ${payload};
+      const post = (ok, output, error) => fetch(P.base + "/api/browser-native/result", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id: P.id, ok, output: output ?? null, error: error ?? null }),
+      }).catch(() => {});
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const visible = (el) => { const r = el.getBoundingClientRect(); const st = getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && st.visibility !== "hidden" && st.display !== "none"; };
+      const label = (el) => (el.getAttribute("aria-label") || el.innerText || el.value ||
+        el.placeholder || el.name || el.title || "").trim().replace(/\s+/g, " ").slice(0, 120);
+      const findEl = (a) => {
+        if (a.ref != null) return document.querySelector('[data-onethy-ref="' + a.ref + '"]');
+        if (a.selector) return document.querySelector(a.selector);
+        if (a.text) { const t = a.text.toLowerCase();
+          return [...document.querySelectorAll("a,button,[role=button],input,select,textarea")]
+            .find((el) => visible(el) && label(el).toLowerCase().includes(t)) || null; }
+        return null;
+      };
+      const need = (a) => { const el = findEl(a);
+        if (!el) throw new Error("elemento não encontrado (ref/seletor/texto); rode browser_snapshot de novo");
+        return el; };
+      const fire = (el, type) => el.dispatchEvent(new Event(type, { bubbles: true }));
+      try {
+        const a = P.args || {};
+        let out;
+        if (P.action === "snapshot") {
+          const els = [...document.querySelectorAll(
+            "a[href],button,input,select,textarea,[role=button],[onclick]")].filter(visible).slice(0, 200);
+          const elements = els.map((el, i) => { el.setAttribute("data-onethy-ref", String(i));
+            return { ref: i, tag: el.tagName.toLowerCase(),
+              type: el.getAttribute("type") || undefined, label: label(el),
+              href: el.href || undefined,
+              value: "value" in el ? String(el.value).slice(0, 80) : undefined }; });
+          out = { url: location.href, title: document.title,
+            text: (document.body?.innerText || "").slice(0, 8000), elements };
+        } else if (P.action === "click") {
+          const el = need(a); el.scrollIntoView({ block: "center" }); el.focus?.(); el.click();
+          await sleep(600); out = { clicked: label(el), url: location.href, title: document.title };
+        } else if (P.action === "fill" || P.action === "type") {
+          const el = need(a); el.scrollIntoView({ block: "center" }); el.focus();
+          if (P.action === "fill" || a.mode === "fill") {
+            const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+            const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+            if (setter && "value" in el) setter.call(el, a.text); else el.value = a.text;
+            fire(el, "input"); fire(el, "change");
+          } else {
+            document.execCommand("selectAll", false, null);
+            for (const ch of a.text) { document.execCommand("insertText", false, ch); await sleep(8); }
+            fire(el, "input"); fire(el, "change");
+          }
+          if (a.submit) { el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+            el.form?.requestSubmit?.(); await sleep(800); }
+          out = { filled: label(el), url: location.href };
+        } else if (P.action === "press") {
+          const el = (a.ref != null || a.selector) ? need(a) : document.activeElement;
+          el?.focus?.();
+          for (const type of ["keydown", "keyup"])
+            el?.dispatchEvent(new KeyboardEvent(type, { key: a.key, bubbles: true }));
+          if (a.key === "Enter") el?.form?.requestSubmit?.();
+          await sleep(400); out = { pressed: a.key, url: location.href };
+        } else if (P.action === "select") {
+          const el = need(a); const opts = [...el.options];
+          const opt = opts.find((o) => o.value === a.value) ||
+            opts.find((o) => o.text.trim().toLowerCase() === String(a.value).toLowerCase());
+          if (!opt) throw new Error("opção não encontrada: " + a.value);
+          el.value = opt.value; fire(el, "input"); fire(el, "change");
+          out = { selected: opt.text.trim(), value: opt.value };
+        } else if (P.action === "hover") {
+          const el = need(a); el.scrollIntoView({ block: "center" });
+          for (const type of ["mouseover", "mouseenter", "mousemove"])
+            el.dispatchEvent(new MouseEvent(type, { bubbles: true }));
+          await sleep(300); out = { hovered: label(el) };
+        } else if (P.action === "drag") {
+          const from = need({ ref: a.from_ref, selector: a.from_selector });
+          const to = need({ ref: a.to_ref, selector: a.to_selector });
+          const dt = new DataTransfer();
+          from.dispatchEvent(new DragEvent("dragstart", { bubbles: true, dataTransfer: dt }));
+          to.dispatchEvent(new DragEvent("dragenter", { bubbles: true, dataTransfer: dt }));
+          to.dispatchEvent(new DragEvent("dragover", { bubbles: true, dataTransfer: dt }));
+          to.dispatchEvent(new DragEvent("drop", { bubbles: true, dataTransfer: dt }));
+          from.dispatchEvent(new DragEvent("dragend", { bubbles: true, dataTransfer: dt }));
+          await sleep(400); out = { dragged: label(from), to: label(to), url: location.href };
+        } else if (P.action === "scroll") {
+          if (a.ref != null) need(a).scrollIntoView({ block: "center" });
+          else { const amt = a.amount ?? Math.round(innerHeight * 0.8);
+            if (a.direction === "top") scrollTo(0, 0);
+            else if (a.direction === "bottom") scrollTo(0, document.body.scrollHeight);
+            else scrollBy(0, a.direction === "up" ? -amt : amt); }
+          await sleep(300); out = { scrollY: Math.round(scrollY), url: location.href };
+        } else if (P.action === "wait_for") {
+          const deadline = Date.now() + Math.min(a.timeout_ms ?? 10000, 20000);
+          let found = false;
+          while (Date.now() < deadline) {
+            if (a.selector && document.querySelector(a.selector)) { found = true; break; }
+            if (a.text && document.body?.innerText.includes(a.text)) { found = true; break; }
+            if (!a.selector && !a.text) { await sleep(Math.min(a.timeout_ms ?? 1000, 20000)); found = true; break; }
+            await sleep(250);
+          }
+          out = { found, url: location.href, title: document.title };
+          if (!found) throw new Error("wait_for: condição não apareceu no prazo");
+        } else if (P.action === "dialog") {
+          window.__onethyDialogMode = a.mode || "accept";
+          if (!window.__onethyDialogHooked) { window.__onethyDialogHooked = true;
+            window.__onethyLastDialog = null;
+            window.alert = (m) => { window.__onethyLastDialog = { type: "alert", message: String(m) }; };
+            window.confirm = (m) => { window.__onethyLastDialog = { type: "confirm", message: String(m) };
+              return window.__onethyDialogMode !== "dismiss"; };
+            window.prompt = (m, d) => { window.__onethyLastDialog = { type: "prompt", message: String(m) };
+              return window.__onethyDialogMode === "dismiss" ? null : (d ?? ""); };
+          }
+          out = { mode: window.__onethyDialogMode, last: window.__onethyLastDialog ?? null,
+            note: "vale para diálogos JS a partir de agora nesta página" };
+        } else if (P.action === "upload") {
+          const el = need(a);
+          const bin = atob(a.content_b64); const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          const file = new File([bytes], a.filename || "upload.bin");
+          const dt = new DataTransfer(); dt.items.add(file); el.files = dt.files;
+          fire(el, "input"); fire(el, "change");
+          out = { uploaded: a.filename, size: bytes.length };
+        } else if (P.action === "eval" || P.action === "execute") {
+          const value = await (0, eval)(a.script);
+          out = { result: value === undefined ? null :
+            (typeof value === "object" ? JSON.parse(JSON.stringify(value)) : value),
+            url: location.href };
+        } else if (P.action === "back") { history.back(); await sleep(700);
+          out = { url: location.href, title: document.title };
+        } else if (P.action === "forward") { history.forward(); await sleep(700);
+          out = { url: location.href, title: document.title };
+        } else if (P.action === "reload") { out = { reloading: location.href };
+          await post(true, out); location.reload(); return;
+        } else { throw new Error("ação desconhecida: " + P.action); }
+        await post(true, out);
+      } catch (err) { await post(false, null, String(err?.message || err)); }
+    })();`;
+  }
+
+  async function completeBrowserCommand(id, ok, output, error) {
+    try {
+      await api("/api/browser-native/result", {
+        method: "POST",
+        body: JSON.stringify({ id, ok, output: output ?? null, error: error ?? null }),
+      });
+    } catch { /* server fora: tool dá timeout claro */ }
+  }
+
+  async function runBrowserCommand(cmd) {
+    const invoke = tauriInvoke();
+    if (!invoke) {
+      await completeBrowserCommand(cmd.id, false, null,
+        "navegador nativo só existe no app desktop (Tauri)");
+      return;
+    }
+    try {
+      if (cmd.action === "navigate" || (cmd.action === "tabs" && cmd.args?.action === "new")) {
+        await openBrowserDrawer();
+        await navigateNativeBrowser(cmd.args?.url || "about:blank");
+        await new Promise((r) => setTimeout(r, 900));
+        await completeBrowserCommand(cmd.id, true,
+          { url: nativeBrowserUrl, open: nativeBrowserOpen });
+        return;
+      }
+      if (cmd.action === "tabs") {
+        if (cmd.args?.action === "close") await closeBrowserDrawer();
+        await completeBrowserCommand(cmd.id, true, {
+          tabs: nativeBrowserOpen ? [{ id: 0, url: nativeBrowserUrl, active: true }] : [],
+          note: "navegador nativo tem uma única aba embutida",
+        });
+        return;
+      }
+      if (cmd.action === "handoff") {
+        await openBrowserDrawer();
+        await completeBrowserCommand(cmd.id, true,
+          { handed_off: true, url: nativeBrowserUrl, open: nativeBrowserOpen });
+        return;
+      }
+      if (!nativeBrowserOpen) {
+        await completeBrowserCommand(cmd.id, false, null,
+          "navegador nativo fechado: use browser_navigate primeiro (abre o drawer)");
+        return;
+      }
+      // Demais ações: script estruturado na página posta o resultado sozinho.
+      await invoke("browser_native_eval", {
+        script: browserPageScript(cmd.id, cmd.action, cmd.args || {}),
+      });
+    } catch (err) {
+      await completeBrowserCommand(cmd.id, false, null, String(err?.message || err));
+    }
+  }
+
+  let browserBridgeStarted = false;
+  async function startBrowserBridge() {
+    if (browserBridgeStarted || !tauriInvoke()) return;
+    browserBridgeStarted = true;
+    const heartbeat = () => void api("/api/browser-native/heartbeat", {
+      method: "POST",
+      body: JSON.stringify({ open: nativeBrowserOpen, url: nativeBrowserUrl }),
+    }).catch(() => {});
+    heartbeat();
+    setInterval(heartbeat, 3000);
+    for (;;) {
+      try {
+        const data = await api("/api/browser-native/pending");
+        for (const cmd of data?.commands ?? []) await runBrowserCommand(cmd);
+      } catch { await new Promise((r) => setTimeout(r, 2000)); }
+    }
+  }
+
   async function doSearch() {
     const q = prompt("Buscar:");
     if (!q) return;
@@ -775,6 +988,7 @@
     await Promise.all([loadAgents(), loadProviders(), loadSessions(), loadMemory(), refreshBrowserStatus()]);
     await loadMessages();
     connectEvents();
+    void startBrowserBridge();
   }
 
   els.sendBtn.onclick = () => void sendPrompt();

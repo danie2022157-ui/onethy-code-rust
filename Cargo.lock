@@ -1740,6 +1740,7 @@ dependencies = [
  "onethy-core",
  "onethy-protocol",
  "onethy-storage",
+ "onethy-tools",
  "regex",
  "reqwest",
  "rfd",
@@ -1775,6 +1776,7 @@ name = "onethy-tools"
 version = "0.2.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "dirs",
  "futures-util",

@@ -112,7 +112,38 @@ onethy doctor              # Verifica ambiente, ferramentas e conectividade
   curl -fsSL https://opencode.ai/browse/install | bash
   ```
   Depois instale a extensão do OpenCode Browse no seu navegador e rode `browse install` para conectar. Reinicie o OnethyCode e confira com `onethy browser status` (ou no `doctor`).
-- Não há motor de navegador embutido no projeto: sem o `browse` instalado, as ferramentas de navegador simplesmente não aparecem e o resto funciona normalmente.
+- Sem o `browse` instalado, o resto funciona normalmente; o agente ainda tem o navegador nativo embutido abaixo.
+
+### Navegador nativo embutido (WebView Tauri) — tools do agente
+No app desktop, o drawer **Navegador** é um WebView nativo do sistema (WebView2 no Windows) e o agente controla a mesma aba pelas tools `browser_*` (ponte: fila de comandos no server local, UI desktop executa via Tauri, script estruturado na página devolve o resultado). Requer o app desktop aberto; sem ele, as tools retornam erro claro orientando abrir o desktop. Ações que mexem na página (click/fill/type/press/select/drag/dialog/upload/eval) pedem aprovação no modo interativo.
+
+| Tool (equivalente OpenCode Browse) | Estado |
+|---|---|
+| `browser_navigate` (navigate) | ✅ funciona |
+| `browser_snapshot` (snapshot) | ✅ funciona (texto + elementos numerados por ref) |
+| `browser_click` (click) | ✅ funciona (ref/seletor/texto) |
+| `browser_fill` (fill) | ✅ funciona |
+| `browser_type` (type) | ✅ funciona |
+| `browser_press` (press) | ✅ funciona |
+| `browser_select` (select) | ✅ funciona |
+| `browser_hover` (hover) | ✅ funciona |
+| `browser_drag` (drag) | ⚠️ parcial (eventos HTML5/mouse; drag nativo de SO não) |
+| `browser_scroll` (scroll) | ✅ funciona |
+| `browser_wait_for` (wait_for) | ✅ funciona (texto/seletor/tempo) |
+| `browser_dialog` (dialog) | ⚠️ parcial (controla alert/confirm/prompt após a 1ª injeção na página) |
+| `browser_upload` (upload) | ✅ funciona (arquivo do workspace até 5MB via DataTransfer) |
+| `browser_eval` / `browser_execute` (eval/execute) | ✅ funciona (com aprovação) |
+| `browser_back` / `browser_forward` / `browser_reload` | ✅ funciona |
+| `browser_tabs` (tabs) | ⚠️ parcial (uma única aba embutida: list/new/close) |
+| `browser_status` (status) | ✅ funciona |
+| `browser_handoff` (handoff) | ✅ funciona (abre o drawer para o usuário) |
+| `browser_screenshot` (screenshot) | ❌ limitação da plataforma (Tauri não captura o WebView filho) — erro claro; use o MCP `browse` |
+| `browser_screenshot_diff` (screenshot_diff) | ❌ limitação da plataforma — idem |
+| `browser_pdf` (pdf) | ❌ limitação da plataforma (sem API de impressão no Tauri) — use o MCP `browse` |
+| `browser_network` (network) | ❌ limitação da plataforma (captura de rede exige CDP) — use o MCP `browse` |
+| `browser_recording` (recording) | ❌ limitação da plataforma (gravação exige CDP) — use o MCP `browse` |
+
+Limites honestos: uma aba só; páginas com CSP muito restritiva podem bloquear o retorno do script injetado (a tool dá timeout claro); screenshot/pdf/network/recording só pelo MCP `browse` nas abas reais.
 
 ### TUI Nativa em Rust (`onethy-tui`)
 - Construída com `ratatui` + `crossterm` seguindo o visual clássico do OnethyCode.

@@ -12,6 +12,7 @@ ignore.workspace = true
 onethy-core = { path = "../onethy-core" }
 onethy-protocol = { path = "../onethy-protocol" }
 onethy-storage = { path = "../onethy-storage" }
+onethy-tools = { path = "../onethy-tools" }
 regex.workspace = true
 reqwest.workspace = true
 rfd = "0.15"
