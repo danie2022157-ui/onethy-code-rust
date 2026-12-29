@@ -220,6 +220,41 @@ fn emit_browser_event(app: &tauri::AppHandle, payload: Value) {
     let _ = app.emit("browser-native-event", payload);
 }
 
+/// Permissões liberadas pelo usuário por origem: { "https://site": ["camera"] }.
+/// A UI sincroniza via browser_native_set_permissions; padrão é negar tudo.
+fn allowed_permissions() -> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<String>>> {
+    static ALLOWED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>,
+    > = std::sync::OnceLock::new();
+    ALLOWED.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[tauri::command]
+fn browser_native_set_permissions(allowed: Value) -> bool {
+    let mut map = std::collections::HashMap::new();
+    if let Some(obj) = allowed.as_object() {
+        for (origin, kinds) in obj {
+            let list: Vec<String> = kinds
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            map.insert(origin.clone(), list);
+        }
+    }
+    if let Ok(mut guard) = allowed_permissions().lock() {
+        *guard = map;
+        return true;
+    }
+    false
+}
+
+fn permission_allowed(origin: &str, kind: &str) -> bool {
+    allowed_permissions()
+        .lock()
+        .map(|m| m.get(origin).map(|v| v.iter().any(|k| k == kind)).unwrap_or(false))
+        .unwrap_or(false)
+}
+
 #[tauri::command]
 fn browser_native_open(
     app: tauri::AppHandle,
@@ -252,6 +287,9 @@ fn browser_native_open(
     let nav_app = app.clone();
     let load_app = app.clone();
     let dl_app = app.clone();
+    let title_app = app.clone();
+    let popup_app = app.clone();
+    let perm_app = app.clone();
     let mut builder = tauri::webview::WebviewBuilder::new(
         &label,
         tauri::WebviewUrl::External(parsed),
@@ -276,6 +314,50 @@ fn browser_native_open(
                 "event": format!("{:?}", payload.event()),
             }),
         );
+    })
+    .on_document_title_changed(move |_webview, title| {
+        emit_browser_event(
+            &title_app,
+            json!({ "type": "title", "tab": tab_id, "title": title }),
+        );
+    })
+    .on_new_window(move |url, _features| {
+        // Pop-up / target=_blank vira aba nova na UI (drawer/painel ouvem
+        // o evento); janela solta nunca abre. Só http/https.
+        if matches!(url.scheme(), "http" | "https") {
+            emit_browser_event(
+                &popup_app,
+                json!({ "type": "new_window", "tab": tab_id, "url": url.to_string() }),
+            );
+        }
+        tauri::webview::NewWindowResponse::Deny
+    })
+    .on_permission_request(move |webview, kind| {
+        // Negar por padrão (câmera/microfone/localização/notificações/...);
+        // libera só o que o usuário aprovou por origem na UI. O pedido
+        // negado emite evento pra UI oferecer "permitir" (vale no próximo
+        // pedido da página).
+        let url = webview.url().map(|u| u.to_string()).unwrap_or_default();
+        let origin = url
+            .split('/')
+            .take(3)
+            .collect::<Vec<_>>()
+            .join("/");
+        let kind_name = kind.to_string();
+        if permission_allowed(&origin, &kind_name) {
+            return tauri::webview::PermissionResponse::Allow;
+        }
+        emit_browser_event(
+            &perm_app,
+            json!({
+                "type": "permission_request",
+                "tab": tab_id,
+                "kind": kind_name,
+                "origin": origin,
+                "url": url,
+            }),
+        );
+        tauri::webview::PermissionResponse::Deny
     })
     .on_download(move |_webview, event| {
         use tauri::webview::DownloadEvent;
@@ -404,6 +486,112 @@ fn browser_native_url(app: tauri::AppHandle, tab: Option<u32>) -> Option<String>
     app.get_webview(&browser_tab_label(tab))
         .and_then(|view| view.url().ok())
         .map(|url| url.to_string())
+}
+
+/// Screenshot PNG da aba. Windows: WebView2 CapturePreview via COM
+/// (with_webview -> controller -> CoreWebView2). Outras plataformas:
+/// erro claro, sem fingir.
+#[tauri::command]
+async fn browser_native_screenshot(
+    app: tauri::AppHandle,
+    tab: Option<u32>,
+    path: String,
+) -> Result<String, String> {
+    let view = app
+        .get_webview(&browser_tab_label(tab))
+        .ok_or_else(|| "aba do navegador nativo não encontrada".to_string())?;
+    #[cfg(windows)]
+    {
+        capture_preview_png(&view, &path).await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (view, path);
+        Err("screenshot do navegador nativo só no Windows (WebView2 CapturePreview); nesta plataforma não há captura do WebView filho".to_string())
+    }
+}
+
+#[cfg(windows)]
+async fn capture_preview_png(view: &tauri::Webview, path: &str) -> Result<String, String> {
+    use webview2_com::CapturePreviewCompletedHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+    use windows::Win32::System::Com::{IStream, STREAM_SEEK_SET};
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<Vec<u8>, String>>();
+    let tx = std::sync::Mutex::new(Some(tx));
+    view.with_webview(move |platform| {
+        let send = |result: Result<Vec<u8>, String>| {
+            if let Ok(mut guard) = tx.lock() {
+                if let Some(tx) = guard.take() {
+                    let _ = tx.send(result);
+                }
+            }
+        };
+        let controller = platform.controller();
+        let core = match unsafe { controller.CoreWebView2() } {
+            Ok(core) => core,
+            Err(e) => return send(Err(format!("CoreWebView2 indisponível: {e}"))),
+        };
+        let stream: IStream = match unsafe { CreateStreamOnHGlobal(HGLOBAL::default(), true) } {
+            Ok(stream) => stream,
+            Err(e) => return send(Err(format!("CreateStreamOnHGlobal falhou: {e}"))),
+        };
+        let stream_for_handler = stream.clone();
+        let handler = CapturePreviewCompletedHandler::create(Box::new(move |result| {
+            let bytes = (|| -> Result<Vec<u8>, String> {
+                result.map_err(|e| format!("CapturePreview falhou: {e}"))?;
+                unsafe {
+                    stream_for_handler
+                        .Seek(0, STREAM_SEEK_SET, None)
+                        .map_err(|e| format!("Seek no stream falhou: {e}"))?;
+                    let mut out = Vec::new();
+                    let mut buf = [0u8; 65536];
+                    loop {
+                        let mut read = 0u32;
+                        stream_for_handler
+                            .Read(buf.as_mut_ptr() as *mut _, buf.len() as u32, Some(&mut read))
+                            .ok()
+                            .map_err(|e| format!("Read no stream falhou: {e}"))?;
+                        if read == 0 {
+                            break;
+                        }
+                        out.extend_from_slice(&buf[..read as usize]);
+                    }
+                    Ok(out)
+                }
+            })();
+            if let Ok(mut guard) = tx.lock() {
+                if let Some(tx) = guard.take() {
+                    let _ = tx.send(bytes);
+                }
+            }
+            Ok(())
+        }));
+        if let Err(e) = unsafe {
+            core.CapturePreview(
+                COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+                &stream,
+                &handler,
+            )
+        } {
+            send(Err(format!("CapturePreview não iniciou: {e}")));
+        }
+    })
+    .map_err(|e| e.to_string())?;
+    let bytes = tokio::time::timeout(std::time::Duration::from_secs(15), rx)
+        .await
+        .map_err(|_| "screenshot: timeout esperando o WebView2".to_string())?
+        .map_err(|_| "screenshot: canal fechado".to_string())??;
+    if bytes.is_empty() {
+        return Err("screenshot: WebView2 retornou imagem vazia".to_string());
+    }
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(path, &bytes).map_err(|e| format!("não consegui salvar {path}: {e}"))?;
+    Ok(path.to_string())
 }
 
 #[tauri::command]
@@ -607,6 +795,8 @@ fn main() {
             browser_native_show,
             browser_native_zoom,
             browser_native_url,
+            browser_native_screenshot,
+            browser_native_set_permissions,
             open_browser_webview,
             close_browser_webview,
             daemon_service_status,

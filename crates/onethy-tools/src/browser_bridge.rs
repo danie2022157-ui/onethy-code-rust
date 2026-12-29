@@ -39,6 +39,8 @@ struct BridgeState {
     last_heartbeat: Option<Instant>,
     ui_open: bool,
     ui_url: String,
+    /// Metadados por aba (título/favicon) reportados pelo script injetado.
+    meta: HashMap<u32, Value>,
 }
 
 fn state() -> &'static Mutex<BridgeState> {
@@ -62,12 +64,22 @@ pub fn status() -> Value {
             "browser_open": s.ui_open,
             "url": s.ui_url,
             "queued": s.queue.len(),
+            "meta": s.meta.iter().map(|(k, v)| (k.to_string(), v.clone())).collect::<serde_json::Map<_, _>>(),
         }),
         Err(_) => json!({ "desktop_connected": false, "browser_open": false, "url": "", "queued": 0 }),
     }
 }
 
+/// Script injetado reporta título/favicon reais da aba.
+pub fn set_meta(tab: u32, title: &str, favicon: &str, url: &str) {
+    if let Ok(mut s) = state().lock() {
+        s.meta.insert(tab, json!({ "title": title, "favicon": favicon, "url": url }));
+    }
+}
+
 /// UI retira os comandos pendentes (long-poll curto no server).
+/// Claim atômico: o drain acontece sob o mesmo lock, então se drawer e
+/// painel fizerem long-poll ao mesmo tempo, só um recebe cada comando.
 pub fn take_pending() -> Vec<BrowserCommand> {
     match state().lock() {
         Ok(mut s) => s.queue.drain(..).collect(),
@@ -208,6 +220,18 @@ impl Tool for BrowserTool {
                 obj.remove("path");
             }
         }
+        if action == "screenshot" {
+            // PNG no workspace: path opcional relativo, senão pasta própria.
+            let dir = _ctx.workspace_dir.join(".onethy-browser");
+            let _ = std::fs::create_dir_all(&dir);
+            let name = args.get("path").and_then(Value::as_str)
+                .map(|p| p.rsplit(['/', '\\']).next().unwrap_or("screenshot.png").to_string())
+                .filter(|n| n.ends_with(".png"))
+                .unwrap_or_else(|| format!("screenshot-{}.png",
+                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis()).unwrap_or(0)));
+            args["path"] = json!(dir.join(name).display().to_string());
+        }
         if action == "navigate" {
             let raw = args
                 .get("url")
@@ -231,8 +255,8 @@ impl Tool for BrowserTool {
 
 fn unsupported_reason(name: &str) -> Option<&'static str> {
     match name {
-        "browser_screenshot" | "browser_screenshot_diff" => Some(
-            "screenshot não é suportado no WebView nativo (o Tauri não expõe captura do WebView filho). Use browser_snapshot para ler a página.",
+        "browser_screenshot_diff" => Some(
+            "screenshot_diff não é suportado (sem baseline gerenciado); use browser_screenshot e compare os arquivos.",
         ),
         "browser_pdf" => Some(
             "pdf não é suportado no WebView nativo (sem API de impressão/captura no Tauri).",
@@ -478,13 +502,13 @@ pub fn register_browser_tools(registry: &mut ToolRegistry) {
         },
         BrowserTool {
             name: "browser_screenshot",
-            description: "Screenshot da aba. LIMITAÇÃO: não suportado no WebView nativo; retorna erro claro (limitação do WebView nativo).",
-            schema: json!({ "type": "object", "properties": {} }),
+            description: "Screenshot PNG da aba do navegador nativo (Windows/WebView2 CapturePreview), salvo em .onethy-browser/ no workspace; retorna o caminho. Fora do Windows retorna erro claro.",
+            schema: json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
             requires_approval: false,
         },
         BrowserTool {
             name: "browser_screenshot_diff",
-            description: "Diff de screenshots. LIMITAÇÃO: não suportado no WebView nativo; retorna erro claro (limitação do WebView nativo).",
+            description: "Diff de screenshots. LIMITAÇÃO: sem baseline gerenciado; retorna erro claro. Use browser_screenshot.",
             schema: json!({ "type": "object", "properties": {} }),
             requires_approval: false,
         },
@@ -551,5 +575,23 @@ mod tests {
         assert!(complete(&pending[0].id, Ok(json!({ "title": "Example" }))));
         let result = handle.await.unwrap().unwrap();
         assert_eq!(result["title"], "Example");
+
+        // Claim atômico: dois executores (drawer + painel) disputando o
+        // long-poll — só um recebe o comando, o outro recebe vazio.
+        let handle = tokio::spawn(async { dispatch("snapshot", json!({})).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (a, b) = tokio::join!(
+            tokio::task::spawn_blocking(take_pending),
+            tokio::task::spawn_blocking(take_pending),
+        );
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!(a.len() + b.len(), 1, "comando entregue uma única vez");
+        let winner = if a.is_empty() { &b[0] } else { &a[0] };
+        assert!(complete(&winner.id, Ok(json!({ "ok": true }))));
+        handle.await.unwrap().unwrap();
+
+        // Meta título/favicon por aba aparece no status.
+        set_meta(3, "Exemplo", "https://example.com/favicon.ico", "https://example.com");
+        assert_eq!(status()["meta"]["3"]["title"], "Exemplo");
     }
 }

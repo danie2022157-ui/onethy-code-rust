@@ -41,6 +41,7 @@ pub fn browser_native_router() -> Router<AppState> {
             post(result).options(result_preflight),
         )
         .route("/api/browser-native/status", get(status))
+        .route("/api/browser-native/meta", post(meta).options(result_preflight))
 }
 
 async fn pending(State(_state): State<AppState>) -> Json<Value> {
@@ -69,7 +70,26 @@ struct HeartbeatBody {
 
 async fn heartbeat(Json(body): Json<HeartbeatBody>) -> Json<Value> {
     browser_bridge::heartbeat(body.open, &body.url);
-    Json(json!({ "ok": true }))
+    Json(json!({ "ok": true, "meta": browser_bridge::status()["meta"].clone() }))
+}
+
+#[derive(Deserialize)]
+struct MetaBody {
+    #[serde(default)]
+    tab: u32,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    favicon: String,
+    #[serde(default)]
+    url: String,
+}
+
+/// Título/favicon reais reportados pelo script injetado na página
+/// (origem externa: mesma resposta CORS/PNA da rota de resultado).
+async fn meta(Json(body): Json<MetaBody>) -> impl IntoResponse {
+    browser_bridge::set_meta(body.tab, &body.title, &body.favicon, &body.url);
+    (pna_headers(), Json(json!({ "ok": true })))
 }
 
 async fn status() -> Json<Value> {
@@ -138,6 +158,13 @@ mod tests {
             "browser_native_show",
             "/api/browser-native/status",
             "frameElement",
+            // Executor da ponte no painel + recursos compartilhados.
+            "/api/browser-native/pending",
+            "/api/browser-native/heartbeat",
+            "browser_native_screenshot",
+            "browser_native_set_permissions",
+            "onethy-browser-session",
+            "onethy-browser-bookmarks",
         ] {
             assert!(BROWSER_PANEL_UI_HTML.contains(marker), "missing {marker}");
         }

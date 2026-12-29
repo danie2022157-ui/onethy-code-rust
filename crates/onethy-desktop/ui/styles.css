@@ -385,3 +385,13 @@ dialog {
   background: transparent; border: 0; color: inherit; cursor: pointer; font-size: 12px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .browser-history button:hover { background: rgba(127,127,127,.18); }
+
+.browser-tab .tab-favicon { width: 14px; height: 14px; border-radius: 3px; flex: none; }
+.browser-permission { display: flex; align-items: center; gap: 8px; padding: 6px 10px;
+  background: rgba(251,191,36,.12); border-bottom: 1px solid var(--border); font-size: 12px; }
+.browser-bookmarks { display: flex; flex-wrap: wrap; gap: 4px; padding: 6px 10px;
+  border-bottom: 1px solid var(--border); }
+.browser-bookmarks .bm { display: inline-flex; align-items: center; gap: 5px; }
+.browser-bookmarks .bm img { width: 13px; height: 13px; border-radius: 3px; }
+.browser-bookmarks .bm .bm-del { opacity: .55; padding: 0 2px; }
+.browser-bookmarks .bm .bm-del:hover { opacity: 1; }

@@ -108,9 +108,11 @@
             <div class="browser-addr">
               <span class="browser-lock" aria-hidden="true">🔒</span>
               <input id="browser-url" type="text" placeholder="Digite um endereço — ex.: github.com — e pressione Enter" aria-label="Endereço" spellcheck="false" autocomplete="off" />
+              <button id="browser-star" class="btn ghost small" title="Favoritar página" aria-label="Favoritar">☆</button>
               <button id="browser-go" class="btn primary small">Ir</button>
               <div id="browser-history" class="browser-history hidden"></div>
             </div>
+            <button id="browser-bookmarks-btn" class="btn ghost small" title="Favoritos" aria-label="Favoritos">★</button>
             <button id="browser-find-btn" class="btn ghost small" aria-label="Buscar na página" title="Buscar na página (Ctrl+F)">🔍</button>
             <button id="browser-zoom-out" class="btn ghost small" aria-label="Diminuir zoom" title="Zoom −">−</button>
             <span id="browser-zoom-label" class="browser-zoom-label">100%</span>
@@ -122,6 +124,8 @@
             <button id="browser-find-next" class="btn ghost small" title="Próximo">↓</button>
             <button id="browser-find-close" class="btn ghost small" title="Fechar (Esc)">✕</button>
           </div>
+          <div id="browser-permission" class="browser-permission hidden"></div>
+          <div id="browser-bookmarks" class="browser-bookmarks hidden"></div>
           <div id="browser-stage" class="browser-stage">
             <div id="browser-empty" class="browser-empty">
               <div class="browser-empty-icon">🌐</div>

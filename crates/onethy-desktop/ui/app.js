@@ -70,6 +70,10 @@
     browserFind: document.getElementById("browser-find"),
     browserFindInput: document.getElementById("browser-find-input"),
     browserZoomLabel: document.getElementById("browser-zoom-label"),
+    browserStar: document.getElementById("browser-star"),
+    browserBookmarksBtn: document.getElementById("browser-bookmarks-btn"),
+    browserBookmarks: document.getElementById("browser-bookmarks"),
+    browserPermission: document.getElementById("browser-permission"),
     modal: document.getElementById("modal"),
     modalTitle: document.getElementById("modal-title"),
     modalBody: document.getElementById("modal-body"),
@@ -316,6 +320,143 @@
     return { x: r.left, y: r.top, width: r.width, height: r.height };
   }
 
+  // Estado compartilhado drawer <-> painel da sidebar (mesma origem
+  // 127.0.0.1, localStorage comum): sessão de abas, favoritos e
+  // permissões liberadas por origem.
+  const SESSION_KEY = "onethy-browser-session";
+  const BOOKMARKS_KEY = "onethy-browser-bookmarks";
+  const PERMISSIONS_KEY = "onethy-browser-permissions";
+  let browserSessionRestored = false;
+
+  function saveBrowserSession() {
+    try {
+      localStorage.setItem(SESSION_KEY, JSON.stringify({
+        tabs: browserTabs.map((t) => ({
+          id: t.id, url: t.url, title: t.title, favicon: t.favicon || "", zoom: t.zoom,
+        })),
+        activeId: activeTabId,
+        nextId: nextTabId,
+      }));
+    } catch { /* ok */ }
+  }
+
+  function restoreBrowserSession() {
+    if (browserSessionRestored) return;
+    browserSessionRestored = true;
+    try {
+      const saved = JSON.parse(localStorage.getItem(SESSION_KEY) || "null");
+      if (!saved?.tabs?.length) return;
+      browserTabs = saved.tabs.map((t) => ({
+        id: t.id, url: t.url || "", title: t.title || "",
+        favicon: t.favicon || "", zoom: t.zoom || 1, open: false,
+      }));
+      activeTabId = browserTabs.some((t) => t.id === saved.activeId)
+        ? saved.activeId : browserTabs[0].id;
+      nextTabId = Math.max(saved.nextId || 0,
+        ...browserTabs.map((t) => t.id + 1));
+    } catch { /* sessão corrompida: começa limpo */ }
+  }
+
+  function loadBookmarks() {
+    try { return JSON.parse(localStorage.getItem(BOOKMARKS_KEY) || "[]"); }
+    catch { return []; }
+  }
+  function saveBookmarks(list) {
+    try { localStorage.setItem(BOOKMARKS_KEY, JSON.stringify(list.slice(0, 200))); } catch { /* ok */ }
+    renderBookmarks();
+    updateStar();
+  }
+  function isBookmarked(url) { return loadBookmarks().some((b) => b.url === url); }
+  function updateStar() {
+    const url = activeTab()?.url || "";
+    if (els.browserStar) els.browserStar.textContent = url && isBookmarked(url) ? "★" : "☆";
+  }
+  function renderBookmarks() {
+    if (!els.browserBookmarks) return;
+    const list = loadBookmarks();
+    els.browserBookmarks.innerHTML = "";
+    if (!list.length) {
+      els.browserBookmarks.textContent = "Nenhum favorito ainda — use a ☆ na barra de endereço.";
+      return;
+    }
+    for (const bm of list) {
+      const wrap = document.createElement("span");
+      wrap.className = "bm";
+      const btn = document.createElement("button");
+      btn.className = "btn ghost small";
+      btn.title = bm.url;
+      if (bm.favicon) {
+        const img = document.createElement("img");
+        img.src = bm.favicon; img.alt = "";
+        btn.appendChild(img);
+      }
+      btn.appendChild(document.createTextNode(bm.title || bm.url));
+      btn.onclick = () => void navigateNativeBrowser(bm.url);
+      const del = document.createElement("span");
+      del.className = "bm-del";
+      del.textContent = "✕";
+      del.title = "Remover favorito";
+      del.onclick = () => saveBookmarks(loadBookmarks().filter((b) => b.url !== bm.url));
+      wrap.append(btn, del);
+      els.browserBookmarks.appendChild(wrap);
+    }
+  }
+
+  function loadAllowedPermissions() {
+    try { return JSON.parse(localStorage.getItem(PERMISSIONS_KEY) || "{}"); }
+    catch { return {}; }
+  }
+  async function syncPermissionsToRust() {
+    const invoke = tauriInvoke();
+    if (!invoke) return;
+    try {
+      await invoke("browser_native_set_permissions", { allowed: loadAllowedPermissions() });
+    } catch { /* comando ausente em build antigo */ }
+  }
+  function showPermissionBanner(p) {
+    if (!els.browserPermission) return;
+    const labels = { camera: "câmera", microphone: "microfone",
+      geolocation: "localização", notifications: "notificações" };
+    els.browserPermission.innerHTML = "";
+    const text = document.createElement("span");
+    text.textContent =
+      `${p.origin} pediu ${labels[p.kind] || p.kind} — negado por padrão.`;
+    const allow = document.createElement("button");
+    allow.className = "btn small";
+    allow.textContent = "Permitir neste site";
+    allow.onclick = async () => {
+      const allowed = loadAllowedPermissions();
+      allowed[p.origin] = [...new Set([...(allowed[p.origin] || []), p.kind])];
+      try { localStorage.setItem(PERMISSIONS_KEY, JSON.stringify(allowed)); } catch { /* ok */ }
+      await syncPermissionsToRust();
+      els.browserPermission.classList.add("hidden");
+      els.browserOutput.textContent =
+        `Permissão liberada para ${p.origin} — tente de novo na página.`;
+    };
+    const dismiss = document.createElement("button");
+    dismiss.className = "btn ghost small";
+    dismiss.textContent = "Manter negado";
+    dismiss.onclick = () => els.browserPermission.classList.add("hidden");
+    els.browserPermission.append(text, allow, dismiss);
+    els.browserPermission.classList.remove("hidden");
+  }
+
+  // Título/favicon reais: script na página reporta pro server (meta),
+  // heartbeat devolve e a tab strip atualiza.
+  function reportPageMeta(tab) {
+    const invoke = tauriInvoke();
+    if (!invoke || !tab?.open) return;
+    const script = `(() => { const link = document.querySelector('link[rel~="icon"]');
+      const favicon = link ? new URL(link.getAttribute("href"), location.href).href
+        : new URL("/favicon.ico", location.href).href;
+      fetch(${JSON.stringify(apiBase)} + "/api/browser-native/meta", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ tab: ${tab.id}, title: document.title,
+          favicon, url: location.href }),
+      }).catch(() => {}); })();`;
+    void invoke("browser_native_eval", { tab: tab.id, script }).catch(() => {});
+  }
+
   function tabTitle(tab) {
     if (tab.title) return tab.title;
     try { return new URL(tab.url).hostname || "Nova aba"; } catch { return "Nova aba"; }
@@ -327,6 +468,14 @@
       const el = document.createElement("button");
       el.className = "browser-tab" + (tab.id === activeTabId ? " active" : "");
       el.setAttribute("role", "tab");
+      if (tab.favicon) {
+        const img = document.createElement("img");
+        img.className = "tab-favicon";
+        img.src = tab.favicon;
+        img.alt = "";
+        img.onerror = () => img.remove();
+        el.appendChild(img);
+      }
       const title = document.createElement("span");
       title.className = "tab-title";
       title.textContent = tabTitle(tab);
@@ -348,10 +497,12 @@
     els.browserTabs.appendChild(plus);
     const tab = activeTab();
     els.browserZoomLabel.textContent = `${Math.round((tab?.zoom ?? 1) * 100)}%`;
+    updateStar();
+    if (browserSessionRestored) saveBrowserSession();
   }
 
   function newBrowserTab(url = "") {
-    const tab = { id: nextTabId++, url, title: "", zoom: 1, open: false };
+    const tab = { id: nextTabId++, url, title: "", favicon: "", zoom: 1, open: false };
     browserTabs.push(tab);
     activeTabId = tab.id;
     renderBrowserTabs();
@@ -461,12 +612,14 @@
     }
     tab.url = url;
     tab.title = "";
+    tab.favicon = "";
     pushBrowserHistory(url);
     els.browserUrl.value = url;
     els.browserEmpty.classList.add("hidden");
     els.browserBadge.textContent = "Navegador nativo ativo";
     renderBrowserTabs();
     await showOnlyActiveTab();
+    setTimeout(() => reportPageMeta(tab), 1200);
   }
 
   async function nativeBrowserEval(script) {
@@ -517,7 +670,18 @@
             els.browserUrl.value = p.url;
           }
           renderBrowserTabs();
+          if (p.type === "page_load") setTimeout(() => reportPageMeta(tab), 600);
         }
+      } else if (p.type === "title") {
+        if (tab && p.title) { tab.title = p.title; renderBrowserTabs(); }
+      } else if (p.type === "new_window") {
+        // Pop-up vira aba nova aqui no drawer.
+        if (p.url) {
+          newBrowserTab();
+          void openBrowserDrawer().then(() => navigateNativeBrowser(p.url));
+        }
+      } else if (p.type === "permission_request") {
+        showPermissionBanner(p);
       } else if (p.type === "download_started") {
         els.browserOutput.textContent = `⬇ Baixando para ${p.path}…`;
       } else if (p.type === "download_finished") {
@@ -531,6 +695,8 @@
   async function openBrowserDrawer() {
     els.browserDrawer.classList.remove("hidden");
     startBrowserEvents();
+    restoreBrowserSession();
+    void syncPermissionsToRust();
     if (!browserTabs.length) newBrowserTab();
     renderBrowserTabs();
     await refreshBrowserStatus();
@@ -762,6 +928,17 @@
         });
         return;
       }
+      if (cmd.action === "screenshot") {
+        if (!nativeBrowserOpen()) {
+          await completeBrowserCommand(cmd.id, false, null,
+            "navegador nativo fechado: use browser_navigate primeiro");
+          return;
+        }
+        const path = await invoke("browser_native_screenshot",
+          { tab: activeTabId, path: cmd.args?.path || "screenshot.png" });
+        await completeBrowserCommand(cmd.id, true, { path, url: nativeBrowserUrl() });
+        return;
+      }
       if (cmd.action === "handoff") {
         await openBrowserDrawer();
         await completeBrowserCommand(cmd.id, true,
@@ -790,6 +967,15 @@
     const heartbeat = () => void api("/api/browser-native/heartbeat", {
       method: "POST",
       body: JSON.stringify({ open: nativeBrowserOpen(), url: nativeBrowserUrl() }),
+    }).then((data) => {
+      let changed = false;
+      for (const [id, meta] of Object.entries(data?.meta || {})) {
+        const tab = browserTabs.find((t) => t.id === Number(id));
+        if (!tab) continue;
+        if (meta.title && tab.title !== meta.title) { tab.title = meta.title; changed = true; }
+        if (meta.favicon && tab.favicon !== meta.favicon) { tab.favicon = meta.favicon; changed = true; }
+      }
+      if (changed) renderBrowserTabs();
     }).catch(() => {});
     heartbeat();
     setInterval(heartbeat, 3000);
@@ -1273,6 +1459,20 @@
   };
   els.browserToggle.onclick = toggleBrowserDrawer;
   els.browserGo.onclick = () => void navigateNativeBrowser(els.browserUrl.value);
+  if (els.browserStar) els.browserStar.onclick = () => {
+    const tab = activeTab();
+    if (!tab?.url) return;
+    const list = loadBookmarks();
+    if (isBookmarked(tab.url)) {
+      saveBookmarks(list.filter((b) => b.url !== tab.url));
+    } else {
+      saveBookmarks([{ url: tab.url, title: tabTitle(tab), favicon: tab.favicon || "" }, ...list]);
+    }
+  };
+  if (els.browserBookmarksBtn) els.browserBookmarksBtn.onclick = () => {
+    renderBookmarks();
+    els.browserBookmarks.classList.toggle("hidden");
+  };
   els.browserUrl.addEventListener("keydown", (e) => {
     if (e.key === "Enter") { e.preventDefault(); void navigateNativeBrowser(els.browserUrl.value); }
   });

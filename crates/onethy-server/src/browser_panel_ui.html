@@ -43,6 +43,13 @@
     white-space:pre-wrap;word-break:break-all;color:var(--text)}
   .fallback .card{padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--surface)}
   .hidden{display:none!important}
+  .permission{display:flex;align-items:center;gap:8px;padding:6px 10px;
+    background:rgba(251,191,36,.12);border-bottom:1px solid var(--line)}
+  .bookmarks{display:flex;flex-wrap:wrap;gap:4px;padding:6px 10px;border-bottom:1px solid var(--line)}
+  .bookmarks .bm{display:inline-flex;align-items:center;gap:5px}
+  .bookmarks .bm img{width:13px;height:13px;border-radius:3px}
+  .bookmarks .bm-del{opacity:.55;padding:0 2px;cursor:pointer}
+  .bookmarks .bm-del:hover{opacity:1}
 </style>
 </head>
 <body>
@@ -51,14 +58,18 @@
     <button class="btn" id="back" title="Voltar" aria-label="Voltar">←</button>
     <button class="btn" id="forward" title="Avançar" aria-label="Avançar">→</button>
     <button class="btn" id="reload" title="Recarregar" aria-label="Recarregar">↻</button>
+    <button class="btn" id="bookmarks-btn" title="Favoritos" aria-label="Favoritos">★</button>
     <div class="addr">
       <span aria-hidden="true">🔒</span>
       <input id="url" type="text" placeholder="Digite um endereço — ex.: github.com — e Enter"
              aria-label="Endereço" spellcheck="false" autocomplete="off" />
+      <button class="btn" id="star" title="Favoritar página" aria-label="Favoritar">☆</button>
       <button class="btn go" id="go">Ir</button>
     </div>
   </div>
 
+  <div id="permission" class="permission hidden"></div>
+  <div id="bookmarks" class="bookmarks hidden"></div>
   <!-- O WebView nativo (Tauri) é posicionado sobre este stage. -->
   <div id="stage">
     <div class="empty" id="empty">
@@ -110,6 +121,101 @@ const invoke = (cmd, args) => tauri().core.invoke(cmd, args);
 
 let open = false;       // WebView criado
 let currentUrl = "";
+let currentTitle = "";
+let currentFavicon = "";
+// Estado compartilhado com o drawer (mesma origem): sessão de abas,
+// favoritos, permissões. O painel usa a aba ativa da sessão.
+const SESSION_KEY = "onethy-browser-session";
+const BOOKMARKS_KEY = "onethy-browser-bookmarks";
+const PERMISSIONS_KEY = "onethy-browser-permissions";
+function loadSession() {
+  try { return JSON.parse(localStorage.getItem(SESSION_KEY) || "null"); } catch { return null; }
+}
+function activeSessionTab() {
+  const sess = loadSession();
+  if (!sess?.tabs?.length) return null;
+  return sess.tabs.find((t) => t.id === sess.activeId) || sess.tabs[0];
+}
+let tabId = activeSessionTab()?.id ?? 0;
+function saveSessionUrl(url) {
+  try {
+    const sess = loadSession() || { tabs: [], activeId: tabId, nextId: tabId + 1 };
+    let tab = sess.tabs.find((t) => t.id === tabId);
+    if (!tab) { tab = { id: tabId, url: "", title: "", favicon: "", zoom: 1 }; sess.tabs.push(tab); }
+    tab.url = url; tab.title = currentTitle; tab.favicon = currentFavicon;
+    sess.activeId = tabId;
+    sess.nextId = Math.max(sess.nextId || 0, tabId + 1);
+    localStorage.setItem(SESSION_KEY, JSON.stringify(sess));
+  } catch { /* ok */ }
+}
+function loadBookmarks() {
+  try { return JSON.parse(localStorage.getItem(BOOKMARKS_KEY) || "[]"); } catch { return []; }
+}
+function saveBookmarks(list) {
+  try { localStorage.setItem(BOOKMARKS_KEY, JSON.stringify(list.slice(0, 200))); } catch { /* ok */ }
+  renderBookmarks(); updateStar();
+}
+function isBookmarked(url) { return loadBookmarks().some((b) => b.url === url); }
+function updateStar() { $("star").textContent = currentUrl && isBookmarked(currentUrl) ? "★" : "☆"; }
+function renderBookmarks() {
+  const box = $("bookmarks");
+  const list = loadBookmarks();
+  box.innerHTML = "";
+  if (!list.length) { box.textContent = "Nenhum favorito ainda — use a ☆ na barra de endereço."; return; }
+  for (const bm of list) {
+    const wrap = document.createElement("span"); wrap.className = "bm";
+    const btn = document.createElement("button"); btn.className = "btn"; btn.title = bm.url;
+    if (bm.favicon) { const img = document.createElement("img"); img.src = bm.favicon; img.alt = ""; btn.appendChild(img); }
+    btn.appendChild(document.createTextNode(bm.title || bm.url));
+    btn.onclick = () => void navigate(bm.url);
+    const del = document.createElement("span"); del.className = "bm-del"; del.textContent = "✕";
+    del.title = "Remover favorito";
+    del.onclick = () => saveBookmarks(loadBookmarks().filter((b) => b.url !== bm.url));
+    wrap.append(btn, del); box.appendChild(wrap);
+  }
+}
+function loadAllowedPermissions() {
+  try { return JSON.parse(localStorage.getItem(PERMISSIONS_KEY) || "{}"); } catch { return {}; }
+}
+async function syncPermissionsToRust() {
+  if (!tauri()) return;
+  try { await invoke("browser_native_set_permissions", { allowed: loadAllowedPermissions() }); }
+  catch { /* build antigo */ }
+}
+function showPermissionBanner(p) {
+  const box = $("permission");
+  const labels = { camera: "câmera", microphone: "microfone",
+    geolocation: "localização", notifications: "notificações" };
+  box.innerHTML = "";
+  const text = document.createElement("span");
+  text.textContent = `${p.origin} pediu ${labels[p.kind] || p.kind} — negado por padrão.`;
+  const allow = document.createElement("button"); allow.className = "btn";
+  allow.textContent = "Permitir neste site";
+  allow.onclick = async () => {
+    const allowed = loadAllowedPermissions();
+    allowed[p.origin] = [...new Set([...(allowed[p.origin] || []), p.kind])];
+    try { localStorage.setItem(PERMISSIONS_KEY, JSON.stringify(allowed)); } catch { /* ok */ }
+    await syncPermissionsToRust();
+    box.classList.add("hidden");
+    setStatus(`Permissão liberada para ${p.origin} — tente de novo na página.`);
+  };
+  const dismiss = document.createElement("button"); dismiss.className = "btn";
+  dismiss.textContent = "Manter negado";
+  dismiss.onclick = () => box.classList.add("hidden");
+  box.append(text, allow, dismiss);
+  box.classList.remove("hidden");
+}
+function reportPageMeta() {
+  if (!open || !tauri()) return;
+  const script = `(() => { const link = document.querySelector('link[rel~="icon"]');
+    const favicon = link ? new URL(link.getAttribute("href"), location.href).href
+      : new URL("/favicon.ico", location.href).href;
+    fetch(location.origin + "/api/browser-native/meta", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ tab: ${"${tabId}"}, title: document.title, favicon, url: location.href }),
+    }).catch(() => {}); })();`.replace("${tabId}", String(tabId));
+  void invoke("browser_native_eval", { tab: tabId, script }).catch(() => {});
+}
 let visible = true;     // painel visível na janela pai
 let lastBounds = null;
 
@@ -162,7 +268,7 @@ async function syncBounds(force = false) {
   const vis = panelVisible();
   if (vis !== visible) {
     visible = vis;
-    try { await invoke("browser_native_show", { visible: vis }); } catch { /* ok */ }
+    try { await invoke("browser_native_show", { tab: tabId, visible: vis }); } catch { /* ok */ }
     if (!vis) return;
   }
   if (!visible) return;
@@ -171,7 +277,7 @@ async function syncBounds(force = false) {
       Math.abs(b.x - lastBounds.x) < 1 && Math.abs(b.y - lastBounds.y) < 1 &&
       Math.abs(b.width - lastBounds.width) < 1 && Math.abs(b.height - lastBounds.height) < 1) return;
   lastBounds = b;
-  try { await invoke("browser_native_bounds", b); } catch { /* webview fechado */ }
+  try { await invoke("browser_native_bounds", { tab: tabId, ...b }); } catch { /* webview fechado */ }
 }
 
 async function navigate(rawUrl) {
@@ -180,16 +286,16 @@ async function navigate(rawUrl) {
   if (!tauri()) { setStatus("Navegador nativo só dentro do app desktop (Tauri).", true); return; }
   try {
     if (open) {
-      const ok = await invoke("browser_native_navigate", { url });
+      const ok = await invoke("browser_native_navigate", { tab: tabId, url });
       if (!ok) throw new Error("webview nao encontrado");
     } else {
-      await invoke("browser_native_open", { url, ...stageBounds() });
+      await invoke("browser_native_open", { tab: tabId, url, ...stageBounds() });
       open = true;
     }
   } catch {
     // WebView pode ter sido destruído (painel fechado/reaberto): recria.
     try {
-      await invoke("browser_native_open", { url, ...stageBounds() });
+      await invoke("browser_native_open", { tab: tabId, url, ...stageBounds() });
       open = true;
     } catch (err) {
       setStatus(`Erro no navegador nativo: ${err?.message || err}`, true);
@@ -197,20 +303,33 @@ async function navigate(rawUrl) {
     }
   }
   currentUrl = url;
+  currentTitle = ""; currentFavicon = "";
   els.url.value = url;
   els.empty.classList.add("hidden");
-  try { localStorage.setItem("onethy-browser-panel-url", url); } catch { /* ok */ }
+  saveSessionUrl(url);
+  updateStar();
   setStatus(`Navegador nativo ativo — ${url}`);
   await syncBounds(true);
+  setTimeout(reportPageMeta, 1200);
 }
 
 async function evalInPage(script) {
   if (!open || !tauri()) return;
-  try { await invoke("browser_native_eval", { script }); }
+  try { await invoke("browser_native_eval", { tab: tabId, script }); }
   catch (err) { setStatus(`Erro: ${err?.message || err}`, true); }
 }
 
 $("go").onclick = () => void navigate(els.url.value);
+$("star").onclick = () => {
+  if (!currentUrl) return;
+  const list = loadBookmarks();
+  if (isBookmarked(currentUrl)) saveBookmarks(list.filter((b) => b.url !== currentUrl));
+  else saveBookmarks([{ url: currentUrl, title: currentTitle || currentUrl, favicon: currentFavicon }, ...list]);
+};
+$("bookmarks-btn").onclick = () => {
+  renderBookmarks();
+  $("bookmarks").classList.toggle("hidden");
+};
 els.url.addEventListener("keydown", (e) => {
   if (e.key === "Enter") { e.preventDefault(); void navigate(els.url.value); }
 });
@@ -230,7 +349,7 @@ setInterval(() => void syncBounds(), 400);
 // Fechar o painel desmonta o iframe: fecha o WebView pra não vazar
 // página flutuando sobre a UI. A URL fica salva e reabre ao voltar.
 window.addEventListener("pagehide", () => {
-  if (open && tauri()) { try { void invoke("browser_native_close", {}); } catch { /* ok */ } }
+  if (open && tauri()) { try { void invoke("browser_native_close", { tab: tabId }); } catch { /* ok */ } }
 });
 
 // Eventos do Rust (navegação/downloads) atualizam barra e status.
@@ -239,10 +358,24 @@ try {
   if (listen) {
     void listen("browser-native-event", (ev) => {
       const p = ev?.payload || {};
-      if ((p.type === "navigation" || p.type === "page_load") && p.url && (p.tab ?? 0) === 0) {
+      if ((p.type === "navigation" || p.type === "page_load") && p.url && (p.tab ?? 0) === tabId) {
         currentUrl = p.url;
         if (document.activeElement !== els.url) els.url.value = p.url;
-        try { localStorage.setItem("onethy-browser-panel-url", p.url); } catch { /* ok */ }
+        saveSessionUrl(p.url);
+        updateStar();
+        if (p.type === "page_load") setTimeout(reportPageMeta, 600);
+      } else if (p.type === "title" && (p.tab ?? 0) === tabId && p.title) {
+        currentTitle = p.title;
+        document.title = p.title;
+        saveSessionUrl(currentUrl);
+      } else if (p.type === "new_window" && p.url) {
+        // Pop-up vira aba nova na sessão compartilhada e abre aqui.
+        const sess = loadSession() || { tabs: [], activeId: tabId, nextId: tabId + 1 };
+        tabId = sess.nextId ?? (Math.max(0, ...sess.tabs.map((t) => t.id + 1)));
+        open = false;
+        void navigate(p.url);
+      } else if (p.type === "permission_request") {
+        showPermissionBanner(p);
       } else if (p.type === "download_started") {
         setStatus(`⬇ Baixando para ${p.path || "Downloads"}…`);
       } else if (p.type === "download_finished") {
@@ -251,6 +384,255 @@ try {
     });
   }
 } catch { /* sem eventos: barra atualiza na navegação manual */ }
+
+
+// --- Executor da ponte do agente no painel: heartbeat + long-poll igual
+// ao drawer. Claim atômico no server (drain sob lock): se drawer e
+// painel estiverem vivos, só um executa cada comando browser_*.
+function browserPageScript(id, action, args) {
+    const payload = JSON.stringify({ id, action, args, base: location.origin });
+    return `(async () => {
+      const P = ${payload};
+      const post = (ok, output, error) => fetch(P.base + "/api/browser-native/result", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id: P.id, ok, output: output ?? null, error: error ?? null }),
+      }).catch(() => {});
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const visible = (el) => { const r = el.getBoundingClientRect(); const st = getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && st.visibility !== "hidden" && st.display !== "none"; };
+      const label = (el) => (el.getAttribute("aria-label") || el.innerText || el.value ||
+        el.placeholder || el.name || el.title || "").trim().replace(/\s+/g, " ").slice(0, 120);
+      const findEl = (a) => {
+        if (a.ref != null) return document.querySelector('[data-onethy-ref="' + a.ref + '"]');
+        if (a.selector) return document.querySelector(a.selector);
+        if (a.text) { const t = a.text.toLowerCase();
+          return [...document.querySelectorAll("a,button,[role=button],input,select,textarea")]
+            .find((el) => visible(el) && label(el).toLowerCase().includes(t)) || null; }
+        return null;
+      };
+      const need = (a) => { const el = findEl(a);
+        if (!el) throw new Error("elemento não encontrado (ref/seletor/texto); rode browser_snapshot de novo");
+        return el; };
+      const fire = (el, type) => el.dispatchEvent(new Event(type, { bubbles: true }));
+      try {
+        const a = P.args || {};
+        let out;
+        if (P.action === "snapshot") {
+          const els = [...document.querySelectorAll(
+            "a[href],button,input,select,textarea,[role=button],[onclick]")].filter(visible).slice(0, 200);
+          const elements = els.map((el, i) => { el.setAttribute("data-onethy-ref", String(i));
+            return { ref: i, tag: el.tagName.toLowerCase(),
+              type: el.getAttribute("type") || undefined, label: label(el),
+              href: el.href || undefined,
+              value: "value" in el ? String(el.value).slice(0, 80) : undefined }; });
+          out = { url: location.href, title: document.title,
+            text: (document.body?.innerText || "").slice(0, 8000), elements };
+        } else if (P.action === "click") {
+          const el = need(a); el.scrollIntoView({ block: "center" }); el.focus?.(); el.click();
+          await sleep(600); out = { clicked: label(el), url: location.href, title: document.title };
+        } else if (P.action === "fill" || P.action === "type") {
+          const el = need(a); el.scrollIntoView({ block: "center" }); el.focus();
+          if (P.action === "fill" || a.mode === "fill") {
+            const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+            const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+            if (setter && "value" in el) setter.call(el, a.text); else el.value = a.text;
+            fire(el, "input"); fire(el, "change");
+          } else {
+            document.execCommand("selectAll", false, null);
+            for (const ch of a.text) { document.execCommand("insertText", false, ch); await sleep(8); }
+            fire(el, "input"); fire(el, "change");
+          }
+          if (a.submit) { el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+            el.form?.requestSubmit?.(); await sleep(800); }
+          out = { filled: label(el), url: location.href };
+        } else if (P.action === "press") {
+          const el = (a.ref != null || a.selector) ? need(a) : document.activeElement;
+          el?.focus?.();
+          for (const type of ["keydown", "keyup"])
+            el?.dispatchEvent(new KeyboardEvent(type, { key: a.key, bubbles: true }));
+          if (a.key === "Enter") el?.form?.requestSubmit?.();
+          await sleep(400); out = { pressed: a.key, url: location.href };
+        } else if (P.action === "select") {
+          const el = need(a); const opts = [...el.options];
+          const opt = opts.find((o) => o.value === a.value) ||
+            opts.find((o) => o.text.trim().toLowerCase() === String(a.value).toLowerCase());
+          if (!opt) throw new Error("opção não encontrada: " + a.value);
+          el.value = opt.value; fire(el, "input"); fire(el, "change");
+          out = { selected: opt.text.trim(), value: opt.value };
+        } else if (P.action === "hover") {
+          const el = need(a); el.scrollIntoView({ block: "center" });
+          for (const type of ["mouseover", "mouseenter", "mousemove"])
+            el.dispatchEvent(new MouseEvent(type, { bubbles: true }));
+          await sleep(300); out = { hovered: label(el) };
+        } else if (P.action === "drag") {
+          const from = need({ ref: a.from_ref, selector: a.from_selector });
+          const to = need({ ref: a.to_ref, selector: a.to_selector });
+          const dt = new DataTransfer();
+          from.dispatchEvent(new DragEvent("dragstart", { bubbles: true, dataTransfer: dt }));
+          to.dispatchEvent(new DragEvent("dragenter", { bubbles: true, dataTransfer: dt }));
+          to.dispatchEvent(new DragEvent("dragover", { bubbles: true, dataTransfer: dt }));
+          to.dispatchEvent(new DragEvent("drop", { bubbles: true, dataTransfer: dt }));
+          from.dispatchEvent(new DragEvent("dragend", { bubbles: true, dataTransfer: dt }));
+          await sleep(400); out = { dragged: label(from), to: label(to), url: location.href };
+        } else if (P.action === "scroll") {
+          if (a.ref != null) need(a).scrollIntoView({ block: "center" });
+          else { const amt = a.amount ?? Math.round(innerHeight * 0.8);
+            if (a.direction === "top") scrollTo(0, 0);
+            else if (a.direction === "bottom") scrollTo(0, document.body.scrollHeight);
+            else scrollBy(0, a.direction === "up" ? -amt : amt); }
+          await sleep(300); out = { scrollY: Math.round(scrollY), url: location.href };
+        } else if (P.action === "wait_for") {
+          const deadline = Date.now() + Math.min(a.timeout_ms ?? 10000, 20000);
+          let found = false;
+          while (Date.now() < deadline) {
+            if (a.selector && document.querySelector(a.selector)) { found = true; break; }
+            if (a.text && document.body?.innerText.includes(a.text)) { found = true; break; }
+            if (!a.selector && !a.text) { await sleep(Math.min(a.timeout_ms ?? 1000, 20000)); found = true; break; }
+            await sleep(250);
+          }
+          out = { found, url: location.href, title: document.title };
+          if (!found) throw new Error("wait_for: condição não apareceu no prazo");
+        } else if (P.action === "dialog") {
+          window.__onethyDialogMode = a.mode || "accept";
+          if (!window.__onethyDialogHooked) { window.__onethyDialogHooked = true;
+            window.__onethyLastDialog = null;
+            window.alert = (m) => { window.__onethyLastDialog = { type: "alert", message: String(m) }; };
+            window.confirm = (m) => { window.__onethyLastDialog = { type: "confirm", message: String(m) };
+              return window.__onethyDialogMode !== "dismiss"; };
+            window.prompt = (m, d) => { window.__onethyLastDialog = { type: "prompt", message: String(m) };
+              return window.__onethyDialogMode === "dismiss" ? null : (d ?? ""); };
+          }
+          out = { mode: window.__onethyDialogMode, last: window.__onethyLastDialog ?? null,
+            note: "vale para diálogos JS a partir de agora nesta página" };
+        } else if (P.action === "upload") {
+          const el = need(a);
+          const bin = atob(a.content_b64); const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          const file = new File([bytes], a.filename || "upload.bin");
+          const dt = new DataTransfer(); dt.items.add(file); el.files = dt.files;
+          fire(el, "input"); fire(el, "change");
+          out = { uploaded: a.filename, size: bytes.length };
+        } else if (P.action === "eval" || P.action === "execute") {
+          const value = await (0, eval)(a.script);
+          out = { result: value === undefined ? null :
+            (typeof value === "object" ? JSON.parse(JSON.stringify(value)) : value),
+            url: location.href };
+        } else if (P.action === "back") { history.back(); await sleep(700);
+          out = { url: location.href, title: document.title };
+        } else if (P.action === "forward") { history.forward(); await sleep(700);
+          out = { url: location.href, title: document.title };
+        } else if (P.action === "reload") { out = { reloading: location.href };
+          await post(true, out); location.reload(); return;
+        } else { throw new Error("ação desconhecida: " + P.action); }
+        await post(true, out);
+      } catch (err) { await post(false, null, String(err?.message || err)); }
+    })();`;
+  }
+
+async function completeCommand(id, ok, output, error) {
+  try {
+    await fetch("/api/browser-native/result", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id, ok, output: output ?? null, error: error ?? null }),
+    });
+  } catch { /* server fora: tool dá timeout claro */ }
+}
+
+async function runBridgeCommand(cmd) {
+  try {
+    if (cmd.action === "navigate") {
+      await navigate(cmd.args?.url || "about:blank");
+      await new Promise((r) => setTimeout(r, 900));
+      await completeCommand(cmd.id, true, { url: currentUrl, open, tab: tabId });
+      return;
+    }
+    if (cmd.action === "tabs") {
+      const act = cmd.args?.action || "list";
+      const sess = loadSession() || { tabs: [], activeId: tabId, nextId: tabId + 1 };
+      if (act === "new") {
+        tabId = sess.nextId ?? (Math.max(0, ...sess.tabs.map((t) => t.id + 1)));
+        open = false;
+        await navigate(cmd.args?.url || "about:blank");
+        await new Promise((r) => setTimeout(r, 900));
+      } else if (act === "close") {
+        const id = cmd.args?.tab ?? tabId;
+        try { await invoke("browser_native_close", { tab: id }); } catch { /* ok */ }
+        sess.tabs = sess.tabs.filter((t) => t.id !== id);
+        if (id === tabId) {
+          const next = sess.tabs[sess.tabs.length - 1];
+          tabId = next?.id ?? 0;
+          open = false;
+          if (next?.url) await navigate(next.url);
+          else { currentUrl = ""; els.url.value = ""; els.empty.classList.remove("hidden"); }
+        }
+        try { localStorage.setItem(SESSION_KEY, JSON.stringify(sess)); } catch { /* ok */ }
+      } else if ((act === "activate" || act === "switch") && cmd.args?.tab != null) {
+        const target = sess.tabs.find((t) => t.id === cmd.args.tab);
+        if (target) {
+          tabId = target.id;
+          open = false;
+          if (target.url) await navigate(target.url);
+        }
+      }
+      const after = loadSession() || { tabs: [] };
+      await completeCommand(cmd.id, true, {
+        tabs: after.tabs.map((t) => ({ id: t.id, url: t.url, title: t.title || t.url,
+          active: t.id === tabId })),
+        active: tabId,
+      });
+      return;
+    }
+    if (cmd.action === "screenshot") {
+      if (!open) {
+        await completeCommand(cmd.id, false, null,
+          "navegador nativo fechado: use browser_navigate primeiro");
+        return;
+      }
+      const path = await invoke("browser_native_screenshot",
+        { tab: tabId, path: cmd.args?.path || "screenshot.png" });
+      await completeCommand(cmd.id, true, { path, url: currentUrl });
+      return;
+    }
+    if (cmd.action === "handoff") {
+      await completeCommand(cmd.id, true, { handed_off: true, url: currentUrl, open });
+      return;
+    }
+    if (!open) {
+      await completeCommand(cmd.id, false, null,
+        "navegador nativo fechado: use browser_navigate primeiro (abre o painel)");
+      return;
+    }
+    await invoke("browser_native_eval", {
+      tab: tabId,
+      script: browserPageScript(cmd.id, cmd.action, cmd.args || {}),
+    });
+  } catch (err) {
+    await completeCommand(cmd.id, false, null, String(err?.message || err));
+  }
+}
+
+let bridgeStarted = false;
+async function startBridgeExecutor() {
+  if (bridgeStarted || !tauri()) return;
+  bridgeStarted = true;
+  const heartbeat = () => void fetch("/api/browser-native/heartbeat", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ open, url: currentUrl }),
+  }).then((r) => r.json()).then((data) => {
+    const meta = data?.meta?.[String(tabId)];
+    if (meta?.title) { currentTitle = meta.title; document.title = meta.title; }
+    if (meta?.favicon) currentFavicon = meta.favicon;
+  }).catch(() => {});
+  heartbeat();
+  setInterval(heartbeat, 3000);
+  for (;;) {
+    try {
+      const r = await fetch("/api/browser-native/pending");
+      const data = await r.json();
+      for (const cmd of data?.commands ?? []) await runBridgeCommand(cmd);
+    } catch { await new Promise((r) => setTimeout(r, 2000)); }
+  }
+}
 
 async function showFallback() {
   els.stage.classList.add("hidden");
@@ -272,11 +654,17 @@ async function showFallback() {
 if (!tauri()) {
   void showFallback();
 } else {
-  // Reabre a última página do painel, se houver.
-  let saved = "";
-  try { saved = localStorage.getItem("onethy-browser-panel-url") || ""; } catch { /* ok */ }
+  void syncPermissionsToRust();
+  // Restaura a aba ativa da sessão compartilhada (drawer/painel).
+  const sessTab = activeSessionTab();
+  let saved = sessTab?.url || "";
+  if (!saved) {
+    try { saved = localStorage.getItem("onethy-browser-panel-url") || ""; } catch { /* ok */ }
+  }
+  if (sessTab) { currentTitle = sessTab.title || ""; currentFavicon = sessTab.favicon || ""; }
   if (saved) { els.url.value = saved; void navigate(saved); }
   els.url.focus();
+  startBridgeExecutor();
 }
 </script>
 </body>
