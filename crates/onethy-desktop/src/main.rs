@@ -911,6 +911,23 @@ fn main() {
     }
 
     tauri::Builder::default()
+        // Ponte de invoke pro frame principal mesmo após o redirect pra
+        // origem remota (127.0.0.1), onde window.__TAURI__ pode não
+        // existir. O painel Navegador (iframe mesma origem) lê esta
+        // função do parent. Lazy: __TAURI_INTERNALS__.invoke só existe
+        // depois dos scripts de inicialização do Tauri.
+        .append_invoke_initialization_script(
+            "window.__ONETHY_DESKTOP__ = true;\
+             window.__ONETHY_TAURI_INVOKE__ = function (cmd, args) {\
+               var label = window.__TAURI_INTERNALS__.metadata\
+                 && window.__TAURI_INTERNALS__.metadata.currentWebview\
+                 && window.__TAURI_INTERNALS__.metadata.currentWebview.label;\
+               if (label && label !== 'main') {\
+                 return Promise.reject(new Error('invoke indisponivel nesta webview'));\
+               }\
+               return window.__TAURI_INTERNALS__.invoke(cmd, args);\
+             };",
+        )
         .manage(DesktopState {
             server_url,
             engine,

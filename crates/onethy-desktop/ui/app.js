@@ -92,8 +92,11 @@
   };
 
   async function resolveApiBase() {
-    if (window.__TAURI__?.core?.invoke) {
-      apiBase = await window.__TAURI__.core.invoke("get_server_url");
+    const invokeFn = window.__ONETHY_TAURI_INVOKE__
+      || window.__TAURI__?.core?.invoke
+      || window.__TAURI_INTERNALS__?.invoke;
+    if (typeof invokeFn === "function") {
+      apiBase = await invokeFn("get_server_url");
     } else {
       apiBase = window.location.origin;
     }
@@ -432,7 +435,12 @@
 
   // --- Navegador nativo completo: abas (child WebViews Tauri), perfil
   // persistente, downloads, busca, zoom, histórico + status MCP do agente ---
-  const tauriInvoke = () => window.__TAURI__?.core?.invoke ?? null;
+  const tauriInvoke = () => {
+    const fn = window.__ONETHY_TAURI_INVOKE__
+      || window.__TAURI__?.core?.invoke
+      || window.__TAURI_INTERNALS__?.invoke;
+    return typeof fn === "function" ? fn : null;
+  };
   let browserTabs = []; // { id, url, title, zoom, open }
   let activeTabId = null;
   let nextTabId = 0;

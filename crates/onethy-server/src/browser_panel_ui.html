@@ -164,10 +164,38 @@ const $ = (id) => document.getElementById(id);
 const els = { stage: $("stage"), empty: $("empty"), url: $("url"), status: $("status"),
               fallback: $("fallback"), bridgeStatus: $("bridge-status") };
 
+// Tauri injeta os scripts de inicialização SÓ no frame principal
+// (for_main_frame_only no tauri 2.13): este painel é um iframe, então
+// __TAURI__/__TAURI_INTERNALS__ vivem no parent (mesma origem). A janela
+// main redireciona pra origem remota 127.0.0.1, onde o global pode não
+// existir — por isso aceitamos também __TAURI_INTERNALS__.invoke e a
+// ponte __ONETHY_TAURI_INVOKE__ exposta pelo Builder do desktop.
+function tauriWindows() {
+  const wins = [];
+  for (const w of [window, window.parent, window.top]) {
+    try { if (w && !wins.includes(w)) wins.push(w); } catch { /* cross-origin */ }
+  }
+  return wins;
+}
 function tauri() {
-  try { if (window.__TAURI__?.core?.invoke) return window.__TAURI__; } catch { /* ok */ }
-  try { if (window.parent?.__TAURI__?.core?.invoke) return window.parent.__TAURI__; } catch { /* cross-origin */ }
+  for (const w of tauriWindows()) {
+    try {
+      const invokeFn = w.__ONETHY_TAURI_INVOKE__
+        || w.__TAURI__?.core?.invoke
+        || w.__TAURI_INTERNALS__?.invoke;
+      if (typeof invokeFn === "function") {
+        return { core: { invoke: (cmd, args) => invokeFn(cmd, args) },
+                 event: w.__TAURI__?.event };
+      }
+    } catch { /* cross-origin */ }
+  }
   return null;
+}
+function inDesktop() {
+  if (tauri()) return true;
+  return tauriWindows().some((w) => {
+    try { return !!(w.__ONETHY_DESKTOP__ || w.isTauri); } catch { return false; }
+  });
 }
 const invoke = (cmd, args) => tauri().core.invoke(cmd, args);
 
@@ -901,7 +929,7 @@ async function runBridgeCommand(cmd) {
 
 let bridgeStarted = false;
 async function startBridgeExecutor() {
-  if (bridgeStarted || !tauri()) return;
+  if (bridgeStarted || !inDesktop()) return;
   bridgeStarted = true;
   const heartbeat = () => void fetch("/api/browser-native/heartbeat", {
     method: "POST", headers: { "content-type": "application/json" },
@@ -941,7 +969,7 @@ async function showFallback() {
   }
 }
 
-if (!tauri()) {
+if (!inDesktop()) {
   void showFallback();
 } else {
   void syncPermissionsToRust();

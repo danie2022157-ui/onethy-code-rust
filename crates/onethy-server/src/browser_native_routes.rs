@@ -201,6 +201,9 @@ mod tests {
             "agent-badge",
             "browser-group-chip",
             "/api/browser-native/cancel",
+            "__ONETHY_TAURI_INVOKE__",
+            "__TAURI_INTERNALS__",
+            "inDesktop",
         ] {
             assert!(BROWSER_PANEL_UI_HTML.contains(marker), "missing {marker}");
         }
