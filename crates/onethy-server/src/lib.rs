@@ -314,8 +314,20 @@ async fn log_http_requests(
         || path == "/sw.js"
         || path == "/favicon.ico";
 
+    // Polling frequente da UI/executor (status do navegador a cada 1s,
+    // heartbeat, long-poll, info, breakdown, event): sucesso fica em debug
+    // para nao encher o terminal; 4xx/5xx continua warn/error abaixo.
+    let polling = path == "/api/browser-native/status"
+        || path == "/api/browser-native/heartbeat"
+        || path == "/api/browser-native/pending"
+        || path == "/api/info"
+        || path == "/api/event"
+        || path.ends_with("/context/breakdown");
+
     if status >= 500 {
         tracing::error!("[http] {} {} -> {} ({:.1}ms)", method, path, status, ms);
+    } else if polling && status < 400 {
+        tracing::debug!("[http] {} {} -> {} ({:.1}ms)", method, path, status, ms);
     } else if noisy {
         tracing::debug!("[http] {} {} -> {} ({:.1}ms)", method, path, status, ms);
     } else if status >= 400 {
