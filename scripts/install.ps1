@@ -28,6 +28,7 @@ $tagName = $release.tag_name
 Write-Host "[1/5] Release encontrada: $tagName" -ForegroundColor Green
 
 $desktopAsset = $release.assets | Where-Object { $_.name -in @("OnethyCode.exe", "onethy-desktop.exe") } | Select-Object -First 1
+$webviewAsset = $release.assets | Where-Object { $_.name -eq "WebView2Loader.dll" } | Select-Object -First 1
 $cliAsset = $release.assets | Where-Object { $_.name -eq "onethy.exe" } | Select-Object -First 1
 $uiAsset = $release.assets | Where-Object { $_.name -eq "web-ui.zip" } | Select-Object -First 1
 $sumAsset = $release.assets | Where-Object { $_.name -in @("SHA256SUMS.txt", "checksums.txt") } | Select-Object -First 1
@@ -91,6 +92,18 @@ try {
         }
         Copy-Item -LiteralPath $dstDesktop -Destination $targetDesktop -Force
         Write-Host "  Instalado: OnethyCode.exe" -ForegroundColor Green
+    }
+    if ($webviewAsset) {
+        $dstDll = Join-Path $tmpDir "WebView2Loader.dll"
+        Invoke-WebRequest -Uri $webviewAsset.browser_download_url -Headers $headers -OutFile $dstDll -UseBasicParsing
+        Verify-DownloadHash $dstDll $webviewAsset.name
+        $targetDll = Join-Path $InstallDir "WebView2Loader.dll"
+        if (Test-Path -LiteralPath $targetDll) {
+            Copy-Item -LiteralPath $targetDll -Destination "$targetDll.bak" -Force
+            $backups += @{ dst = $targetDll; bak = "$targetDll.bak" }
+        }
+        Copy-Item -LiteralPath $dstDll -Destination $targetDll -Force
+        Write-Host "  Instalado: WebView2Loader.dll" -ForegroundColor Green
     }
     if ($cliAsset) {
         $dstCli = Join-Path $tmpDir "onethy.exe"
@@ -163,7 +176,7 @@ if (-not $NoShortcuts -and (Test-Path (Join-Path $InstallDir "OnethyCode.exe")))
     foreach ($lnkPath in $locations) {
         $shortcut = $shell.CreateShortcut($lnkPath)
         $shortcut.TargetPath = $exePath
-        $shortcut.WorkingDirectory = $InstallDir
+        $shortcut.WorkingDirectory = $env:USERPROFILE
         $shortcut.Description = "OnethyCode"
         $shortcut.IconLocation = "$exePath,0"
         $shortcut.Save()
