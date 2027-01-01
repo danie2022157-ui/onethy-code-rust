@@ -202,21 +202,29 @@ impl ModelsCatalog {
                 let modalities = raw_model.modalities.unwrap_or_default();
                 let caps = raw_model.capabilities.unwrap_or_default();
                 let limit = raw_model.limit.unwrap_or_default();
+                let inferred_efforts = if model_type == "chat" {
+                    infer_reasoning_efforts(&model_id)
+                } else {
+                    &[]
+                };
                 let supports_reasoning = caps
                     .reasoning
                     .as_ref()
                     .and_then(|r| r.supported)
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                    || !inferred_efforts.is_empty();
                 let variants: Vec<ModelVariant> = if supports_reasoning {
                     let raw_efforts = caps
                         .reasoning
                         .as_ref()
                         .map(|r| r.effort.clone())
                         .unwrap_or_default();
-                    let efforts: Vec<String> = if raw_efforts.is_empty() {
-                        vec!["low".to_string(), "medium".to_string(), "high".to_string()]
-                    } else {
+                    let efforts: Vec<String> = if !raw_efforts.is_empty() {
                         raw_efforts
+                    } else if !inferred_efforts.is_empty() {
+                        inferred_efforts.iter().map(|s| (*s).to_string()).collect()
+                    } else {
+                        vec!["low".to_string(), "medium".to_string(), "high".to_string()]
                     };
                     efforts
                         .into_iter()
@@ -346,7 +354,7 @@ impl ModelsCatalog {
                         "family": "claude",
                         "release_date": "2025-05-14",
                         "modalities": { "input": ["text", "image/png"], "output": ["text"] },
-                        "capabilities": { "tools": { "supported": true }, "temperature": true },
+                        "capabilities": { "tools": { "supported": true }, "reasoning": { "supported": true, "effort": ["low", "medium", "high", "max"] }, "temperature": true },
                         "limit": { "context": 200000, "output": 64000 },
                         "cost": { "text": { "input": { "price": 3.0 }, "output": { "price": 15.0 } } },
                         "api": { "messages": { "base_url": "https://api.anthropic.com/v1" } }
@@ -364,7 +372,7 @@ impl ModelsCatalog {
                         "family": "gemini",
                         "release_date": "2025-04-17",
                         "modalities": { "input": ["text", "image/png"], "output": ["text"] },
-                        "capabilities": { "tools": { "supported": true }, "temperature": true },
+                        "capabilities": { "tools": { "supported": true }, "reasoning": { "supported": true, "effort": ["low", "medium", "high"] }, "temperature": true },
                         "limit": { "context": 1000000, "output": 65536 },
                         "cost": { "text": { "input": { "price": 0.15 }, "output": { "price": 0.6 } } },
                         "api": { "generate-content": { "base_url": "https://generativelanguage.googleapis.com/v1beta" } }
@@ -526,10 +534,42 @@ impl ModelsCatalog {
 
     pub fn apply_copilot_models(
         &mut self,
-        models: Vec<ModelInfoV2>,
-        routes: HashMap<String, ModelRoute>,
+        mut models: Vec<ModelInfoV2>,
+        mut routes: HashMap<String, ModelRoute>,
     ) {
         if let Some(rec) = self.providers.get_mut("github-copilot") {
+            let prev_by_id: HashMap<String, ModelInfoV2> = rec
+                .models
+                .iter()
+                .map(|m| (m.id.to_ascii_lowercase(), m.clone()))
+                .collect();
+            let prev_by_norm: HashMap<String, ModelInfoV2> = rec
+                .models
+                .iter()
+                .map(|m| (m.id.to_ascii_lowercase().replace('-', "."), m.clone()))
+                .collect();
+
+            for model in &mut models {
+                if model.variants.is_empty() {
+                    let key = model.id.to_ascii_lowercase();
+                    let norm = key.replace('-', ".");
+                    let inherited = prev_by_id
+                        .get(&key)
+                        .or_else(|| prev_by_norm.get(&norm))
+                        .filter(|prev| !prev.variants.is_empty())
+                        .map(|prev| prev.variants.clone());
+                    if let Some(vars) = inherited {
+                        model.variants = vars;
+                    } else {
+                        model.variants = variants_from_efforts(infer_reasoning_efforts(&model.id));
+                    }
+                }
+                if !model.variants.is_empty() {
+                    if let Some(route) = routes.get_mut(&model.id) {
+                        route.supports_reasoning = true;
+                    }
+                }
+            }
             rec.models = models;
             rec.routes = routes;
             self.copilot_synced = true;
@@ -925,7 +965,86 @@ pub async fn probe_local_providers() -> Vec<(String, LoadedProviderRecord)> {
     found
 }
 
+fn variants_from_efforts(efforts: &[&str]) -> Vec<ModelVariant> {
+    efforts
+        .iter()
+        .map(|eff| ModelVariant {
+            settings: Some(json!({ "effort": eff })),
+            id: (*eff).to_string(),
+            headers: None,
+            body: None,
+        })
+        .collect()
+}
+
+/// Infers standard reasoning effort levels for reasoning-capable model families
+/// when upstream `/models` endpoints (e.g. GitHub Copilot, custom OpenAI-compatible
+/// providers, local servers) omit explicit `reasoning_effort` arrays.
+fn infer_reasoning_efforts(model_id: &str) -> &'static [&'static str] {
+    let id = model_id.trim().to_ascii_lowercase();
+    if id.is_empty()
+        || id.contains("image")
+        || id.contains("embed")
+        || id.contains("whisper")
+        || id.contains("tts")
+        || id.contains("audio")
+        || id.contains("realtime")
+        || id.contains("decision")
+    {
+        return &[];
+    }
+    if id.starts_with("gpt-5")
+        || id.starts_with("gpt-6")
+        || id.contains("/gpt-5")
+        || id.contains("/gpt-6")
+        || id.contains("codex")
+    {
+        return &["low", "medium", "high", "xhigh"];
+    }
+    if id.contains("claude-opus-4")
+        || id.contains("claude-sonnet-4")
+        || id.contains("claude-opus-5")
+        || id.contains("claude-sonnet-5")
+        || id.contains("claude-haiku-4.5")
+        || id.contains("claude-haiku-4-5")
+        || id.contains("claude-3-7")
+        || id.contains("claude-3.7")
+    {
+        return &["low", "medium", "high", "max"];
+    }
+    if id.starts_with("o1")
+        || id.starts_with("o3")
+        || id.starts_with("o4")
+        || id.contains("/o1")
+        || id.contains("/o3")
+        || id.contains("/o4")
+        || id.contains("gemini-2.5")
+        || id.contains("gemini-3")
+        || id.contains("deepseek-r1")
+        || id.contains("deepseek-v3")
+        || id.contains("deepseek-v4")
+        || id.contains("deepseek-reasoner")
+        || id.contains("qwen3")
+        || id.contains("qwq")
+        || id.contains("grok-3")
+        || id.contains("grok-4")
+        || id.contains("kimi")
+        || id.contains("glm-4.5")
+        || id.contains("glm-4.6")
+        || id.contains("glm-5")
+        || id.contains("minimax")
+        || id.contains("nemotron")
+        || id.contains("big-pickle")
+        || id.contains("thinking")
+        || id.contains("reason")
+    {
+        return &["low", "medium", "high"];
+    }
+    &[]
+}
+
 fn local_model_info(provider_id: &str, name: &str) -> ModelInfoV2 {
+    let variants = variants_from_efforts(infer_reasoning_efforts(name));
     ModelInfoV2 {
         id: name.to_string(),
         model_id: name.to_string(),
@@ -945,7 +1064,7 @@ fn local_model_info(provider_id: &str, name: &str) -> ModelInfoV2 {
             output: vec!["text".to_string()],
             temperature: Some(true),
         },
-        variants: Vec::new(),
+        variants,
         time: ModelTime {
             released: chrono::Utc::now().timestamp_millis(),
         },
@@ -1120,6 +1239,18 @@ pub fn parse_copilot_models_json(
         let max_thinking_budget = item
             .pointer("/capabilities/supports/max_thinking_budget")
             .and_then(Value::as_u64);
+        let adaptive_thinking = item
+            .pointer("/capabilities/supports/adaptive_thinking")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || item
+                .pointer("/capabilities/supports/thinking")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            || item
+                .pointer("/capabilities/supports/reasoning")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
         let variants: Vec<ModelVariant> = if !efforts.is_empty() {
             efforts
                 .into_iter()
@@ -1130,18 +1261,10 @@ pub fn parse_copilot_models_json(
                     body: None,
                 })
                 .collect()
-        } else if max_thinking_budget.is_some() {
-            vec!["high", "max"]
-                .into_iter()
-                .map(|eff| ModelVariant {
-                    settings: Some(json!({ "effort": eff })),
-                    id: eff.to_string(),
-                    headers: None,
-                    body: None,
-                })
-                .collect()
+        } else if max_thinking_budget.is_some() || adaptive_thinking {
+            variants_from_efforts(&["low", "medium", "high", "max"])
         } else {
-            Vec::new()
+            variants_from_efforts(infer_reasoning_efforts(id))
         };
         let supports_reasoning = !variants.is_empty();
 
@@ -1334,6 +1457,50 @@ fn custom_provider_record(id: &str, value: &Value) -> Option<LoadedProviderRecor
         }
         .to_string();
         let is_image = model_type == "image";
+        let explicit_efforts: Vec<String> = raw_model
+            .pointer("/capabilities/reasoning/effort")
+            .or_else(|| raw_model.get("variants"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| {
+                        v.as_str()
+                            .or_else(|| v.get("id").and_then(Value::as_str))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let explicit_reasoning = raw_model
+            .pointer("/capabilities/reasoning/supported")
+            .or_else(|| raw_model.get("reasoning"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let variants: Vec<ModelVariant> = if is_image {
+            Vec::new()
+        } else if !explicit_efforts.is_empty() {
+            explicit_efforts
+                .into_iter()
+                .map(|eff| ModelVariant {
+                    settings: Some(json!({ "effort": eff })),
+                    id: eff,
+                    headers: None,
+                    body: None,
+                })
+                .collect()
+        } else {
+            let inferred = infer_reasoning_efforts(&model_id);
+            if !inferred.is_empty() {
+                variants_from_efforts(inferred)
+            } else if explicit_reasoning {
+                variants_from_efforts(&["low", "medium", "high"])
+            } else {
+                Vec::new()
+            }
+        };
+        let supports_reasoning = !variants.is_empty();
         models.push(ModelInfoV2 {
             id: model_id.clone(),
             model_id: model_id.clone(),
@@ -1357,7 +1524,7 @@ fn custom_provider_record(id: &str, value: &Value) -> Option<LoadedProviderRecor
                 },
                 temperature: Some(true),
             },
-            variants: Vec::new(),
+            variants,
             time: ModelTime { released },
             cost: vec![ModelCostTier::default()],
             status: "active".to_string(),
@@ -1379,7 +1546,7 @@ fn custom_provider_record(id: &str, value: &Value) -> Option<LoadedProviderRecor
                     env_vars: Vec::new(),
                     default_api_key: default_api_key.clone(),
                     reasoning_field: None,
-                    supports_reasoning: false,
+                    supports_reasoning,
                 },
             );
         }
@@ -2081,5 +2248,67 @@ mod tests {
         assert_eq!(m.variants.len(), 2);
         assert_eq!(m.variants[0].id, "low");
         assert_eq!(m.variants[1].settings.as_ref().unwrap()["effort"], "high");
+    }
+
+    #[test]
+    fn copilot_live_sync_preserves_catalog_variants_and_infers_efforts() {
+        let catalog_json = json!({
+            "github-copilot": {
+                "name": "GitHub Copilot",
+                "env": ["GITHUB_TOKEN"],
+                "models": {
+                    "claude-sonnet-4.5": {
+                        "id": "claude-sonnet-4.5",
+                        "type": "chat",
+                        "name": "Claude Sonnet 4.5",
+                        "capabilities": {
+                            "tools": { "supported": true },
+                            "reasoning": { "supported": true, "effort": ["low", "medium", "high", "max"] }
+                        },
+                        "api": {
+                            "chat-completions": { "base_url": "https://api.githubcopilot.com" }
+                        }
+                    }
+                }
+            }
+        });
+        let mut catalog = ModelsCatalog::from_json_str(&catalog_json.to_string()).unwrap();
+        let live_raw = json!({
+            "data": [
+                {
+                    "id": "claude-sonnet-4.5",
+                    "name": "Claude Sonnet 4.5",
+                    "model_picker_enabled": true,
+                    "capabilities": {
+                        "family": "claude",
+                        "limits": { "max_output_tokens": 16000, "max_prompt_tokens": 200000 },
+                        "supports": { "tool_calls": true }
+                    }
+                },
+                {
+                    "id": "gpt-5.4",
+                    "name": "GPT-5.4",
+                    "model_picker_enabled": true,
+                    "capabilities": {
+                        "family": "gpt",
+                        "limits": { "max_output_tokens": 32000, "max_prompt_tokens": 200000 },
+                        "supports": { "tool_calls": true }
+                    }
+                }
+            ]
+        });
+        let (models, routes) =
+            parse_copilot_models_json(&live_raw.to_string(), "https://api.githubcopilot.com")
+                .unwrap();
+        catalog.apply_copilot_models(models, routes);
+        let mut keys = HashMap::new();
+        keys.insert("github-copilot".to_string(), "ghu_test".to_string());
+        let visible = catalog.available_models(Some("chat"), &keys, &[]);
+        let sonnet = visible.iter().find(|m| m.id == "claude-sonnet-4.5").unwrap();
+        let sonnet_ids: Vec<&str> = sonnet.variants.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(sonnet_ids, vec!["low", "medium", "high", "max"]);
+        let gpt5 = visible.iter().find(|m| m.id == "gpt-5.4").unwrap();
+        let gpt5_ids: Vec<&str> = gpt5.variants.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(gpt5_ids, vec!["low", "medium", "high", "xhigh"]);
     }
 }

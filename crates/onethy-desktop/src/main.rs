@@ -230,8 +230,51 @@ async fn apply_update(restart: Option<bool>) -> Result<Value, String> {
     onethy_core::v2_engine::apply_github_update_v2(restart.unwrap_or(true)).await
 }
 
+fn invalidate_stale_webview_cache_if_needed() {
+    #[cfg(windows)]
+    {
+        let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
+            return;
+        };
+        let profile_root = std::path::PathBuf::from(local_app_data).join("com.onethycode.desktop");
+        let eb_default = profile_root.join("EBWebView").join("Default");
+        if !eb_default.is_dir() {
+            return;
+        }
+        let web_ui_sig = onethy_server::v2_routes::resolve_web_ui_dir()
+            .and_then(|d| std::fs::read_to_string(d.join("index.html")).ok())
+            .map(|html| {
+                let mut h: u64 = 14695981039346656037;
+                for b in html.as_bytes() {
+                    h ^= *b as u64;
+                    h = h.wrapping_mul(1099511628211);
+                }
+                format!("{}-{}-{h:016x}", env!("CARGO_PKG_VERSION"), html.len())
+            })
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+
+        let stamp_path = profile_root.join(".web-ui-cache-stamp");
+        let prev = std::fs::read_to_string(&stamp_path).unwrap_or_default();
+        if prev.trim() == web_ui_sig {
+            return;
+        }
+        // Only remove WebView2 HTTP cache and Service Worker cache so stale
+        // index.html / hashed asset references from an older release cannot
+        // cause a white screen, while preserving Local Storage, IndexedDB,
+        // cookies and user settings.
+        for sub in ["Cache", "Code Cache", "Service Worker", "CacheStorage"] {
+            let dir = eb_default.join(sub);
+            if dir.exists() {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+        let _ = std::fs::write(&stamp_path, web_ui_sig);
+    }
+}
+
 fn main() {
     onethy_core::logging::init_logging("desktop");
+    invalidate_stale_webview_cache_if_needed();
     let initial_deep_link = std::env::args().find(|a| a.starts_with("onethycode://"));
 
     let runtime = tokio::runtime::Builder::new_multi_thread()

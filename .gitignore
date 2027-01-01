@@ -4,6 +4,9 @@ crates/onethy-desktop/target/
 crates/onethy-desktop/gen/
 **/*.rs.bk
 *.pdb
+test_out.txt
+test_err.txt
+test_output.txt
 .DS_Store
 Thumbs.db
 

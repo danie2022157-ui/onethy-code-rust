@@ -26,7 +26,6 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
-use tower_http::services::{ServeDir, ServeFile};
 
 const INDEX_HTML: &str = include_str!("../../onethy-desktop/ui/index.html");
 const STYLES_CSS: &str = include_str!("../../onethy-desktop/ui/styles.css");
@@ -214,14 +213,13 @@ pub fn build_router(engine: Arc<OnethyEngine>) -> Router {
         .merge(platform_routes::platform_router())
         .merge(v2_routes::v2_router());
 
-    let combined = if let Some(web_ui_dir) = v2_routes::resolve_web_ui_dir() {
-        let index_file = web_ui_dir.join("index.html");
+    let combined = if v2_routes::resolve_web_ui_dir().is_some() {
         api_router
+            .route("/", get(v2_routes::serve_web_index))
+            .route("/index.html", get(v2_routes::serve_web_index))
             .route("/sw.js", get(v2_routes::noop_service_worker))
             .route("/_assets/:file", get(v2_routes::serve_web_asset))
-            .fallback_service(
-                ServeDir::new(web_ui_dir).fallback(ServeFile::new(index_file)),
-            )
+            .fallback(v2_routes::serve_web_fallback)
     } else {
         api_router
             .route("/", get(ui_index))

@@ -38,7 +38,12 @@ pub fn v2_router() -> Router<AppState> {
         .route("/api/project/:id", patch(project_update).delete(project_delete))
         .route("/api/worktree", get(worktree_list).post(worktree_create).delete(worktree_remove))
         .route("/api/worktree/refresh", post(worktree_refresh))
-        .route("/api/config", get(config_v2_get).put(crate::put_config))
+        .route(
+            "/api/config",
+            get(config_v2_get)
+                .put(crate::put_config)
+                .patch(config_v2_patch),
+        )
         .route("/api/config/shell", get(config_shells))
         .route("/api/experimental/config", patch(config_v2_patch))
         .route("/api/debug/location", get(debug_locations).delete(debug_location_reset))
@@ -3851,9 +3856,63 @@ pub fn resolve_web_ui_dir() -> Option<PathBuf> {
 
 pub async fn noop_service_worker() -> impl IntoResponse {
     (
-        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
-        "self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));",
+        [
+            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
+            (header::PRAGMA, "no-cache"),
+            (header::EXPIRES, "0"),
+        ],
+        "self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil((async()=>{try{const ks=await caches.keys();await Promise.all(ks.map(k=>caches.delete(k)));}catch{}try{await self.registration.unregister();}catch{}try{await self.clients.claim();}catch{}})()));",
     )
+}
+
+pub async fn serve_web_index() -> Response {
+    let Some(web_ui_dir) = resolve_web_ui_dir() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let index_path = web_ui_dir.join("index.html");
+    let Ok(raw) = fs::read_to_string(&index_path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let boot_cleanup = r#"<script>(function(){try{if(location.search&&/[?&]_boot=/.test(location.search)){var u=new URL(location.href);u.searchParams.delete("_boot");history.replaceState(null,"",u.pathname+(u.search||"")+(u.hash||""))}}catch(_){}try{if("serviceWorker"in navigator){navigator.serviceWorker.getRegistrations().then(function(rs){rs.forEach(function(r){r.unregister().catch(function(){})})}).catch(function(){})}}catch(_){}try{if("caches"in window){caches.keys().then(function(ks){ks.forEach(function(k){caches.delete(k).catch(function(){})})}).catch(function(){})}}catch(_){}})();</script>"#;
+    let html = if raw.contains("</head>") {
+        raw.replacen("</head>", &format!("{boot_cleanup}</head>"), 1)
+    } else {
+        format!("{boot_cleanup}{raw}")
+    };
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
+            (header::PRAGMA, "no-cache"),
+            (header::EXPIRES, "0"),
+        ],
+        Body::from(html),
+    )
+        .into_response()
+}
+
+pub async fn serve_web_fallback(uri: axum::http::Uri) -> Response {
+    let path = uri.path().trim_start_matches('/');
+    if !path.is_empty() && !path.contains("..") && !path.contains('\\') && path != "index.html" && path != "sw.js" {
+        if let Some(web_ui_dir) = resolve_web_ui_dir() {
+            let candidate = web_ui_dir.join(path);
+            if candidate.is_file() {
+                if let Ok(bytes) = fs::read(&candidate) {
+                    let mime = guess_mime(&candidate);
+                    return (
+                        [
+                            (header::CONTENT_TYPE, mime),
+                            (header::CACHE_CONTROL, "no-cache"),
+                        ],
+                        Body::from(bytes),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
+    serve_web_index().await
 }
 
 async fn logs_read(RawQuery(q): RawQuery) -> impl IntoResponse {
@@ -4499,7 +4558,7 @@ pub async fn serve_web_asset(Path(file): Path<String>) -> Response {
                 )
                 .replace(
                     r#"(()=>{var e=Ka(),t=e.firstChild,r=t.firstChild;return t.$$click=()=>{R.toggleEnabled(),R.enabled()&&n.close()},E(t,g(fa,{class:`size-3.5 shrink-0`}),r),E(r,(()=>{var e=N(()=>!!R.enabled());return()=>e()?i(`Auto Mode (Omni Fusion · {{tier}}) ACTIVE — click to disable`,`Auto Mode (Omni Fusion · {{tier}}) ATIVO — clique para desativar`,{tier:R.tierLabel(void 0,a())}):i(`Enable Auto Mode (Omni Fusion) — automatic selection by complexity`,`Ativar Auto Mode (Omni Fusion) — seleção automática por complexidade`)})()),E(e,g(J,{size:`small`,variant:`neutral`,onClick:oe,get children(){var e=Ga(),t=e.firstChild;return E(e,g(q,{name:`dot-grid`,size:`small`}),t),e}}),null),d(e=>O(t,{"bg-v2-state-bg-success text-v2-state-fg-success font-semibold":R.enabled(),"text-v2-text-text-muted hover:text-v2-text-text-base hover:bg-v2-overlay-simple-overlay-hover":!R.enabled()},e)),e})()"#,
-                    r#"(()=>{const frag=document.createDocumentFragment();const bar=document.createElement("div");bar.className="onethy-mdl-eff-bar";const card=document.createElement("div");card.className="onethy-mdl-preview";const findTarget=()=>{const list=ee();const key=m.previewKey||s.current();return list.find(x=>$(x.item)===key)?.item||list[0]?.item||s.all()[0]};const fmtEff=v=>{const k=String(v||"").toLowerCase();return k==="xhigh"?"XHigh":k?k[0].toUpperCase()+k.slice(1):""};const capRow=(svg,lbl,on)=>`<div class="onethy-mdl-prev-cap" data-on="${on?"true":"false"}"><span class="onethy-mdl-prev-cap-l">${svg}<span>${lbl}</span></span><span class="onethy-mdl-prev-mark">${on?"✓":"—"}</span></div>`;d(()=>{const it=findTarget();if(!it){bar.style.display="none";card.style.display="none";return}const vars=M(it);const curV=I(it);if(vars.length>0){bar.style.display="flex";bar.innerHTML="";for(const v of vars){const b=document.createElement("button");b.type="button";b.className="onethy-mdl-eff-btn";b.setAttribute("data-active",curV===v?"true":"false");b.textContent=fmtEff(v);b.onclick=ev=>{ev.stopPropagation();y($(it),v);if(s.current()===$(it)){R.thinkingRouting()&&R.setThinkingRouting(!1);e.model.variant.set(v)}};bar.appendChild(b)}}else{bar.style.display="none"}card.style.display="flex";const ctx=it.limit?.context?Number(it.limit.context).toLocaleString(r.intl()):"—";const caps=it.capabilities||{};const inp=caps.input||{};const hasImg=!!inp.image,hasPdf=!!inp.pdf,hasAud=!!inp.audio,hasVid=!!inp.video,hasThink=vars.length>0,hasTools=caps.tools!==!1;card.innerHTML=`<div class="onethy-mdl-prev-head"><span>${String(it.name||it.id).replace(/[<>&]/g,"")}</span></div><div class="onethy-mdl-prev-kv"><span class="onethy-mdl-prev-k">${i("Provider","Provedor")}</span><span class="onethy-mdl-prev-v">${String(c.name(it.provider)||"").replace(/[<>&]/g,"")}</span></div><div class="onethy-mdl-prev-kv"><span class="onethy-mdl-prev-k">${i("Context","Contexto")}</span><span class="onethy-mdl-prev-v">${ctx}</span></div><div class="onethy-mdl-prev-sep"></div>${capRow(`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>`,i("Image","Imagem"),hasImg)}${capRow(`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>`,"PDF",hasPdf)}${capRow(`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/></svg>`,i("Audio","Áudio"),hasAud)}${capRow(`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>`,i("Video","Vídeo"),hasVid)}${capRow(`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/></svg>`,i("Reasoning","Raciocínio"),hasThink)}${capRow(`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>`,i("Tools","Ferramentas"),hasTools)}`});frag.append(bar,card);return frag})()"#,
+                    r#"(()=>{const frag=document.createDocumentFragment();const bar=document.createElement("div");bar.className="onethy-mdl-eff-bar";const card=document.createElement("div");card.className="onethy-mdl-preview";const findTarget=()=>{const list=ee();const key=m.previewKey||s.current();return list.find(x=>$(x.item)===key)?.item||list[0]?.item||s.all()[0]};const fmtEff=v=>{const k=String(v||"").toLowerCase();return k==="default"?i("Default","Padrão"):k==="none"||k==="off"?i("Off","Desligado"):k==="minimal"?i("Minimal","Mínimo"):k==="low"?i("Low","Baixo"):k==="medium"?i("Medium","Médio"):k==="high"?i("High","Alto"):k==="xhigh"?i("XHigh","Muito alto"):k==="max"?i("Max","Máximo"):k?k[0].toUpperCase()+k.slice(1):""};const capRow=(svg,lbl,on)=>`<div class="onethy-mdl-prev-cap" data-on="${on?"true":"false"}"><span class="onethy-mdl-prev-cap-l">${svg}<span>${lbl}</span></span><span class="onethy-mdl-prev-mark">${on?"✓":"—"}</span></div>`;d(()=>{const it=findTarget();if(!it){bar.style.display="none";card.style.display="none";return}const vars=M(it);const curV=I(it)??"default";if(vars.length>0){const opts=["default",...vars.filter(x=>x!=="default")];bar.style.display="flex";bar.innerHTML="";for(const v of opts){const b=document.createElement("button");b.type="button";b.className="onethy-mdl-eff-btn";b.setAttribute("data-active",curV===v?"true":"false");b.textContent=fmtEff(v);b.onclick=ev=>{ev.stopPropagation();const val=v==="default"?void 0:v;const mdl=e.model??wn().model;y($(it),v==="default"?null:v);R.thinkingRouting()&&R.setThinkingRouting(!1);if(s.current()===$(it)){mdl.variant.set(val)}else{B(it,val)}};bar.appendChild(b)}}else{bar.style.display="none"}card.style.display="flex";const ctx=it.limit?.context?Number(it.limit.context).toLocaleString(r.intl()):"—";const caps=it.capabilities||{};const inp=caps.input||{};const hasImg=!!inp.image,hasPdf=!!inp.pdf,hasAud=!!inp.audio,hasVid=!!inp.video,hasThink=vars.length>0,hasTools=caps.tools!==!1;card.innerHTML=`<div class="onethy-mdl-prev-head"><span>${String(it.name||it.id).replace(/[<>&]/g,"")}</span></div><div class="onethy-mdl-prev-kv"><span class="onethy-mdl-prev-k">${i("Provider","Provedor")}</span><span class="onethy-mdl-prev-v">${String(c.name(it.provider)||"").replace(/[<>&]/g,"")}</span></div><div class="onethy-mdl-prev-kv"><span class="onethy-mdl-prev-k">${i("Context","Contexto")}</span><span class="onethy-mdl-prev-v">${ctx}</span></div><div class="onethy-mdl-prev-sep"></div>${capRow(`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>`,i("Image","Imagem"),hasImg)}${capRow(`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>`,"PDF",hasPdf)}${capRow(`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/></svg>`,i("Audio","Áudio"),hasAud)}${capRow(`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>`,i("Video","Vídeo"),hasVid)}${capRow(`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/></svg>`,i("Reasoning","Raciocínio"),hasThink)}${capRow(`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>`,i("Tools","Ferramentas"),hasTools)}`});frag.append(bar,card);return frag})()"#,
                 )
                 .replace(
                     "g(X.RadioGroup,{get value(){return e.current},get onChange(){return e.onSelect},get children(){return g(u,{get each(){return e.options},children:e=>g(X.RadioItem,{get value(){return e.id},class:`capitalize`,closeOnSelect:!0,get children(){return e.label}})})}})",
