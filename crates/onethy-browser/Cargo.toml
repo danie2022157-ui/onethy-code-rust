@@ -1,0 +1,28 @@
+[package]
+name = "onethy-browser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OnethyCode Browser Engine Next: modular native browser runtime with CEF backend, CDP multiplexer, and agent automation API"
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+chrono.workspace = true
+flate2 = "1"
+hex = "0.4"
+png = "0.18"
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+uds_windows = "1.2.1"
+
+[dev-dependencies]
+dirs.workspace = true

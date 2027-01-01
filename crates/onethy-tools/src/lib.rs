@@ -1,5 +1,5 @@
 pub mod advanced_tools;
-pub mod browser_bridge;
+pub mod browser;
 pub mod extended;
 
 use async_trait::async_trait;
@@ -98,6 +98,7 @@ pub struct ToolContext {
     pub session_id: Option<String>,
     pub active_model: Option<onethy_protocol::v2::ModelRef>,
     pub bridge: Option<Arc<dyn EngineToolBridge>>,
+    pub browser: Option<Arc<onethy_browser::BrowserRuntime>>,
 }
 
 #[derive(Debug, Clone)]
@@ -141,7 +142,7 @@ impl ToolRegistry {
         registry.register(Arc::new(MemoryReadTool));
         registry.register(Arc::new(MemoryWriteTool));
         extended::register_extended_tools(&mut registry);
-        browser_bridge::register_browser_tools(&mut registry);
+        browser::register_browser_tools(&mut registry);
         advanced_tools::register_advanced_tools(&mut registry);
         registry
     }
@@ -831,6 +832,7 @@ mod tests {
             session_id: None,
             active_model: None,
             bridge: None,
+            browser: None,
         };
         (root, ctx)
     }

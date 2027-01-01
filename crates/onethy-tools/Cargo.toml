@@ -12,6 +12,7 @@ dirs.workspace = true
 futures-util.workspace = true
 globset.workspace = true
 ignore.workspace = true
+onethy-browser = { path = "../onethy-browser" }
 onethy-protocol = { path = "../onethy-protocol" }
 onethy-storage = { path = "../onethy-storage" }
 png = "0.18"

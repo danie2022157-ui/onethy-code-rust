@@ -1,0 +1,1533 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Navegador — OnethyCode</title>
+<style>
+  :root {
+    --bg: #0f1014;
+    --bg-elev: #16181f;
+    --bg-hover: #1e212b;
+    --bg-active: #252936;
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.16);
+    --text: #e8eaef;
+    --text-muted: #98a0b3;
+    --text-faint: #677085;
+    --accent: #3b82f6;
+    --accent-soft: rgba(59, 130, 246, 0.15);
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --danger: #ef4444;
+    --incognito: #a855f7;
+    --radius: 7px;
+    --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f6f7f9;
+      --bg-elev: #ffffff;
+      --bg-hover: #eef0f5;
+      --bg-active: #e3e7f0;
+      --border: rgba(15, 23, 42, 0.1);
+      --border-strong: rgba(15, 23, 42, 0.2);
+      --text: #111827;
+      --text-muted: #4b5563;
+      --text-faint: #6b7280;
+      --accent: #2563eb;
+      --accent-soft: rgba(37, 99, 235, 0.12);
+    }
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: var(--bg); color: var(--text); font-family: var(--font); font-size: 12px; }
+  button, input, textarea, select { font: inherit; color: inherit; background: transparent; border: none; outline: none; }
+  button { cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 5px; }
+  button:disabled { opacity: 0.35; cursor: not-allowed; }
+  svg { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
+
+  .shell { display: flex; flex-direction: column; height: 100%; width: 100%; }
+
+  /* Tab Strip */
+  .tabbar { display: flex; align-items: center; gap: 4px; padding: 5px 6px 0; background: var(--bg); border-bottom: 1px solid var(--border); min-height: 34px; }
+  .tabs-scroll { display: flex; align-items: center; gap: 3px; flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+  .tabs-scroll::-webkit-scrollbar { display: none; }
+  .tab { display: inline-flex; align-items: center; gap: 6px; max-width: 185px; min-width: 84px; height: 28px; padding: 0 8px; border-radius: 6px 6px 0 0; background: transparent; color: var(--text-muted); border: 1px solid transparent; border-bottom: none; font-size: 11.5px; transition: background 0.12s; }
+  .tab:hover { background: var(--bg-hover); color: var(--text); }
+  .tab.active { background: var(--bg-elev); color: var(--text); border-color: var(--border); }
+  .tab.incognito { border-top: 2px solid var(--incognito); }
+  .tab-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; text-align: left; }
+  .tab-close { width: 16px; height: 16px; border-radius: 4px; opacity: 0.6; }
+  .tab-close:hover { background: var(--bg-active); opacity: 1; }
+  .spinner { width: 11px; height: 11px; border: 1.6px solid var(--border-strong); border-top-color: var(--accent); border-radius: 50%; animation: spin 0.7s linear infinite; flex-shrink: 0; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  .icon-btn { width: 26px; height: 26px; border-radius: 6px; color: var(--text-muted); transition: background 0.12s, color 0.12s; }
+  .icon-btn:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
+  .icon-btn.active { background: var(--accent-soft); color: var(--accent); }
+
+  /* Nav Toolbar */
+  .toolbar { display: flex; align-items: center; gap: 4px; padding: 5px 7px; background: var(--bg-elev); border-bottom: 1px solid var(--border); position: relative; }
+  .addr-wrap { flex: 1; min-width: 120px; position: relative; display: flex; align-items: center; background: var(--bg); border: 1px solid var(--border); border-radius: 7px; height: 28px; padding: 0 7px; gap: 6px; }
+  .addr-wrap:focus-within { border-color: var(--accent); }
+  .addr-sec { color: var(--text-faint); display: inline-flex; }
+  .addr-sec.https { color: var(--ok); }
+  .addr-input { flex: 1; min-width: 0; font-size: 12px; color: var(--text); }
+  .addr-dropdown { position: absolute; top: 32px; left: 0; right: 0; background: var(--bg-elev); border: 1px solid var(--border-strong); border-radius: 8px; box-shadow: 0 10px 28px rgba(0,0,0,0.35); z-index: 50; max-height: 220px; overflow-y: auto; display: none; }
+  .addr-dropdown.open { display: block; }
+  .addr-item { display: flex; flex-direction: column; padding: 6px 10px; width: 100%; text-align: left; border-bottom: 1px solid var(--border); }
+  .addr-item:last-child { border-bottom: none; }
+  .addr-item:hover { background: var(--bg-hover); }
+  .addr-item-title { font-size: 11.5px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .addr-item-url { font-size: 10.5px; color: var(--text-faint); font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .pill-select { height: 26px; padding: 0 7px; border-radius: 6px; background: var(--bg); border: 1px solid var(--border); font-size: 11px; color: var(--text-muted); cursor: pointer; }
+  .pill-select:hover { border-color: var(--border-strong); color: var(--text); }
+
+  /* Bookmarks & Local Ports bar */
+  .subbar { display: flex; align-items: center; gap: 5px; padding: 4px 8px; background: var(--bg-elev); border-bottom: 1px solid var(--border); overflow-x: auto; scrollbar-width: none; min-height: 28px; }
+  .subbar::-webkit-scrollbar { display: none; }
+  .chip { display: inline-flex; align-items: center; gap: 5px; height: 21px; padding: 0 8px; border-radius: 5px; background: var(--bg); border: 1px solid var(--border); font-size: 11px; color: var(--text-muted); white-space: nowrap; }
+  .chip:hover { background: var(--bg-hover); color: var(--text); border-color: var(--border-strong); }
+  .chip.port { border-color: rgba(34, 197, 94, 0.35); color: var(--ok); }
+  .chip .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); }
+
+  /* Find bar */
+  .findbar { display: none; align-items: center; gap: 6px; padding: 4px 8px; background: var(--bg-elev); border-bottom: 1px solid var(--border); }
+  .findbar.open { display: flex; }
+  .find-input { width: 200px; height: 24px; padding: 0 8px; background: var(--bg); border: 1px solid var(--border); border-radius: 5px; font-size: 11.5px; }
+  .find-input:focus { border-color: var(--accent); }
+  .find-count { font-family: var(--mono); font-size: 11px; color: var(--text-faint); min-width: 44px; }
+
+  /* Agent / Handoff Banner */
+  .banner { display: none; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; font-size: 11.5px; border-bottom: 1px solid var(--border); }
+  .banner.open { display: flex; }
+  .banner.agent { background: rgba(59, 130, 246, 0.12); color: var(--text); }
+  .banner.paused { background: rgba(148, 163, 184, 0.14); color: var(--text); }
+  .banner.handoff { background: rgba(245, 158, 11, 0.16); color: var(--text); }
+  .banner-actions { display: flex; align-items: center; gap: 6px; }
+  .btn { height: 24px; padding: 0 9px; border-radius: 5px; border: 1px solid var(--border-strong); background: var(--bg-elev); font-size: 11px; color: var(--text); }
+  .btn:hover { background: var(--bg-hover); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn.primary:hover { filter: brightness(1.08); }
+  .btn.danger { border-color: rgba(239, 68, 68, 0.45); color: var(--danger); }
+
+  /* Stage */
+  .stage-wrap { flex: 1; min-height: 0; position: relative; display: flex; align-items: center; justify-content: center; background: #0a0b0e; overflow: hidden; }
+  canvas#viewport { display: block; width: 100%; height: 100%; outline: none; background: #fff; }
+  canvas#viewport.picking { cursor: crosshair; }
+  .stage-wrap.framed canvas#viewport { width: auto; height: auto; max-width: 100%; max-height: 100%; box-shadow: 0 0 0 1px var(--border-strong), 0 12px 32px rgba(0,0,0,0.45); border-radius: 6px; }
+
+  /* Empty / Setup state */
+  .empty-state { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding: 24px; text-align: center; background: var(--bg); z-index: 10; }
+  .empty-state.hidden { display: none; }
+  .empty-logo { width: 44px; height: 44px; border-radius: 12px; background: var(--accent-soft); color: var(--accent); display: flex; align-items: center; justify-content: center; }
+  .empty-logo svg { width: 22px; height: 22px; }
+  .empty-title { font-size: 15px; font-weight: 600; }
+  .empty-desc { max-width: 380px; color: var(--text-muted); line-height: 1.5; font-size: 12px; }
+  .progress-track { width: 280px; height: 6px; border-radius: 99px; background: var(--bg-active); overflow: hidden; display: none; }
+  .progress-track.open { display: block; }
+  .progress-fill { height: 100%; width: 0%; background: var(--accent); transition: width 0.2s; }
+  .quick-grid { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; max-width: 460px; }
+
+  /* Modals / Popovers */
+  .overlay-card { position: absolute; top: 12px; right: 12px; width: 320px; background: var(--bg-elev); border: 1px solid var(--border-strong); border-radius: 10px; padding: 12px; box-shadow: 0 12px 32px rgba(0,0,0,0.45); z-index: 40; display: none; flex-direction: column; gap: 8px; }
+  .overlay-card.open { display: flex; }
+  .overlay-title { font-weight: 600; font-size: 12.5px; display: flex; align-items: center; justify-content: space-between; }
+  .overlay-meta { font-family: var(--mono); font-size: 10.5px; color: var(--text-muted); background: var(--bg); padding: 6px 8px; border-radius: 6px; word-break: break-all; }
+  .overlay-textarea { width: 100%; min-height: 64px; padding: 7px 8px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; resize: vertical; }
+  .overlay-textarea:focus { border-color: var(--accent); }
+  .overlay-input { width: 100%; height: 28px; padding: 0 8px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; }
+  .overlay-actions { display: flex; justify-content: flex-end; gap: 6px; }
+
+  /* Dropdown Menu (Profiles / More) */
+  .menu-pop { position: absolute; top: 34px; right: 8px; min-width: 210px; background: var(--bg-elev); border: 1px solid var(--border-strong); border-radius: 8px; padding: 6px; box-shadow: 0 10px 28px rgba(0,0,0,0.4); z-index: 60; display: none; flex-direction: column; gap: 3px; }
+  .menu-pop.open { display: flex; }
+  .menu-row { display: flex; align-items: center; justify-content: space-between; padding: 5px 8px; border-radius: 5px; font-size: 11.5px; width: 100%; text-align: left; }
+  .menu-row:hover { background: var(--bg-hover); }
+  .menu-sep { height: 1px; background: var(--border); margin: 3px 0; }
+  .menu-head { font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-faint); padding: 4px 8px 2px; }
+
+  /* DevTools Drawer */
+  .devtools { display: none; flex-direction: column; height: 220px; min-height: 120px; max-height: 55%; background: var(--bg-elev); border-top: 1px solid var(--border-strong); }
+  .devtools.open { display: flex; }
+  .dt-head { display: flex; align-items: center; justify-content: space-between; padding: 0 8px; height: 30px; border-bottom: 1px solid var(--border); }
+  .dt-tabs { display: flex; align-items: center; gap: 2px; }
+  .dt-tab { height: 30px; padding: 0 10px; font-size: 11.5px; color: var(--text-muted); border-bottom: 2px solid transparent; }
+  .dt-tab.active { color: var(--text); border-bottom-color: var(--accent); }
+  .dt-body { flex: 1; min-height: 0; overflow: auto; font-family: var(--mono); font-size: 11px; }
+  .dt-row { display: flex; gap: 8px; padding: 4px 8px; border-bottom: 1px solid var(--border); align-items: baseline; }
+  .dt-row:hover { background: var(--bg-hover); }
+  .dt-row.error { color: var(--danger); background: rgba(239,68,68,0.06); }
+  .dt-row.warning { color: var(--warn); background: rgba(245,158,11,0.06); }
+  .dt-badge { padding: 1px 5px; border-radius: 4px; background: var(--bg-active); font-size: 10px; flex-shrink: 0; }
+  .dt-detail { padding: 8px; background: var(--bg); border-top: 1px solid var(--border); max-height: 110px; overflow: auto; white-space: pre-wrap; word-break: break-all; }
+
+  /* Status bar */
+  .statusbar { display: flex; align-items: center; justify-content: space-between; padding: 2px 8px; height: 22px; background: var(--bg); border-top: 1px solid var(--border); font-size: 10.5px; color: var(--text-faint); }
+</style>
+</head>
+<body>
+<div class="shell">
+  <!-- Tab Strip -->
+  <div class="tabbar">
+    <div class="tabs-scroll" id="tabs-list"></div>
+    <button class="icon-btn" id="btn-new-tab" title="Nova aba (Ctrl+T)">
+      <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+    </button>
+    <button class="icon-btn" id="btn-incognito" title="Nova aba anonima">
+      <svg viewBox="0 0 24 24"><path d="M12 3l7 4v5c0 5-3.5 8-7 9-3.5-1-7-4-7-9V7l7-4z"/></svg>
+    </button>
+    <button class="icon-btn" id="btn-profiles" title="Perfis do navegador">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 20c1.5-4 5-6 8-6s6.5 2 8 6"/></svg>
+    </button>
+  </div>
+
+  <!-- Navigation Toolbar -->
+  <div class="toolbar">
+    <button class="icon-btn" id="btn-back" title="Voltar (Alt+Left)" disabled>
+      <svg viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg>
+    </button>
+    <button class="icon-btn" id="btn-forward" title="Avancar (Alt+Right)" disabled>
+      <svg viewBox="0 0 24 24"><path d="M9 18l6-6-6-6"/></svg>
+    </button>
+    <button class="icon-btn" id="btn-reload" title="Recarregar (Ctrl+R)" disabled>
+      <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
+    </button>
+
+    <div class="addr-wrap">
+      <span class="addr-sec" id="addr-sec" title="Seguranca da conexao">
+        <svg viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+      </span>
+      <input id="addr-input" class="addr-input" type="text" placeholder="Digite uma URL ou pesquise..." autocomplete="off" spellcheck="false" />
+      <button class="icon-btn" id="btn-star" title="Favoritar pagina" style="width:22px;height:22px;">
+        <svg viewBox="0 0 24 24"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+      </button>
+      <div class="addr-dropdown" id="addr-dropdown"></div>
+    </div>
+
+    <select id="viewport-select" class="pill-select" title="Viewport responsivo">
+      <option value="desktop">Desktop</option>
+      <option value="tablet">Tablet 768px</option>
+      <option value="mobile">Mobile 390px</option>
+    </select>
+
+    <button class="icon-btn" id="btn-picker" title="Selecionar elemento para comentar no chat">
+      <svg viewBox="0 0 24 24"><path d="M3 3l7.07 16.97 2.51-7.39 7.39-2.51L3 3z"/><path d="M13 13l6 6"/></svg>
+    </button>
+    <button class="icon-btn" id="btn-find" title="Buscar na pagina (Ctrl+F)">
+      <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
+    </button>
+    <button class="icon-btn" id="btn-devtools" title="DevTools (Console, Network, Storage)">
+      <svg viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+    </button>
+    <button class="icon-btn" id="btn-zoom-out" title="Reduzir zoom">
+      <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M8 11h6M21 21l-4.35-4.35"/></svg>
+    </button>
+    <span id="zoom-label" style="font-family:var(--mono);font-size:10.5px;color:var(--text-faint);min-width:34px;text-align:center;">100%</span>
+    <button class="icon-btn" id="btn-zoom-in" title="Aumentar zoom">
+      <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M11 8v6M8 11h6M21 21l-4.35-4.35"/></svg>
+    </button>
+
+    <!-- Profiles Menu -->
+    <div class="menu-pop" id="profiles-menu">
+      <div class="menu-head">Perfis OnethyCode</div>
+      <div id="profiles-list"></div>
+      <div class="menu-sep"></div>
+      <button class="menu-row" id="btn-create-profile">+ Criar novo perfil</button>
+      <button class="menu-row" id="btn-menu-incognito">Abrir aba anonima</button>
+      <div class="menu-sep"></div>
+      <button class="menu-row" id="btn-clear-site">Limpar dados deste site</button>
+    </div>
+  </div>
+
+  <!-- Bookmarks & Local Ports -->
+  <div class="subbar" id="bookmarks-bar"></div>
+
+  <!-- Find Bar -->
+  <div class="findbar" id="findbar">
+    <input id="find-input" class="find-input" placeholder="Buscar na pagina..." />
+    <span class="find-count" id="find-count"></span>
+    <button class="btn" id="find-prev">Anterior</button>
+    <button class="btn" id="find-next">Proximo</button>
+    <button class="icon-btn" id="find-close" title="Fechar busca">
+      <svg viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg>
+    </button>
+  </div>
+
+  <!-- Agent / Handoff Control Banner -->
+  <div class="banner" id="control-banner">
+    <span id="control-text"></span>
+    <div class="banner-actions" id="control-actions"></div>
+  </div>
+
+  <!-- Viewport Stage -->
+  <div class="stage-wrap" id="stage-wrap">
+    <canvas id="viewport" tabindex="0" role="application" aria-label="Navegador nativo OnethyCode"></canvas>
+
+    <!-- Lazy / Empty / Install State -->
+    <div class="empty-state" id="empty-state">
+      <div class="empty-logo">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
+      </div>
+      <div class="empty-title" id="empty-title">Navegador Nativo OnethyCode</div>
+      <div class="empty-desc" id="empty-desc">
+        Motor CEF isolado com inicializacao sob demanda (zero uso de memoria ate voce abrir uma aba). Usuario e agentes operam na mesma sessao.
+      </div>
+      <div class="progress-track" id="install-progress-track">
+        <div class="progress-fill" id="install-progress-fill"></div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;" id="empty-actions">
+        <button class="btn primary" id="btn-start-tab">Abrir Nova Aba</button>
+        <button class="btn" id="btn-start-incognito">Abrir Aba Anonima</button>
+        <button class="btn primary" id="btn-install-engine" style="display:none;">Instalar Motor do Navegador</button>
+      </div>
+      <div class="quick-grid" id="quick-links"></div>
+    </div>
+
+    <!-- Element Picker Comment Card -->
+    <div class="overlay-card" id="picker-card">
+      <div class="overlay-title">
+        <span id="picker-title">Comentar elemento para o agente</span>
+        <button class="icon-btn" id="picker-close"><svg viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+      </div>
+      <div class="overlay-meta" id="picker-meta"></div>
+      <textarea class="overlay-textarea" id="picker-comment" placeholder="Descreva o ajuste ou problema neste elemento..."></textarea>
+      <div class="overlay-actions">
+        <button class="btn" id="picker-cancel">Cancelar</button>
+        <button class="btn primary" id="picker-send">Enviar para o chat</button>
+      </div>
+    </div>
+
+    <!-- Native Permission / Dialog / Auth Prompt Card -->
+    <div class="overlay-card" id="prompt-card">
+      <div class="overlay-title"><span id="prompt-title">Solicitacao do site</span></div>
+      <div class="overlay-meta" id="prompt-msg"></div>
+      <div id="prompt-fields" style="display:flex;flex-direction:column;gap:6px;"></div>
+      <div class="overlay-actions" id="prompt-actions"></div>
+    </div>
+  </div>
+
+  <!-- DevTools Drawer -->
+  <div class="devtools" id="devtools">
+    <div class="dt-head">
+      <div class="dt-tabs">
+        <button class="dt-tab active" data-dt="console">Console</button>
+        <button class="dt-tab" data-dt="network">Network</button>
+        <button class="dt-tab" data-dt="storage">Cookies & Storage</button>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;">
+        <select id="dt-console-filter" class="pill-select" style="height:22px;">
+          <option value="all">Todos</option>
+          <option value="log">Log</option>
+          <option value="warning">Warning</option>
+          <option value="error">Error</option>
+        </select>
+        <button class="btn" id="dt-refresh" style="height:22px;">Atualizar</button>
+        <button class="btn" id="dt-clear" style="height:22px;">Limpar</button>
+        <button class="icon-btn" id="dt-close" style="width:22px;height:22px;"><svg viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+      </div>
+    </div>
+    <div class="dt-body" id="dt-body"></div>
+    <div class="dt-detail" id="dt-detail" style="display:none;"></div>
+  </div>
+
+  <!-- Status Bar -->
+  <div class="statusbar">
+    <span id="status-left">OnethyCode Browser Engine — Conectando...</span>
+    <span id="status-right" style="font-family:var(--mono);"></span>
+  </div>
+</div>
+
+<script>
+(() => {
+  const TOKEN = window.__ONETHY_BROWSER_TOKEN__ || "";
+  const params = new URLSearchParams(location.search);
+  const ACTIVE_SESSION_ID = params.get("session") || "";
+
+  const canvas = document.getElementById("viewport");
+  const glRenderer = (() => {
+    const gl = canvas.getContext("webgl", {
+      alpha: false,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      preserveDrawingBuffer: false,
+      desynchronized: true,
+      powerPreference: "high-performance",
+    });
+    if (!gl) return null;
+    const vsSrc = `attribute vec2 a_pos; varying vec2 v_uv; void main(){ v_uv = a_pos * 0.5 + 0.5; gl_Position = vec4(a_pos, 0.0, 1.0); }`;
+    const fsSrc = `precision mediump float; uniform sampler2D u_tex; uniform float u_bgra; varying vec2 v_uv; void main(){ vec4 c = texture2D(u_tex, v_uv); gl_FragColor = u_bgra > 0.5 ? vec4(c.b, c.g, c.r, 1.0) : vec4(c.rgb, 1.0); }`;
+    const compile = (type, src) => {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      return gl.getShaderParameter(s, gl.COMPILE_STATUS) ? s : null;
+    };
+    const vs = compile(gl.VERTEX_SHADER, vsSrc);
+    const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+    if (!vs || !fs) return null;
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return null;
+    gl.useProgram(prog);
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+    const loc = gl.getAttribLocation(prog, "a_pos");
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 1);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    const uBgra = gl.getUniformLocation(prog, "u_bgra");
+    let texW = 0, texH = 0;
+    return {
+      draw(bytes, width, height, isBgra) {
+        if (canvas.width !== width || canvas.height !== height) {
+          canvas.width = width;
+          canvas.height = height;
+          gl.viewport(0, 0, width, height);
+        }
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        if (texW !== width || texH !== height) {
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+          texW = width;
+          texH = height;
+        } else {
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+        }
+        gl.uniform1f(uBgra, isBgra ? 1.0 : 0.0);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      },
+    };
+  })();
+  const ctx2d = glRenderer ? null : canvas.getContext("2d", { alpha: false, desynchronized: true });
+  let lastTabsSignature = "";
+  const stageWrap = document.getElementById("stage-wrap");
+  const tabsList = document.getElementById("tabs-list");
+  const addrInput = document.getElementById("addr-input");
+  const addrSec = document.getElementById("addr-sec");
+  const addrDrop = document.getElementById("addr-dropdown");
+  const bookmarksBar = document.getElementById("bookmarks-bar");
+  const emptyState = document.getElementById("empty-state");
+  const emptyTitle = document.getElementById("empty-title");
+  const emptyDesc = document.getElementById("empty-desc");
+  const installBtn = document.getElementById("btn-install-engine");
+  const startTabBtn = document.getElementById("btn-start-tab");
+  const startIncBtn = document.getElementById("btn-start-incognito");
+  const progTrack = document.getElementById("install-progress-track");
+  const progFill = document.getElementById("install-progress-fill");
+  const statusLeft = document.getElementById("status-left");
+  const statusRight = document.getElementById("status-right");
+  const zoomLabel = document.getElementById("zoom-label");
+  const viewportSelect = document.getElementById("viewport-select");
+
+  const state = {
+    ws: null,
+    retryMs: 500,
+    tabs: [],
+    activeTabId: null,
+    profiles: [],
+    activeProfile: "default",
+    bookmarks: [],
+    ports: [],
+    handoffs: [],
+    status: null,
+    picking: false,
+    pickedElement: null,
+    dtOpen: false,
+    dtTab: "console",
+    lastFind: "",
+    fpsFrames: 0,
+    fpsLastTs: performance.now(),
+    fpsCurrent: 0,
+    heldButtons: new Map(),
+    composing: false,
+  };
+
+  async function api(path, opts = {}) {
+    const headers = Object.assign(
+      { "Content-Type": "application/json", "X-Onethy-Browser-Token": TOKEN },
+      opts.headers || {}
+    );
+    const res = await fetch(path, { ...opts, headers });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.message || data.error || `HTTP ${res.status}`);
+    return data;
+  }
+
+  function wsSend(obj) {
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      state.ws.send(JSON.stringify(obj));
+    }
+  }
+
+  function activeTab() {
+    return state.tabs.find(t => t.id === state.activeTabId) || null;
+  }
+
+  function connectWs() {
+    const proto = location.protocol === "https:" ? "wss" : "ws";
+    const ws = new WebSocket(`${proto}://${location.host}/api/browser/ws?token=${encodeURIComponent(TOKEN)}`);
+    ws.binaryType = "arraybuffer";
+    state.ws = ws;
+
+    ws.onopen = () => {
+      state.retryMs = 500;
+      statusLeft.textContent = "OnethyCode Browser Engine — Pronto";
+      refreshBookmarksAndPorts();
+    };
+
+    ws.onmessage = (ev) => {
+      if (typeof ev.data === "string") {
+        const msg = JSON.parse(ev.data);
+        handleJsonEvent(msg);
+      } else {
+        handleBinaryFrame(ev.data);
+      }
+    };
+
+    ws.onclose = () => {
+      if (state.ws !== ws) return;
+      state.ws = null;
+      statusLeft.textContent = "Reconectando ao Browser Gateway...";
+      setTimeout(connectWs, state.retryMs);
+      state.retryMs = Math.min(state.retryMs * 2, 5000);
+    };
+  }
+
+  function handleBinaryFrame(buf) {
+    if (buf.byteLength < 32) return;
+    const view = new DataView(buf);
+    // Magic "OBF1" = 0x4f, 0x42, 0x46, 0x31
+    if (view.getUint8(0) !== 0x4f || view.getUint8(1) !== 0x42 || view.getUint8(2) !== 0x46 || view.getUint8(3) !== 0x31) return;
+    const format = view.getUint8(5);
+    const tabId = Number(view.getBigUint64(8, true));
+    const width = view.getUint32(24, true);
+    const height = view.getUint32(28, true);
+
+    wsSend({ type: "frame_ack" });
+    if (tabId !== state.activeTabId || (format !== 1 && format !== 3) || !width || !height) return;
+    if (buf.byteLength !== 32 + width * height * 4) return;
+
+    if (glRenderer) {
+      glRenderer.draw(new Uint8Array(buf, 32), width, height, format === 3);
+    } else if (ctx2d) {
+      if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
+      }
+      const pixels = new Uint8ClampedArray(buf, 32);
+      if (format === 3) {
+        for (let i = 0; i < pixels.length; i += 4) {
+          const b = pixels[i];
+          pixels[i] = pixels[i + 2];
+          pixels[i + 2] = b;
+        }
+      }
+      ctx2d.putImageData(new ImageData(pixels, width, height), 0, 0);
+    }
+
+    state.fpsFrames++;
+    const now = performance.now();
+    if (now - state.fpsLastTs >= 1000) {
+      state.fpsCurrent = Math.round((state.fpsFrames * 1000) / (now - state.fpsLastTs));
+      state.fpsFrames = 0;
+      state.fpsLastTs = now;
+      renderStatusRight();
+    }
+  }
+
+  function handleJsonEvent(msg) {
+    switch (msg.type) {
+      case "state":
+        state.status = msg.status || state.status;
+        state.tabs = msg.tabs || [];
+        state.activeTabId = msg.active_tab_id ?? null;
+        if (msg.profiles) state.profiles = msg.profiles;
+        if (msg.bookmarks) state.bookmarks = msg.bookmarks;
+        if (msg.handoffs) state.handoffs = msg.handoffs;
+        renderAll();
+        break;
+      case "find_result":
+        if (msg.tab_id === state.activeTabId) {
+          document.getElementById("find-count").textContent = `${msg.active_match} / ${msg.count}`;
+        }
+        break;
+      case "permission_request":
+        showPrompt("permission", msg.prompt);
+        break;
+      case "dialog_request":
+        showPrompt("dialog", msg.prompt);
+        break;
+      case "auth_request":
+        showPrompt("auth", msg.prompt);
+        break;
+      case "element_picked":
+        state.picking = false;
+        updatePickerUi();
+        showPickerCard(msg.element);
+        break;
+      case "install_progress":
+        renderInstallProgress(msg);
+        break;
+      case "console_added":
+      case "network_updated":
+        if (state.dtOpen) loadDevToolsData();
+        break;
+      case "error":
+        statusLeft.textContent = `Aviso: ${msg.message}`;
+        break;
+    }
+  }
+
+  function renderAll() {
+    renderTabs();
+    renderToolbar();
+    renderEmptyOrStage();
+    renderControlBanner();
+    renderProfilesMenu();
+    renderBookmarksBar();
+    renderStatusRight();
+  }
+
+  function renderTabs() {
+    const sig = JSON.stringify([state.activeTabId, state.tabs.map(t => [t.id, t.title, t.url, t.loading, t.incognito])]);
+    if (sig === lastTabsSignature) return;
+    lastTabsSignature = sig;
+    tabsList.replaceChildren();
+    for (const tab of state.tabs) {
+      const el = document.createElement("button");
+      el.className = "tab" + (tab.id === state.activeTabId ? " active" : "") + (tab.incognito ? " incognito" : "");
+      if (tab.loading) {
+        const sp = document.createElement("span");
+        sp.className = "spinner";
+        el.appendChild(sp);
+      } else if (tab.incognito) {
+        el.insertAdjacentHTML("beforeend", `<svg viewBox="0 0 24 24" style="width:12px;height:12px;color:var(--incognito)"><path d="M12 3l7 4v5c0 5-3.5 8-7 9-3.5-1-7-4-7-9V7l7-4z"/></svg>`);
+      }
+      const title = document.createElement("span");
+      title.className = "tab-title";
+      title.textContent = tab.title || tab.url || "Nova aba";
+      el.appendChild(title);
+
+      const close = document.createElement("span");
+      close.className = "tab-close";
+      close.innerHTML = `<svg viewBox="0 0 24 24" style="width:11px;height:11px"><path d="M18 6L6 18M6 6l12 12"/></svg>`;
+      close.onclick = (e) => {
+        e.stopPropagation();
+        wsSend({ type: "close", tab_id: tab.id });
+      };
+      el.appendChild(close);
+      el.onclick = () => {
+        if (tab.id !== state.activeTabId) wsSend({ type: "select", tab_id: tab.id });
+      };
+      tabsList.appendChild(el);
+    }
+  }
+
+  function renderToolbar() {
+    const tab = activeTab();
+    document.getElementById("btn-back").disabled = !tab || !tab.can_go_back;
+    document.getElementById("btn-forward").disabled = !tab || !tab.can_go_forward;
+    document.getElementById("btn-reload").disabled = !tab;
+    if (tab && document.activeElement !== addrInput) {
+      addrInput.value = tab.url === "about:blank" ? "" : tab.url;
+    }
+    const isHttps = tab && tab.url.startsWith("https://");
+    addrSec.className = "addr-sec" + (isHttps ? " https" : "");
+    zoomLabel.textContent = tab ? `${Math.round((tab.zoom || 1) * 100)}%` : "100%";
+    if (tab && tab.viewport_preset) viewportSelect.value = tab.viewport_preset;
+    const starred = tab && state.bookmarks.some(b => b.url === tab.url);
+    document.getElementById("btn-star").classList.toggle("active", !!starred);
+  }
+
+  function renderEmptyOrStage() {
+    const installed = state.status ? state.status.provision?.installed : true;
+    const hasTabs = state.tabs.length > 0;
+    if (hasTabs) {
+      emptyState.classList.add("hidden");
+      const tab = activeTab();
+      stageWrap.classList.toggle("framed", tab && tab.viewport_preset && tab.viewport_preset !== "desktop");
+      return;
+    }
+    emptyState.classList.remove("hidden");
+    if (!installed) {
+      emptyTitle.textContent = "Ativar Motor Nativo do Navegador";
+      emptyDesc.textContent = "O motor CEF independente do OnethyCode ainda nao esta no cache local. Clique abaixo para baixar com verificacao SHA-256 ou configure ONETHY_BROWSER_ENGINE.";
+      installBtn.style.display = "inline-flex";
+      startTabBtn.style.display = "none";
+      startIncBtn.style.display = "none";
+    } else {
+      emptyTitle.textContent = "Navegador Nativo OnethyCode";
+      emptyDesc.textContent = "Motor CEF pronto (inicializacao lazy). Abra uma aba para navegar ou deixe um agente de IA abrir e inspecionar paginas automaticamente.";
+      installBtn.style.display = "none";
+      startTabBtn.style.display = "inline-flex";
+      startIncBtn.style.display = "inline-flex";
+    }
+    const quick = document.getElementById("quick-links");
+    quick.replaceChildren();
+    for (const p of state.ports) {
+      const b = document.createElement("button");
+      b.className = "chip port";
+      b.innerHTML = `<span class="dot"></span>${p.label}`;
+      b.onclick = () => openUrl(p.url);
+      quick.appendChild(b);
+    }
+    for (const bm of state.bookmarks.slice(0, 6)) {
+      const b = document.createElement("button");
+      b.className = "chip";
+      b.textContent = bm.title;
+      b.onclick = () => openUrl(bm.url);
+      quick.appendChild(b);
+    }
+  }
+
+  function renderInstallProgress(msg) {
+    progTrack.classList.add("open");
+    const pct = msg.total_bytes ? Math.min(100, Math.round((msg.downloaded_bytes * 100) / msg.total_bytes)) : 35;
+    progFill.style.width = `${pct}%`;
+    emptyDesc.textContent = `[${msg.stage}] ${msg.message}`;
+    statusLeft.textContent = msg.message;
+  }
+
+  function renderControlBanner() {
+    const banner = document.getElementById("control-banner");
+    const text = document.getElementById("control-text");
+    const actions = document.getElementById("control-actions");
+    const tab = activeTab();
+    actions.replaceChildren();
+    if (!tab || tab.control_mode === "idle") {
+      banner.className = "banner";
+      return;
+    }
+    if (tab.control_mode === "handoff") {
+      const ho = state.handoffs.find(h => h.tab_id === tab.id);
+      banner.className = "banner open handoff";
+      text.textContent = ho ? `Acao humana necessaria (${ho.origin}): ${ho.reason}` : "Aguardando acao do usuario (login/2FA/CAPTCHA)...";
+      const cont = document.createElement("button");
+      cont.className = "btn primary";
+      cont.textContent = "Continuar agente";
+      cont.onclick = async () => {
+        if (ho) await api(`/api/browser/handoff/${ho.id}`, { method: "POST", body: JSON.stringify({ note: "Concluido pelo usuario" }) });
+        else wsSend({ type: "control", tab_id: tab.id, mode: "agent" });
+      };
+      actions.appendChild(cont);
+    } else if (tab.control_mode === "agent") {
+      banner.className = "banner open agent";
+      text.textContent = "Agente operando esta aba em tempo real";
+      const pause = document.createElement("button");
+      pause.className = "btn";
+      pause.textContent = "Pausar";
+      pause.onclick = () => wsSend({ type: "control", tab_id: tab.id, mode: "paused" });
+      const take = document.createElement("button");
+      take.className = "btn primary";
+      take.textContent = "Assumir controle";
+      take.onclick = () => wsSend({ type: "control", tab_id: tab.id, mode: "idle" });
+      actions.append(pause, take);
+    } else if (tab.control_mode === "paused") {
+      banner.className = "banner open paused";
+      text.textContent = "Automacao pausada pelo usuario";
+      const res = document.createElement("button");
+      res.className = "btn primary";
+      res.textContent = "Retomar agente";
+      res.onclick = () => wsSend({ type: "control", tab_id: tab.id, mode: "agent" });
+      const idle = document.createElement("button");
+      idle.className = "btn";
+      idle.textContent = "Liberar";
+      idle.onclick = () => wsSend({ type: "control", tab_id: tab.id, mode: "idle" });
+      actions.append(res, idle);
+    }
+  }
+
+  function renderBookmarksBar() {
+    bookmarksBar.replaceChildren();
+    for (const p of state.ports) {
+      const chip = document.createElement("button");
+      chip.className = "chip port";
+      chip.innerHTML = `<span class="dot"></span>${p.label}`;
+      chip.onclick = () => openUrl(p.url);
+      bookmarksBar.appendChild(chip);
+    }
+    for (const bm of state.bookmarks) {
+      const chip = document.createElement("button");
+      chip.className = "chip";
+      chip.textContent = bm.title;
+      chip.title = bm.url;
+      chip.onclick = () => openUrl(bm.url);
+      bookmarksBar.appendChild(chip);
+    }
+    if (!state.ports.length && !state.bookmarks.length) {
+      const hint = document.createElement("span");
+      hint.style.cssText = "font-size:10.5px;color:var(--text-faint);";
+      hint.textContent = "Favoritos e servidores locais ativos aparecerao aqui";
+      bookmarksBar.appendChild(hint);
+    }
+  }
+
+  function renderProfilesMenu() {
+    const list = document.getElementById("profiles-list");
+    list.replaceChildren();
+    for (const p of state.profiles.filter(x => !x.incognito)) {
+      const row = document.createElement("button");
+      row.className = "menu-row";
+      row.textContent = (p.id === state.activeProfile ? "* " : "") + p.name;
+      row.onclick = () => {
+        state.activeProfile = p.id;
+        document.getElementById("profiles-menu").classList.remove("open");
+        openUrl("about:blank");
+      };
+      list.appendChild(row);
+    }
+  }
+
+  function renderStatusRight() {
+    const tab = activeTab();
+    const parts = [];
+    if (tab) parts.push(`${tab.width}x${tab.height}`);
+    if (state.fpsCurrent > 0) parts.push(`${state.fpsCurrent} FPS`);
+    if (state.status?.metrics?.startup_ms) parts.push(`boot ${state.status.metrics.startup_ms}ms`);
+    statusRight.textContent = parts.join(" · ");
+  }
+
+  function openUrl(url) {
+    const rect = stageWrap.getBoundingClientRect();
+    const w = Math.max(360, Math.round(rect.width || 1280));
+    const h = Math.max(240, Math.round(rect.height || 800));
+    if (state.activeTabId) {
+      wsSend({ type: "navigate", tab_id: state.activeTabId, url });
+    } else {
+      wsSend({ type: "open", url, profile: state.activeProfile, width: w, height: h });
+    }
+  }
+
+  async function refreshBookmarksAndPorts() {
+    try {
+      const [bm, pt] = await Promise.all([api("/api/browser/bookmarks"), api("/api/browser/ports")]);
+      state.bookmarks = bm.bookmarks || [];
+      state.ports = pt.ports || [];
+      renderBookmarksBar();
+      renderEmptyOrStage();
+    } catch {}
+  }
+
+  // Toolbar Actions
+  document.getElementById("btn-new-tab").onclick = () => {
+    const r = stageWrap.getBoundingClientRect();
+    wsSend({ type: "open", url: "about:blank", profile: state.activeProfile, width: Math.round(r.width || 1280), height: Math.round(r.height || 800) });
+  };
+  startTabBtn.onclick = () => document.getElementById("btn-new-tab").click();
+  document.getElementById("btn-incognito").onclick = () => {
+    const r = stageWrap.getBoundingClientRect();
+    wsSend({ type: "incognito", url: "about:blank", width: Math.round(r.width || 1280), height: Math.round(r.height || 800) });
+  };
+  startIncBtn.onclick = () => document.getElementById("btn-incognito").click();
+  document.getElementById("btn-menu-incognito").onclick = () => {
+    document.getElementById("profiles-menu").classList.remove("open");
+    document.getElementById("btn-incognito").click();
+  };
+  installBtn.onclick = async () => {
+    installBtn.disabled = true;
+    try {
+      await api("/api/browser/install", { method: "POST", body: JSON.stringify({}) });
+      const st = await api("/api/browser/status");
+      state.status = st;
+      renderAll();
+    } catch (e) {
+      emptyDesc.textContent = `Falha na instalacao: ${e.message}`;
+    } finally {
+      installBtn.disabled = false;
+    }
+  };
+
+  document.getElementById("btn-back").onclick = () => state.activeTabId && wsSend({ type: "back", tab_id: state.activeTabId });
+  document.getElementById("btn-forward").onclick = () => state.activeTabId && wsSend({ type: "forward", tab_id: state.activeTabId });
+  document.getElementById("btn-reload").onclick = () => {
+    const t = activeTab();
+    if (!t) return;
+    wsSend({ type: t.loading ? "stop" : "reload", tab_id: t.id });
+  };
+
+  addrInput.onkeydown = (e) => {
+    if (e.key === "Enter") {
+      addrDrop.classList.remove("open");
+      openUrl(addrInput.value);
+      canvas.focus();
+    } else if (e.key === "Escape") {
+      addrDrop.classList.remove("open");
+    }
+  };
+  addrInput.oninput = async () => {
+    const q = addrInput.value.trim();
+    if (!q) { addrDrop.classList.remove("open"); return; }
+    try {
+      const data = await api(`/api/browser/history?q=${encodeURIComponent(q)}&limit=6`);
+      const items = data.history || [];
+      if (!items.length) { addrDrop.classList.remove("open"); return; }
+      addrDrop.replaceChildren();
+      for (const h of items) {
+        const b = document.createElement("button");
+        b.className = "addr-item";
+        b.innerHTML = `<span class="addr-item-title"></span><span class="addr-item-url"></span>`;
+        b.children[0].textContent = h.title || h.url;
+        b.children[1].textContent = h.url;
+        b.onclick = () => { addrDrop.classList.remove("open"); openUrl(h.url); };
+        addrDrop.appendChild(b);
+      }
+      addrDrop.classList.add("open");
+    } catch {}
+  };
+
+  document.getElementById("btn-star").onclick = async () => {
+    const t = activeTab();
+    if (!t || !t.url || t.url === "about:blank") return;
+    const existing = state.bookmarks.find(b => b.url === t.url);
+    if (existing) {
+      await api(`/api/browser/bookmarks?id=${encodeURIComponent(existing.id)}`, { method: "DELETE" });
+    } else {
+      await api("/api/browser/bookmarks", { method: "POST", body: JSON.stringify({ url: t.url, title: t.title || t.url }) });
+    }
+    await refreshBookmarksAndPorts();
+    renderToolbar();
+  };
+
+  // Profiles & Site Clear
+  document.getElementById("btn-profiles").onclick = (e) => {
+    e.stopPropagation();
+    document.getElementById("profiles-menu").classList.toggle("open");
+  };
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest("#profiles-menu") && !e.target.closest("#btn-profiles")) {
+      document.getElementById("profiles-menu").classList.remove("open");
+    }
+  });
+  document.getElementById("btn-create-profile").onclick = async () => {
+    const name = prompt("Nome do novo perfil isolado:");
+    if (!name || !name.trim()) return;
+    const res = await api("/api/browser/profiles", { method: "POST", body: JSON.stringify({ name: name.trim() }) });
+    if (res.profile) {
+      state.profiles.push(res.profile);
+      state.activeProfile = res.profile.id;
+      renderProfilesMenu();
+    }
+  };
+  document.getElementById("btn-clear-site").onclick = async () => {
+    if (!state.activeTabId) return;
+    await api(`/api/browser/tabs/${state.activeTabId}/clear-site`, { method: "POST" });
+    statusLeft.textContent = "Cookies e storage do site limpos.";
+    if (state.dtOpen) loadDevToolsData();
+  };
+
+  // Viewport presets
+  viewportSelect.onchange = () => {
+    if (!state.activeTabId) return;
+    const v = viewportSelect.value;
+    const r = stageWrap.getBoundingClientRect();
+    const cfg = v === "mobile"
+      ? { preset: "mobile", width: 390, height: 844, scale: 1, mobile: true }
+      : v === "tablet"
+      ? { preset: "tablet", width: 768, height: 1024, scale: 1, mobile: true }
+      : { preset: "desktop", width: Math.max(360, Math.round(r.width)), height: Math.max(240, Math.round(r.height)), scale: 1, mobile: false };
+    wsSend({ type: "viewport", tab_id: state.activeTabId, ...cfg });
+  };
+
+  // Zoom
+  const ZOOM_STEPS = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5];
+  function stepZoom(dir) {
+    const t = activeTab();
+    if (!t) return;
+    const cur = t.zoom || 1;
+    const next = dir > 0
+      ? (ZOOM_STEPS.find(z => z > cur + 0.01) || cur)
+      : ([...ZOOM_STEPS].reverse().find(z => z < cur - 0.01) || cur);
+    wsSend({ type: "zoom", tab_id: t.id, factor: next });
+  }
+  document.getElementById("btn-zoom-in").onclick = () => stepZoom(1);
+  document.getElementById("btn-zoom-out").onclick = () => stepZoom(-1);
+
+  // Find in Page
+  const findbar = document.getElementById("findbar");
+  const findInput = document.getElementById("find-input");
+  function triggerFind(forward) {
+    if (!state.activeTabId) return;
+    const q = findInput.value;
+    if (!q) { wsSend({ type: "stop_find", tab_id: state.activeTabId }); document.getElementById("find-count").textContent = ""; return; }
+    wsSend({ type: "find", tab_id: state.activeTabId, query: q, forward, match_case: false, find_next: q === state.lastFind });
+    state.lastFind = q;
+  }
+  document.getElementById("btn-find").onclick = () => { findbar.classList.toggle("open"); if (findbar.classList.contains("open")) findInput.focus(); };
+  findInput.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); triggerFind(!e.shiftKey); } else if (e.key === "Escape") document.getElementById("find-close").click(); };
+  document.getElementById("find-next").onclick = () => triggerFind(true);
+  document.getElementById("find-prev").onclick = () => triggerFind(false);
+  document.getElementById("find-close").onclick = () => {
+    findbar.classList.remove("open");
+    if (state.activeTabId) wsSend({ type: "stop_find", tab_id: state.activeTabId });
+    document.getElementById("find-count").textContent = "";
+    state.lastFind = "";
+  };
+
+  // Element Picker
+  function updatePickerUi() {
+    document.getElementById("btn-picker").classList.toggle("active", state.picking);
+    canvas.classList.toggle("picking", state.picking);
+  }
+  document.getElementById("btn-picker").onclick = () => {
+    if (!state.activeTabId) return;
+    state.picking = !state.picking;
+    updatePickerUi();
+    wsSend({ type: "inspect", tab_id: state.activeTabId, enabled: state.picking });
+  };
+  function showPickerCard(el) {
+    state.pickedElement = el;
+    document.getElementById("picker-meta").textContent = `<${el.tag}> ${el.ref_id} · ${el.selector}\n"${el.text || ""}"`;
+    document.getElementById("picker-comment").value = "";
+    document.getElementById("picker-card").classList.add("open");
+    document.getElementById("picker-comment").focus();
+  }
+  function closePickerCard() { document.getElementById("picker-card").classList.remove("open"); state.pickedElement = null; }
+  document.getElementById("picker-close").onclick = closePickerCard;
+  document.getElementById("picker-cancel").onclick = closePickerCard;
+  document.getElementById("picker-send").onclick = async () => {
+    if (!state.pickedElement) return;
+    const comment = document.getElementById("picker-comment").value.trim() || "Inspecionar este elemento.";
+    const res = await api("/api/browser/comment", {
+      method: "POST",
+      body: JSON.stringify({ session_id: ACTIVE_SESSION_ID || null, element: state.pickedElement, comment }),
+    });
+    if (!res.delivered && navigator.clipboard) {
+      await navigator.clipboard.writeText(res.formatted).catch(() => {});
+      statusLeft.textContent = "Contexto do elemento copiado para a area de transferencia.";
+    } else {
+      statusLeft.textContent = "Comentario do elemento enviado para o chat do agente.";
+    }
+    closePickerCard();
+  };
+
+  // Native Prompts (Permission / Dialog / Auth)
+  function showPrompt(kind, prompt) {
+    const card = document.getElementById("prompt-card");
+    const title = document.getElementById("prompt-title");
+    const msg = document.getElementById("prompt-msg");
+    const fields = document.getElementById("prompt-fields");
+    const actions = document.getElementById("prompt-actions");
+    fields.replaceChildren();
+    actions.replaceChildren();
+    const close = () => card.classList.remove("open");
+
+    if (kind === "permission") {
+      title.textContent = "Permissao solicitada";
+      msg.textContent = `${prompt.origin} solicita acesso a: ${prompt.permission}`;
+      const deny = document.createElement("button"); deny.className = "btn"; deny.textContent = "Bloquear";
+      deny.onclick = async () => { await api(`/api/browser/permission/${prompt.id}`, { method: "POST", body: JSON.stringify({ allow: false, persist: false }) }); close(); };
+      const allow = document.createElement("button"); allow.className = "btn primary"; allow.textContent = "Permitir";
+      allow.onclick = async () => { await api(`/api/browser/permission/${prompt.id}`, { method: "POST", body: JSON.stringify({ allow: true, persist: true }) }); close(); };
+      actions.append(deny, allow);
+    } else if (kind === "dialog") {
+      title.textContent = `Dialogo (${prompt.kind})`;
+      msg.textContent = prompt.message;
+      let inp = null;
+      if (prompt.kind === "prompt") {
+        inp = document.createElement("input"); inp.className = "overlay-input"; inp.value = prompt.default_prompt || "";
+        fields.appendChild(inp);
+      }
+      const cancel = document.createElement("button"); cancel.className = "btn"; cancel.textContent = "Cancelar";
+      cancel.onclick = async () => { await api(`/api/browser/dialog/${prompt.id}`, { method: "POST", body: JSON.stringify({ accept: false, text: "" }) }); close(); };
+      const ok = document.createElement("button"); ok.className = "btn primary"; ok.textContent = "OK";
+      ok.onclick = async () => { await api(`/api/browser/dialog/${prompt.id}`, { method: "POST", body: JSON.stringify({ accept: true, text: inp ? inp.value : "" }) }); close(); };
+      actions.append(cancel, ok);
+    } else if (kind === "auth") {
+      title.textContent = "Autenticacao HTTP";
+      msg.textContent = `${prompt.host}${prompt.realm ? ` (${prompt.realm})` : ""}`;
+      const u = document.createElement("input"); u.className = "overlay-input"; u.placeholder = "Usuario";
+      const p = document.createElement("input"); p.className = "overlay-input"; p.type = "password"; p.placeholder = "Senha";
+      fields.append(u, p);
+      const cancel = document.createElement("button"); cancel.className = "btn"; cancel.textContent = "Cancelar";
+      cancel.onclick = async () => { await api(`/api/browser/auth/${prompt.id}`, { method: "POST", body: JSON.stringify({}) }); close(); };
+      const ok = document.createElement("button"); ok.className = "btn primary"; ok.textContent = "Entrar";
+      ok.onclick = async () => { await api(`/api/browser/auth/${prompt.id}`, { method: "POST", body: JSON.stringify({ username: u.value, password: p.value }) }); close(); };
+      actions.append(cancel, ok);
+    }
+    card.classList.add("open");
+  }
+
+  // DevTools Drawer
+  const dtEl = document.getElementById("devtools");
+  const dtBody = document.getElementById("dt-body");
+  const dtDetail = document.getElementById("dt-detail");
+  document.getElementById("btn-devtools").onclick = () => {
+    state.dtOpen = !state.dtOpen;
+    dtEl.classList.toggle("open", state.dtOpen);
+    document.getElementById("btn-devtools").classList.toggle("active", state.dtOpen);
+    if (state.dtOpen) loadDevToolsData();
+    syncResize();
+  };
+  document.getElementById("dt-close").onclick = () => document.getElementById("btn-devtools").click();
+  document.getElementById("dt-refresh").onclick = () => loadDevToolsData();
+  document.getElementById("dt-console-filter").onchange = () => loadDevToolsData();
+  document.getElementById("dt-clear").onclick = async () => {
+    if (!state.activeTabId) return;
+    if (state.dtTab === "console") await api(`/api/browser/tabs/${state.activeTabId}/console`, { method: "DELETE" });
+    else if (state.dtTab === "network") await api(`/api/browser/tabs/${state.activeTabId}/network`, { method: "DELETE" });
+    else if (state.dtTab === "storage") await api(`/api/browser/tabs/${state.activeTabId}/clear-site`, { method: "POST" });
+    dtDetail.style.display = "none";
+    loadDevToolsData();
+  };
+  document.querySelectorAll(".dt-tab").forEach(btn => {
+    btn.onclick = () => {
+      state.dtTab = btn.dataset.dt;
+      document.querySelectorAll(".dt-tab").forEach(b => b.classList.toggle("active", b === btn));
+      dtDetail.style.display = "none";
+      loadDevToolsData();
+    };
+  });
+
+  async function loadDevToolsData() {
+    if (!state.activeTabId) { dtBody.textContent = "Nenhuma aba aberta."; return; }
+    dtBody.replaceChildren();
+    try {
+      if (state.dtTab === "console") {
+        const lvl = document.getElementById("dt-console-filter").value;
+        const data = await api(`/api/browser/tabs/${state.activeTabId}/console?level=${encodeURIComponent(lvl)}`);
+        for (const e of (data.entries || [])) {
+          const row = document.createElement("div");
+          row.className = "dt-row " + (e.level === "error" ? "error" : e.level === "warning" ? "warning" : "");
+          row.innerHTML = `<span class="dt-badge"></span><span style="flex:1;word-break:break-word;"></span>`;
+          row.children[0].textContent = e.level;
+          row.children[1].textContent = e.text + (e.source_url ? ` (${e.source_url}:${e.line || 0})` : "");
+          dtBody.appendChild(row);
+        }
+      } else if (state.dtTab === "network") {
+        const data = await api(`/api/browser/tabs/${state.activeTabId}/network`);
+        for (const r of (data.requests || [])) {
+          const row = document.createElement("div");
+          row.className = "dt-row" + (r.state === "failed" || (r.status_code && r.status_code >= 400) ? " error" : "");
+          row.style.cursor = "pointer";
+          row.innerHTML = `<span class="dt-badge"></span><span class="dt-badge"></span><span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span><span style="color:var(--text-faint);"></span>`;
+          row.children[0].textContent = r.method;
+          row.children[1].textContent = r.status_code || r.state;
+          row.children[2].textContent = r.url;
+          row.children[3].textContent = r.duration_ms != null ? `${Math.round(r.duration_ms)}ms` : "";
+          row.onclick = async () => {
+            dtDetail.style.display = "block";
+            dtDetail.textContent = "Carregando corpo da resposta...";
+            try {
+              const body = await api(`/api/browser/tabs/${state.activeTabId}/network/${encodeURIComponent(r.id)}`);
+              dtDetail.textContent = `Request Headers:\n${JSON.stringify(r.request_headers, null, 2)}\n\nResponse Headers:\n${JSON.stringify(r.response_headers, null, 2)}\n\nBody:\n${(body.body || "").slice(0, 4000)}`;
+            } catch (err) {
+              dtDetail.textContent = `Headers:\n${JSON.stringify(r.response_headers, null, 2)}\n\nBody indisponivel: ${err.message}`;
+            }
+          };
+          dtBody.appendChild(row);
+        }
+      } else if (state.dtTab === "storage") {
+        const [ck, st] = await Promise.all([
+          api(`/api/browser/tabs/${state.activeTabId}/cookies`).catch(() => ({ cookies: [] })),
+          api(`/api/browser/tabs/${state.activeTabId}/storage`).catch(() => ({})),
+        ]);
+        const pre = document.createElement("pre");
+        pre.style.padding = "8px";
+        pre.textContent = `Cookies (${(ck.cookies || []).length}):\n${JSON.stringify(ck.cookies || [], null, 2)}\n\nStorage:\n${JSON.stringify(st, null, 2)}`;
+        dtBody.appendChild(pre);
+      }
+    } catch (err) {
+      dtBody.textContent = `Erro ao carregar DevTools: ${err.message}`;
+    }
+  }
+
+  // Canvas Input & Resize
+  const mods = (e) => (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0);
+  function canvasPoint(e) {
+    const r = canvas.getBoundingClientRect();
+    const tab = activeTab();
+    const scaleX = tab && r.width ? (tab.width / r.width) : 1;
+    const scaleY = tab && r.height ? (tab.height / r.height) : 1;
+    return {
+      x: Math.max(0, (e.clientX - r.left) * scaleX),
+      y: Math.max(0, (e.clientY - r.top) * scaleY),
+    };
+  }
+
+  // Coalesce high-frequency pointermove and wheel events to 1 send per rAF (~60Hz)
+  let pendingMove = null;
+  let pendingWheel = null;
+  let inputRaf = 0;
+  function flushCoalescedInput() {
+    inputRaf = 0;
+    if (pendingMove) {
+      wsSend(pendingMove);
+      pendingMove = null;
+    }
+    if (pendingWheel) {
+      wsSend(pendingWheel);
+      pendingWheel = null;
+    }
+  }
+  function scheduleInputFlush() {
+    if (!inputRaf) inputRaf = requestAnimationFrame(flushCoalescedInput);
+  }
+
+  canvas.onpointermove = (e) => {
+    if (!state.activeTabId) return;
+    pendingMove = { type: "mouse_move", tab_id: state.activeTabId, ...canvasPoint(e), mods: mods(e), leave: false };
+    scheduleInputFlush();
+  };
+  canvas.onpointerleave = (e) => {
+    if (!state.activeTabId) return;
+    pendingMove = null;
+    wsSend({ type: "mouse_move", tab_id: state.activeTabId, ...canvasPoint(e), mods: mods(e), leave: true });
+  };
+  canvas.onpointerdown = (e) => {
+    if (!state.activeTabId) return;
+    e.preventDefault();
+    canvas.focus();
+    const pt = canvasPoint(e);
+    if (state.picking) {
+      wsSend({ type: "pick_at", tab_id: state.activeTabId, x: pt.x, y: pt.y });
+      return;
+    }
+    canvas.setPointerCapture(e.pointerId);
+    const btn = e.button === 2 ? "secondary" : e.button === 1 ? "middle" : "primary";
+    const ev = { tab_id: state.activeTabId, ...pt, button: btn, clicks: e.detail || 1, mods: mods(e) };
+    state.heldButtons.set(btn, ev);
+    wsSend({ type: "mouse_button", ...ev, up: false });
+  };
+  canvas.onpointerup = (e) => {
+    if (!state.activeTabId || state.picking) return;
+    const btn = e.button === 2 ? "secondary" : e.button === 1 ? "middle" : "primary";
+    state.heldButtons.delete(btn);
+    wsSend({ type: "mouse_button", tab_id: state.activeTabId, ...canvasPoint(e), button: btn, clicks: e.detail || 1, mods: mods(e), up: true });
+  };
+  canvas.oncontextmenu = (e) => e.preventDefault();
+  canvas.onwheel = (e) => {
+    if (!state.activeTabId) return;
+    e.preventDefault();
+    const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? stageWrap.clientHeight : 1;
+    const pt = canvasPoint(e);
+    if (pendingWheel && pendingWheel.tab_id === state.activeTabId) {
+      pendingWheel.x = pt.x;
+      pendingWheel.y = pt.y;
+      pendingWheel.dx += e.deltaX * unit;
+      pendingWheel.dy += e.deltaY * unit;
+      pendingWheel.mods = mods(e);
+    } else {
+      pendingWheel = { type: "wheel", tab_id: state.activeTabId, ...pt, dx: e.deltaX * unit, dy: e.deltaY * unit, mods: mods(e) };
+    }
+    scheduleInputFlush();
+  };
+  canvas.addEventListener("compositionstart", () => { state.composing = true; });
+  canvas.addEventListener("compositionupdate", (e) => {
+    if (state.activeTabId) wsSend({ type: "ime", tab_id: state.activeTabId, commit: null, preedit: e.data || "" });
+  });
+  canvas.addEventListener("compositionend", (e) => {
+    state.composing = false;
+    if (state.activeTabId) wsSend({ type: "ime", tab_id: state.activeTabId, commit: e.data || "", preedit: null });
+  });
+  for (const kind of ["keydown", "keyup"]) {
+    canvas.addEventListener(kind, (e) => {
+      if (!state.activeTabId || state.composing || e.isComposing) return;
+      if (kind === "keydown" && (e.ctrlKey || e.metaKey)) {
+        if (e.key.toLowerCase() === "l") { e.preventDefault(); addrInput.focus(); addrInput.select(); return; }
+        if (e.key.toLowerCase() === "f") { e.preventDefault(); document.getElementById("btn-find").click(); return; }
+        if (e.key.toLowerCase() === "t") { e.preventDefault(); document.getElementById("btn-new-tab").click(); return; }
+        if (e.key.toLowerCase() === "w") { e.preventDefault(); wsSend({ type: "close", tab_id: state.activeTabId }); return; }
+        if (e.key.toLowerCase() === "r") { e.preventDefault(); wsSend({ type: "reload", tab_id: state.activeTabId }); return; }
+      }
+      e.preventDefault();
+      const text = [...e.key].length === 1 ? e.key : null;
+      wsSend({ type: "key", tab_id: state.activeTabId, down: kind === "keydown", text, named: text ? null : e.key, mods: mods(e) });
+    });
+  }
+
+  let resizeTimer = 0;
+  let lastResizeW = 0, lastResizeH = 0;
+  function syncResize() {
+    const t = activeTab();
+    if (!t || (t.viewport_preset && t.viewport_preset !== "desktop")) return;
+    const r = stageWrap.getBoundingClientRect();
+    const w = Math.max(320, Math.round(r.width));
+    const h = Math.max(240, Math.round(r.height));
+    if (w === lastResizeW && h === lastResizeH) return;
+    lastResizeW = w;
+    lastResizeH = h;
+    wsSend({ type: "resize", tab_id: t.id, width: w, height: h, scale: 1 });
+  }
+  new ResizeObserver(() => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(syncResize, 70);
+  }).observe(stageWrap);
+
+  function getSettingsLang() {
+    try { const m = (document.cookie || "").match(/(?:^|;\s*)oc_locale=([^;]+)/); if (m) return decodeURIComponent(m[1]).toLowerCase(); } catch (_) {}
+    try { const r = localStorage.getItem("opencode.global.dat:language"); if (r) { const p = JSON.parse(r); if (p && p.locale) return String(p.locale).toLowerCase(); } } catch (_) {}
+    try { const pl = window.parent && window.parent.document && window.parent.document.documentElement.lang; if (pl) return pl.toLowerCase(); } catch (_) {}
+    return (document.documentElement.lang || navigator.language || "en").toLowerCase();
+  }
+  const BROWSER_I18N = {
+    en: {
+      pageTitle: "Browser — OnethyCode",
+      newTab: "New tab (Ctrl+T)",
+      incognito: "New private tab",
+      profiles: "Browser profiles",
+      back: "Back (Alt+Left)",
+      forward: "Forward (Alt+Right)",
+      reload: "Reload (Ctrl+R)",
+      sec: "Connection security",
+      addrPh: "Enter a URL or search...",
+      star: "Bookmark page",
+      vp: "Responsive viewport",
+      picker: "Select element to comment in chat",
+      find: "Find in page (Ctrl+F)",
+      devtools: "DevTools (Console, Network, Storage)",
+      zoomOut: "Zoom out",
+      zoomIn: "Zoom in",
+      profilesHead: "OnethyCode Profiles",
+      createProfile: "+ Create new profile",
+      openIncogMenu: "Open private tab",
+      clearSite: "Clear site data",
+      findPh: "Find in page...",
+      findPrev: "Previous",
+      findNext: "Next",
+      findClose: "Close find",
+      emptyTitle: "OnethyCode Native Browser",
+      emptyDesc: "Isolated CEF engine with on-demand startup (zero memory until you open a tab). You and agents operate in the same session.",
+      startTab: "Open New Tab",
+      startIncog: "Open Private Tab",
+      installEngine: "Install Browser Engine",
+      pickerTitle: "Comment element for the agent",
+      pickerPh: "Describe the adjustment or issue on this element...",
+      cancel: "Cancel",
+      sendChat: "Send to chat",
+      all: "All",
+      refresh: "Refresh",
+      clear: "Clear",
+      connecting: "OnethyCode Browser Engine — Connecting...",
+    },
+    pt: {
+      pageTitle: "Navegador — OnethyCode",
+      newTab: "Nova aba (Ctrl+T)",
+      incognito: "Nova aba anônima",
+      profiles: "Perfis do navegador",
+      back: "Voltar (Alt+Left)",
+      forward: "Avançar (Alt+Right)",
+      reload: "Recarregar (Ctrl+R)",
+      sec: "Segurança da conexão",
+      addrPh: "Digite uma URL ou pesquise...",
+      star: "Favoritar página",
+      vp: "Viewport responsivo",
+      picker: "Selecionar elemento para comentar no chat",
+      find: "Buscar na página (Ctrl+F)",
+      devtools: "DevTools (Console, Network, Storage)",
+      zoomOut: "Reduzir zoom",
+      zoomIn: "Aumentar zoom",
+      profilesHead: "Perfis OnethyCode",
+      createProfile: "+ Criar novo perfil",
+      openIncogMenu: "Abrir aba anônima",
+      clearSite: "Limpar dados deste site",
+      findPh: "Buscar na página...",
+      findPrev: "Anterior",
+      findNext: "Próximo",
+      findClose: "Fechar busca",
+      emptyTitle: "Navegador Nativo OnethyCode",
+      emptyDesc: "Motor CEF isolado com inicialização sob demanda (zero uso de memória até você abrir uma aba). Usuário e agentes operam na mesma sessão.",
+      startTab: "Abrir Nova Aba",
+      startIncog: "Abrir Aba Anônima",
+      installEngine: "Instalar Motor do Navegador",
+      pickerTitle: "Comentar elemento para o agente",
+      pickerPh: "Descreva o ajuste ou problema neste elemento...",
+      cancel: "Cancelar",
+      sendChat: "Enviar para o chat",
+      all: "Todos",
+      refresh: "Atualizar",
+      clear: "Limpar",
+      connecting: "OnethyCode Browser Engine — Conectando...",
+    },
+    es: {
+      pageTitle: "Navegador — OnethyCode",
+      newTab: "Nueva pestaña (Ctrl+T)",
+      incognito: "Nueva pestaña privada",
+      profiles: "Perfiles del navegador",
+      back: "Atrás (Alt+Left)",
+      forward: "Adelante (Alt+Right)",
+      reload: "Recargar (Ctrl+R)",
+      sec: "Seguridad de conexión",
+      addrPh: "Escribe una URL o busca...",
+      star: "Añadir a marcadores",
+      vp: "Viewport adaptable",
+      picker: "Seleccionar elemento para comentar en el chat",
+      find: "Buscar en la página (Ctrl+F)",
+      devtools: "DevTools (Console, Network, Storage)",
+      zoomOut: "Reducir zoom",
+      zoomIn: "Aumentar zoom",
+      profilesHead: "Perfiles OnethyCode",
+      createProfile: "+ Crear nuevo perfil",
+      openIncogMenu: "Abrir pestaña privada",
+      clearSite: "Limpiar datos de este sitio",
+      findPh: "Buscar en la página...",
+      findPrev: "Anterior",
+      findNext: "Siguiente",
+      findClose: "Cerrar búsqueda",
+      emptyTitle: "Navegador Nativo OnethyCode",
+      emptyDesc: "Motor CEF aislado con inicio bajo demanda (cero memoria hasta abrir una pestaña). Usuario y agentes operan en la misma sesión.",
+      startTab: "Abrir Nueva Pestaña",
+      startIncog: "Abrir Pestaña Privada",
+      installEngine: "Instalar Motor del Navegador",
+      pickerTitle: "Comentar elemento para el agente",
+      pickerPh: "Describe el ajuste o problema en este elemento...",
+      cancel: "Cancelar",
+      sendChat: "Enviar al chat",
+      all: "Todos",
+      refresh: "Actualizar",
+      clear: "Limpiar",
+      connecting: "OnethyCode Browser Engine — Conectando...",
+    },
+    fr: {
+      pageTitle: "Navigateur — OnethyCode",
+      newTab: "Nouvel onglet (Ctrl+T)",
+      incognito: "Nouvel onglet privé",
+      profiles: "Profils du navigateur",
+      back: "Précédent (Alt+Left)",
+      forward: "Suivant (Alt+Right)",
+      reload: "Actualiser (Ctrl+R)",
+      sec: "Sécurité de la connexion",
+      addrPh: "Entrez une URL ou recherchez...",
+      star: "Ajouter aux favoris",
+      vp: "Viewport adaptatif",
+      picker: "Sélectionner un élément à commenter",
+      find: "Rechercher dans la page (Ctrl+F)",
+      devtools: "DevTools (Console, Network, Storage)",
+      zoomOut: "Zoom arrière",
+      zoomIn: "Zoom avant",
+      profilesHead: "Profils OnethyCode",
+      createProfile: "+ Créer un profil",
+      openIncogMenu: "Ouvrir un onglet privé",
+      clearSite: "Effacer les données du site",
+      findPh: "Rechercher dans la page...",
+      findPrev: "Précédent",
+      findNext: "Suivant",
+      findClose: "Fermer",
+      emptyTitle: "Navigateur Natif OnethyCode",
+      emptyDesc: "Moteur CEF isolé à démarrage à la demande. Vous et les agents travaillez dans la même session.",
+      startTab: "Ouvrir un onglet",
+      startIncog: "Ouvrir onglet privé",
+      installEngine: "Installer le moteur",
+      pickerTitle: "Commenter l'élément pour l'agent",
+      pickerPh: "Décrivez l'ajustement ou le problème...",
+      cancel: "Annuler",
+      sendChat: "Envoyer au chat",
+      all: "Tous",
+      refresh: "Actualiser",
+      clear: "Effacer",
+      connecting: "OnethyCode Browser Engine — Connexion...",
+    },
+    de: {
+      pageTitle: "Browser — OnethyCode",
+      newTab: "Neuer Tab (Ctrl+T)",
+      incognito: "Neuer privater Tab",
+      profiles: "Browser-Profile",
+      back: "Zurück (Alt+Left)",
+      forward: "Vorwärts (Alt+Right)",
+      reload: "Neu laden (Ctrl+R)",
+      sec: "Verbindungssicherheit",
+      addrPh: "URL eingeben oder suchen...",
+      star: "Lesezeichen setzen",
+      vp: "Responsiver Viewport",
+      picker: "Element für Chat-Kommentar wählen",
+      find: "Auf Seite suchen (Ctrl+F)",
+      devtools: "DevTools (Console, Network, Storage)",
+      zoomOut: "Verkleinern",
+      zoomIn: "Vergrößern",
+      profilesHead: "OnethyCode Profile",
+      createProfile: "+ Neues Profil erstellen",
+      openIncogMenu: "Privaten Tab öffnen",
+      clearSite: "Website-Daten löschen",
+      findPh: "Auf Seite suchen...",
+      findPrev: "Zurück",
+      findNext: "Weiter",
+      findClose: "Suche schließen",
+      emptyTitle: "OnethyCode Nativer Browser",
+      emptyDesc: "Isolierte CEF-Engine mit On-Demand-Start. Benutzer und Agenten arbeiten in derselben Sitzung.",
+      startTab: "Neuen Tab öffnen",
+      startIncog: "Privaten Tab öffnen",
+      installEngine: "Browser-Engine installieren",
+      pickerTitle: "Element für Agent kommentieren",
+      pickerPh: "Beschreibe die Anpassung oder das Problem...",
+      cancel: "Abbrechen",
+      sendChat: "An Chat senden",
+      all: "Alle",
+      refresh: "Aktualisieren",
+      clear: "Leeren",
+      connecting: "OnethyCode Browser Engine — Verbinde...",
+    },
+  };
+  let lastBrowserLang = "";
+  function applyBrowserLocale() {
+    const l = getSettingsLang();
+    if (l === lastBrowserLang) return;
+    lastBrowserLang = l;
+    const d = (l === "br" || l.startsWith("pt")) ? BROWSER_I18N.pt
+      : l.startsWith("es") ? BROWSER_I18N.es
+      : l.startsWith("fr") ? BROWSER_I18N.fr
+      : l.startsWith("de") ? BROWSER_I18N.de
+      : BROWSER_I18N.en;
+    document.documentElement.lang = l;
+    document.title = d.pageTitle;
+    const setTitle = (id, v) => { const el = document.getElementById(id); if (el) el.title = v; };
+    const setText = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+    const setPh = (id, v) => { const el = document.getElementById(id); if (el) el.placeholder = v; };
+    setTitle("btn-new-tab", d.newTab);
+    setTitle("btn-incognito", d.incognito);
+    setTitle("btn-profiles", d.profiles);
+    setTitle("btn-back", d.back);
+    setTitle("btn-forward", d.forward);
+    setTitle("btn-reload", d.reload);
+    setTitle("addr-sec", d.sec);
+    setPh("addr-input", d.addrPh);
+    setTitle("btn-star", d.star);
+    setTitle("viewport-select", d.vp);
+    setTitle("btn-picker", d.picker);
+    setTitle("btn-find", d.find);
+    setTitle("btn-devtools", d.devtools);
+    setTitle("btn-zoom-out", d.zoomOut);
+    setTitle("btn-zoom-in", d.zoomIn);
+    const mh = document.querySelector("#profiles-menu .menu-head");
+    if (mh) mh.textContent = d.profilesHead;
+    setText("btn-create-profile", d.createProfile);
+    setText("btn-menu-incognito", d.openIncogMenu);
+    setText("btn-clear-site", d.clearSite);
+    setPh("find-input", d.findPh);
+    setText("find-prev", d.findPrev);
+    setText("find-next", d.findNext);
+    setTitle("find-close", d.findClose);
+    if (!state.activeTabId) {
+      setText("empty-title", d.emptyTitle);
+      setText("empty-desc", d.emptyDesc);
+    }
+    setText("btn-start-tab", d.startTab);
+    setText("btn-start-incognito", d.startIncog);
+    setText("btn-install-engine", d.installEngine);
+    setText("picker-title", d.pickerTitle);
+    setPh("picker-comment", d.pickerPh);
+    setText("picker-cancel", d.cancel);
+    setText("picker-send", d.sendChat);
+    const optAll = document.querySelector("#dt-console-filter option[value='all']");
+    if (optAll) optAll.textContent = d.all;
+    setText("dt-refresh", d.refresh);
+    setText("dt-clear", d.clear);
+  }
+  applyBrowserLocale();
+  setInterval(applyBrowserLocale, 1500);
+
+  connectWs();
+})();
+</script>
+</body>
+</html>

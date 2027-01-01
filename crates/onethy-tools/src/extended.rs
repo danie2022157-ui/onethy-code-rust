@@ -1503,6 +1503,7 @@ mod tests {
             session_id: None,
             active_model: None,
             bridge: None,
+            browser: None,
         };
         let registry = crate::ToolRegistry::new();
 

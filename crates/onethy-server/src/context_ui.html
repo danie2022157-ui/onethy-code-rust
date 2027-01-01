@@ -477,6 +477,44 @@
   const btnRaw = document.getElementById("btn-raw");
   const btnDl = document.getElementById("btn-dl");
 
+  function getLang() {
+    try { const m = (document.cookie || "").match(/(?:^|;\s*)oc_locale=([^;]+)/); if (m) return decodeURIComponent(m[1]).toLowerCase(); } catch (_) {}
+    try { const r = localStorage.getItem("opencode.global.dat:language"); if (r) { const p = JSON.parse(r); if (p && p.locale) return String(p.locale).toLowerCase(); } } catch (_) {}
+    try { const pl = window.parent && window.parent.document && window.parent.document.documentElement.lang; if (pl) return pl.toLowerCase(); } catch (_) {}
+    return (document.documentElement.lang || navigator.language || "en").toLowerCase();
+  }
+  const I18N = {
+    en: { title: "Context", raw: "Raw", dlTitle: "Download context JSON", loading: "Loading context…", cacheHit: "Cache hit ", noTokens: "No conversation tokens recorded in this session yet.", noHistory: "No message history yet.", peak: "peak · ", openSess: "Open a chat session to inspect context.", copyJson: "Copy JSON", copied: "Copied", used: "Context used", overTime: "Added over time", added: "Added", total: "Total", cache: "Cache", session: "Session", cfgRules: "Configuration & rules", cats: { files: "Files", shell: "Shell", checkpoint: "Checkpoint", reasoning: "Reasoning", messages: "Messages", warnings: "Warnings" }, cfg: { toolsCatalog: "Tools catalog", system: "System", skills: "Skills", mcpInstructions: "MCP instructions" } },
+    pt: { title: "Contexto", raw: "Bruto", dlTitle: "Baixar JSON do contexto", loading: "Carregando contexto…", cacheHit: "Acerto de cache ", noTokens: "Nenhum token de conversa registrado ainda nesta sessão.", noHistory: "Sem histórico de mensagens ainda.", peak: "pico · ", openSess: "Abra uma sessão no chat para visualizar o contexto.", copyJson: "Copiar JSON", copied: "Copiado", used: "Contexto usado", overTime: "Adicionados ao longo do tempo", added: "Adic.", total: "Total", cache: "Cache", session: "Sessão", cfgRules: "Configuração e regras", cats: { files: "Arquivos", shell: "Shell", checkpoint: "Checkpoint", reasoning: "Raciocínio", messages: "Mensagens", warnings: "Avisos" }, cfg: { toolsCatalog: "Catálogo de ferramentas", system: "Sistema", skills: "Skills", mcpInstructions: "Instruções MCP" } },
+    es: { title: "Contexto", raw: "Bruto", dlTitle: "Descargar JSON del contexto", loading: "Cargando contexto…", cacheHit: "Acierto de caché ", noTokens: "Aún no hay tokens registrados en esta sesión.", noHistory: "Sin historial de mensajes aún.", peak: "pico · ", openSess: "Abre una sesión de chat para ver el contexto.", copyJson: "Copiar JSON", copied: "Copiado", used: "Contexto usado", overTime: "Añadidos a lo largo del tiempo", added: "Añad.", total: "Total", cache: "Caché", session: "Sesión", cfgRules: "Configuración y reglas", cats: { files: "Archivos", shell: "Shell", checkpoint: "Checkpoint", reasoning: "Razonamiento", messages: "Mensajes", warnings: "Avisos" }, cfg: { toolsCatalog: "Catálogo de herramientas", system: "Sistema", skills: "Skills", mcpInstructions: "Instrucciones MCP" } },
+    fr: { title: "Contexte", raw: "Brut", dlTitle: "Télécharger le JSON du contexte", loading: "Chargement du contexte…", cacheHit: "Succès cache ", noTokens: "Aucun jeton enregistré dans cette session.", noHistory: "Aucun historique pour le moment.", peak: "pic · ", openSess: "Ouvrez une session de chat pour voir le contexte.", copyJson: "Copier JSON", copied: "Copié", used: "Contexte utilisé", overTime: "Ajoutés au fil du temps", added: "Ajout.", total: "Total", cache: "Cache", session: "Session", cfgRules: "Configuration et règles", cats: { files: "Fichiers", shell: "Shell", checkpoint: "Checkpoint", reasoning: "Réflexion", messages: "Messages", warnings: "Avertissements" }, cfg: { toolsCatalog: "Catalogue d'outils", system: "Système", skills: "Skills", mcpInstructions: "Instructions MCP" } },
+    de: { title: "Kontext", raw: "Rohdaten", dlTitle: "Kontext-JSON herunterladen", loading: "Kontext wird geladen…", cacheHit: "Cache-Treffer ", noTokens: "Noch keine Konversations-Tokens erfasst.", noHistory: "Noch kein Nachrichtenverlauf.", peak: "Spitze · ", openSess: "Öffne eine Chat-Sitzung, um den Kontext zu sehen.", copyJson: "JSON kopieren", copied: "Kopiert", used: "Verwendeter Kontext", overTime: "Im Verlauf hinzugefügt", added: "Hinz.", total: "Gesamt", cache: "Cache", session: "Sitzung", cfgRules: "Konfiguration & Regeln", cats: { files: "Dateien", shell: "Shell", checkpoint: "Checkpoint", reasoning: "Denken", messages: "Nachrichten", warnings: "Warnungen" }, cfg: { toolsCatalog: "Werkzeugkatalog", system: "System", skills: "Skills", mcpInstructions: "MCP-Anweisungen" } },
+  };
+  function tr() {
+    const l = getLang();
+    if (l === "br" || l.startsWith("pt")) return I18N.pt;
+    if (l.startsWith("es")) return I18N.es;
+    if (l.startsWith("fr")) return I18N.fr;
+    if (l.startsWith("de")) return I18N.de;
+    return I18N.en;
+  }
+  function catLabel(c) { return (tr().cats && tr().cats[c.key]) || c.label; }
+  function cfgLabel(c) { return (tr().cfg && tr().cfg[c.key]) || c.label; }
+  let lastLang = "";
+  function syncLang(rerender) {
+    const l = getLang();
+    if (l === lastLang) return;
+    lastLang = l;
+    const d = tr();
+    document.documentElement.lang = l;
+    document.title = d.title;
+    btnRaw.textContent = d.raw;
+    btnDl.title = d.dlTitle;
+    if (rerender && currentData) { renderHeader(currentData); renderBody(currentData); }
+  }
+  syncLang(false);
+  setInterval(() => syncLang(true), 1500);
+
   function fmtTok(n) {
     n = Number(n || 0);
     if (n >= 1000000) return (n / 1000000).toFixed(1).replace(/\.0$/, "") + "M";
@@ -516,7 +554,7 @@
     elPct.textContent = Math.round(pct) + "%";
     let html = fmtTok(s.used) + " / " + fmtTok(s.limit);
     if (typeof s.cacheHitPercent === "number") {
-      html += '<span class="sep">·</span>Acerto de cache ' + s.cacheHitPercent.toFixed(2) + "%";
+      html += '<span class="sep">·</span>' + tr().cacheHit + s.cacheHitPercent.toFixed(2) + "%";
     }
     elMeta.innerHTML = html;
 
@@ -531,15 +569,16 @@
   }
 
   function renderTreemap(data) {
+    const d = tr();
     const cats = data.categories || {};
     const total = Math.max(1, Number((data.summary || {}).used || 0));
     const active = CATS
-      .map(c => ({ ...c, val: Number(cats[c.key] || 0) }))
+      .map(c => ({ ...c, label: catLabel(c), val: Number(cats[c.key] || 0) }))
       .filter(c => c.val > 0)
       .sort((a, b) => b.val - a.val);
 
     if (active.length === 0) {
-      return '<div class="note-empty">Nenhum token de conversa registrado ainda nesta sessão.</div>';
+      return '<div class="note-empty">' + d.noTokens + '</div>';
     }
 
     const major = active.slice(0, 3);
@@ -578,7 +617,7 @@
     const tl = Array.isArray(data.timeline) ? data.timeline : [];
     const s = data.summary || {};
     if (tl.length === 0) {
-      return '<div class="note-empty">Sem histórico de mensagens ainda.</div>';
+      return '<div class="note-empty">' + tr().noHistory + '</div>';
     }
     const maxVal = Math.max(1, ...tl.map(t => {
       if (chartMode === "total") return Number(t.total || 0);
@@ -626,7 +665,7 @@
 
     const first = tl[0];
     const last = tl[tl.length - 1];
-    const peak = s.peakAdded > 0 ? "pico · " + fmtTok(s.peakAdded) : "";
+    const peak = s.peakAdded > 0 ? tr().peak + fmtTok(s.peakAdded) : "";
     return '<div class="chart-wrap">' + bars
       + '<div class="chart-foot">'
       + '<span>#' + first.index + ' · ' + fmtTok(first.added) + '</span>'
@@ -660,20 +699,21 @@
   }
 
   function renderBody(data) {
+    const d = tr();
     if (!data) {
-      elContent.innerHTML = '<div class="empty">Abra uma sessão no chat para visualizar o contexto.</div>';
+      elContent.innerHTML = '<div class="empty">' + d.openSess + '</div>';
       return;
     }
     if (showRaw) {
       elContent.innerHTML =
-        '<div class="raw-head"><button id="btn-copy" class="ghost-btn" type="button">Copiar JSON</button></div>'
+        '<div class="raw-head"><button id="btn-copy" class="ghost-btn" type="button">' + d.copyJson + '</button></div>'
         + '<pre class="raw-pre">' + JSON.stringify(data, null, 2).replace(/</g, "&lt;") + '</pre>';
       const btnCopy = document.getElementById("btn-copy");
       if (btnCopy) {
         btnCopy.addEventListener("click", () => {
           navigator.clipboard.writeText(JSON.stringify(data, null, 2)).then(() => {
-            btnCopy.textContent = "Copiado";
-            setTimeout(() => { btnCopy.textContent = "Copiar JSON"; }, 1200);
+            btnCopy.textContent = d.copied;
+            setTimeout(() => { btnCopy.textContent = d.copyJson; }, 1200);
           }).catch(() => {});
         });
       }
@@ -685,32 +725,32 @@
     const cfg = data.configAndRules || {};
 
     const sessionRows = CATS
-      .map(c => ({ ...c, val: Number(cats[c.key] || 0) }))
+      .map(c => ({ ...c, label: catLabel(c), val: Number(cats[c.key] || 0) }))
       .filter(c => c.val > 0 || c.key === "files" || c.key === "shell" || c.key === "checkpoint" || c.key === "reasoning" || c.key === "warnings")
       .sort((a, b) => b.val - a.val);
 
-    const cfgRows = CFG_ROWS.map(c => ({ ...c, val: Number(cfg[c.key] || 0) }));
+    const cfgRows = CFG_ROWS.map(c => ({ ...c, label: cfgLabel(c), val: Number(cfg[c.key] || 0) }));
 
     elContent.innerHTML =
       '<div>'
-      + '<div class="section-head"><span class="section-title">Contexto usado</span></div>'
+      + '<div class="section-head"><span class="section-title">' + d.used + '</span></div>'
       + renderTreemap(data)
       + '</div>'
       + '<div>'
-      + '<div class="section-head"><span class="section-title">Adicionados ao longo do tempo</span>'
+      + '<div class="section-head"><span class="section-title">' + d.overTime + '</span>'
       + '<div class="tabs">'
-      + '<button class="tab ' + (chartMode === "added" ? "active" : "") + '" data-mode="added" type="button">Adic.</button>'
-      + '<button class="tab ' + (chartMode === "total" ? "active" : "") + '" data-mode="total" type="button">Total</button>'
-      + '<button class="tab ' + (chartMode === "cache" ? "active" : "") + '" data-mode="cache" type="button">Cache</button>'
+      + '<button class="tab ' + (chartMode === "added" ? "active" : "") + '" data-mode="added" type="button">' + d.added + '</button>'
+      + '<button class="tab ' + (chartMode === "total" ? "active" : "") + '" data-mode="total" type="button">' + d.total + '</button>'
+      + '<button class="tab ' + (chartMode === "cache" ? "active" : "") + '" data-mode="cache" type="button">' + d.cache + '</button>'
       + '</div></div>'
       + renderChart(data)
       + '</div>'
       + '<div>'
-      + '<div class="section-head"><span class="section-title">Sessão</span><span class="section-total">' + fmtTok(s.sessionTotal) + '</span></div>'
+      + '<div class="section-head"><span class="section-title">' + d.session + '</span><span class="section-total">' + fmtTok(s.sessionTotal) + '</span></div>'
       + renderRows(sessionRows, s.used, true)
       + '</div>'
       + '<div>'
-      + '<div class="section-head"><span class="section-title">Configuração e regras</span><span class="section-total">' + fmtTok(s.configTotal) + '</span></div>'
+      + '<div class="section-head"><span class="section-title">' + d.cfgRules + '</span><span class="section-total">' + fmtTok(s.configTotal) + '</span></div>'
       + renderRows(cfgRows, s.used, false)
       + '</div>';
 

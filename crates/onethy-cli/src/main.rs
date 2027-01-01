@@ -44,6 +44,15 @@ enum Commands {
         #[arg(long, default_value_t = true)]
         autopilot: bool,
     },
+    /// Check for, download, and apply OnethyCode updates from GitHub Releases
+    Update {
+        /// Only check if a newer version is available without downloading or applying
+        #[arg(long)]
+        check: bool,
+        /// Do not relaunch OnethyCode Desktop after applying the update
+        #[arg(long)]
+        no_restart: bool,
+    },
     /// Inspect OnethyCode runtime health and paths
     Doctor,
     /// List configured and custom markdown agents
@@ -56,7 +65,7 @@ enum Commands {
         #[command(subcommand)]
         action: SkillAction,
     },
-    /// Inspect the built-in native browser status
+    /// Inspect or provision the OnethyCode native browser engine
     Browser {
         #[command(subcommand)]
         action: BrowserAction,
@@ -111,7 +120,20 @@ enum SkillAction {
 
 #[derive(Subcommand)]
 enum BrowserAction {
+    /// Print browser runtime & provisioning status
     Status,
+    /// Download and verify the CEF runtime into OnethyCode's cache from manifest
+    Install {
+        #[arg(long)]
+        manifest_url: Option<String>,
+    },
+    /// Import a local CEF engine directory into OnethyCode's own independent cache
+    ImportLocal {
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long, default_value = "158.0.7")]
+        version: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -198,6 +220,44 @@ async fn main() -> Result<()> {
 
     if let Some(Commands::Service { action }) = cli.command {
         return handle_service_command(action).await;
+    }
+
+    if let Some(Commands::Update { check, no_restart }) = cli.command {
+        let info = onethy_core::v2_engine::check_github_updates_v2().await;
+        let current = info["current"].as_str().unwrap_or(env!("CARGO_PKG_VERSION"));
+        let latest = info["latest"].as_str().unwrap_or(current);
+        let available = info["updateAvailable"].as_bool().unwrap_or(false);
+        println!("OnethyCode current: v{current} | latest: v{latest}");
+        if !available {
+            println!("OnethyCode is already up to date.");
+            return Ok(());
+        }
+        if let Some(url) = info["url"].as_str() {
+            println!("Release: {url}");
+        }
+        if check {
+            println!("Update available: v{current} -> v{latest}. Run `onethy update` to install.");
+            return Ok(());
+        }
+        println!("Downloading update v{latest}...");
+        let dl = onethy_core::v2_engine::download_github_update_v2()
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+        let verified = dl["verifiedSha256"].as_bool().unwrap_or(false);
+        println!(
+            "Downloaded {} bytes (SHA-256 verified: {}). Applying update...",
+            dl["bytes"].as_u64().unwrap_or(0),
+            if verified { "yes" } else { "not provided" }
+        );
+        let res = onethy_core::v2_engine::apply_github_update_v2(!no_restart)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+        println!(
+            "Update scheduled for {} (restart: {}).",
+            res["installDir"].as_str().unwrap_or("install dir"),
+            !no_restart
+        );
+        return Ok(());
     }
 
     if let Some(Commands::Logs {
@@ -383,7 +443,6 @@ async fn main() -> Result<()> {
         }
         Some(Commands::Doctor) => {
             let cfg = engine.config();
-            let browser = engine.browser_status();
             let report = serde_json::json!({
                 "status": "ok",
                 "runtime": "rust",
@@ -398,7 +457,7 @@ async fn main() -> Result<()> {
                 "agents": engine.list_agents()?.len(),
                 "sessions": engine.list_sessions()?.len(),
                 "memory_docs": engine.memory_list()?.len(),
-                "browser": browser,
+                "browser": engine.browser_status(),
             });
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
@@ -418,8 +477,35 @@ async fn main() -> Result<()> {
         },
         Some(Commands::Browser { action }) => match action {
             BrowserAction::Status => {
-                let status = engine.browser_status();
-                println!("{}", serde_json::to_string_pretty(&status)?);
+                println!("{}", serde_json::to_string_pretty(&engine.browser_status())?);
+            }
+            BrowserAction::Install { manifest_url } => {
+                let exe = engine
+                    .browser()
+                    .provisioner()
+                    .install_from_manifest(manifest_url.as_deref())
+                    .await?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "installed": true,
+                        "executable": exe.display().to_string(),
+                    }))?
+                );
+            }
+            BrowserAction::ImportLocal { source, version } => {
+                let exe = engine
+                    .browser()
+                    .provisioner()
+                    .import_local_bundle(&source, &version)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "imported": true,
+                        "version": version,
+                        "executable": exe.display().to_string(),
+                    }))?
+                );
             }
         },
         Some(Commands::Memory { action }) => match action {
@@ -458,7 +544,9 @@ async fn main() -> Result<()> {
             let _ = engine.store.put_setting("legacy_sqlite_imported_v1", "1");
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
-        Some(Commands::Logs { .. }) | Some(Commands::Service { .. }) => unreachable!(),
+        Some(Commands::Logs { .. })
+        | Some(Commands::Service { .. })
+        | Some(Commands::Update { .. }) => unreachable!(),
     }
 
     Ok(())

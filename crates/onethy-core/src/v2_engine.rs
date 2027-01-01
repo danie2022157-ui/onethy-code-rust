@@ -680,9 +680,58 @@ impl OnethyEngine {
         if let Some(cached) = self.read_discovery_cache::<Vec<Value>>(&key) {
             return cached;
         }
-        let items = WindowsCustomizations::list_hooks_v2(self.customizations.root(), workspace);
+        let mut items = WindowsCustomizations::list_hooks_v2(self.customizations.root(), workspace);
+        let mut seen: BTreeSet<String> = items
+            .iter()
+            .filter_map(|h| h.get("id").and_then(Value::as_str).map(ToString::to_string))
+            .collect();
+        for cfg_hook in self.config().hooks {
+            if seen.insert(cfg_hook.name.clone()) {
+                let ev = serde_json::to_value(cfg_hook.event)
+                    .ok()
+                    .and_then(|v| v.as_str().map(ToString::to_string))
+                    .unwrap_or_else(|| "after_tool".to_string());
+                items.push(json!({
+                    "id": cfg_hook.name,
+                    "name": cfg_hook.name,
+                    "event": ev,
+                    "command": cfg_hook.command,
+                    "description": "Configured in config.toml",
+                    "enabled": cfg_hook.enabled,
+                    "implementation": "config",
+                    "scope": "global",
+                }));
+            }
+        }
         self.write_discovery_cache(key, &items);
         items
+    }
+
+    pub fn instructions_section_v2(&self, workspace: &Path) -> String {
+        const MAX_INSTRUCTIONS_CHARS: usize = 24_000;
+        let Ok(docs) = self.customizations.list_instructions(Some(workspace)) else {
+            return String::new();
+        };
+        if docs.is_empty() {
+            return String::new();
+        }
+        let mut out = String::from("# Project & Global Instructions");
+        let mut used = out.len();
+        for doc in docs {
+            let block = format!("\n\n## {} ({})\n{}", doc.name, doc.scope, doc.content.trim());
+            if used + block.len() > MAX_INSTRUCTIONS_CHARS {
+                let remaining = MAX_INSTRUCTIONS_CHARS.saturating_sub(used);
+                if remaining > 64 {
+                    let truncated: String = block.chars().take(remaining).collect();
+                    out.push_str(&truncated);
+                    out.push_str("\n...[truncated]");
+                }
+                break;
+            }
+            out.push_str(&block);
+            used += block.len();
+        }
+        out
     }
 
     pub fn mods_v2(&self, workspace: Option<&Path>) -> Vec<Value> {
@@ -1399,11 +1448,11 @@ impl OnethyEngine {
                 .expect("catalog")
                 .default_model_ref(&keys, &local)
         });
-        // AutoMode lives in the engine so every client (TUI, Web UI,
-        // desktop, API) routes the same way, subagents included: each
-        // session routes by its own prompt complexity when enabled.
+        // AutoMode & Auto Thinking live in the engine so every client (TUI, Web UI,
+        // desktop, API) routes the same way, subagents included: each session routes
+        // model and/or thinking effort by its own prompt complexity when enabled.
         let automode = self.config().automode;
-        let model_ref = if automode.enabled {
+        let model_ref = if automode.enabled || automode.thinking_routing {
             let prompt = self
                 .store
                 .list_messages_v2(session_id)
@@ -1415,12 +1464,11 @@ impl OnethyEngine {
                     })
                 })
                 .unwrap_or_default();
-            crate::automode::route_for_prompt(
+            crate::automode::route_for_prompt_with_config(
                 &self.models_v2(None),
                 &selected_ref,
                 None,
-                true,
-                crate::automode::AutoTier::parse(&automode.tier),
+                &automode,
                 &prompt,
             )
         } else {
@@ -1594,8 +1642,15 @@ impl OnethyEngine {
             .system
             .clone()
             .unwrap_or_else(|| "You are OnethyCode.".to_string());
+        // Project & Global Instructions (AGENTS.md, ONETHY.md, CLAUDE.md, global instructions)
+        let instructions_block = self.instructions_section_v2(ws_path);
+        if !instructions_block.is_empty() {
+            system_prompt.push_str("\n\n");
+            system_prompt.push_str(&instructions_block);
+        }
         // Skill auto-load: content of skills matching the latest user
         // prompt enters this turn's context (same engine path as TUI).
+        let mut latest_user_prompt = String::new();
         if let Ok(history) = self.store.list_messages_v2(session_id) {
             if let Some(prompt) = history.iter().rev().find_map(|m| match m {
                 PublicSessionMessage::User { text, .. } => {
@@ -1603,12 +1658,30 @@ impl OnethyEngine {
                 }
                 _ => None,
             }) {
+                latest_user_prompt = prompt.clone();
                 let matched = self.matched_skills_section(ws_path, &prompt);
                 if !matched.is_empty() {
                     system_prompt.push_str("\n\n");
                     system_prompt.push_str(&matched);
                 }
             }
+        }
+        // Fire before_prompt hooks (non-blocking) when enabled hooks match
+        let turn_hooks = self.hooks_v2(Some(ws_path));
+        if !turn_hooks.is_empty() {
+            let before_payload = json!({
+                "event": "before_prompt",
+                "sessionID": session_id,
+                "agent": agent_id,
+                "prompt": latest_user_prompt,
+            });
+            let _ = crate::hooks_runtime::run_matching_hooks(
+                &turn_hooks,
+                "before_prompt",
+                &before_payload,
+                ws_path,
+            )
+            .await;
         }
         let dir = ws_path.to_string_lossy().to_string();
         let supports_tools = self
@@ -1650,13 +1723,19 @@ impl OnethyEngine {
                 .list_messages_v2(session_id)
                 .map_err(|e| e.to_string())?;
             let latest_user_greeting = step == 1 && is_pure_greeting_turn(&history_v2);
-            let effective_effort = if latest_user_greeting {
+            let effective_effort = if latest_user_greeting && self.config().automode.thinking_routing
+            {
                 reasoning_effort.as_deref().map(|eff| match eff {
                     "none" | "minimal" | "low" => eff.to_string(),
                     _ => "low".to_string(),
                 })
             } else {
                 reasoning_effort.clone()
+            };
+            let step_model_ref = ModelRef {
+                id: model_ref.id.clone(),
+                provider_id: model_ref.provider_id.clone(),
+                variant: effective_effort.clone(),
             };
             let effective_tools = if latest_user_greeting {
                 Vec::new()
@@ -1670,7 +1749,7 @@ impl OnethyEngine {
             let placeholder_msg = PublicSessionMessage::Assistant {
                 id: assistant_id.clone(),
                 agent: agent_id.to_string(),
-                model: model_ref.clone(),
+                model: step_model_ref.clone(),
                 content: Vec::new(),
                 finish: None,
                 cost: Some(0.0),
@@ -1692,7 +1771,7 @@ impl OnethyEngine {
                     "sessionID": session_id,
                     "assistantMessageID": assistant_id,
                     "agent": agent_id,
-                    "model": model_ref,
+                    "model": step_model_ref,
                     "started": started
                 }),
             );
@@ -2162,6 +2241,7 @@ impl OnethyEngine {
                         bridge: Some(Arc::new(EngineBridge(Arc::clone(self), Some((
                             assistant_id.clone(), call_id.clone(), Arc::clone(&subagent_session),
                         ))))),
+                        browser: Some(Arc::clone(&self.browser)),
                     };
                     let registry = ToolRegistry::new();
                     let call_id = call_id.clone();
@@ -2324,6 +2404,67 @@ impl OnethyEngine {
                         continue;
                     }
                 }
+                let pre_hooks = self.hooks_v2(Some(ws_path));
+                if !pre_hooks.is_empty() {
+                    let pre_payload = json!({
+                        "event": "before_tool",
+                        "sessionID": session_id,
+                        "tool": name,
+                        "input": arguments,
+                    });
+                    let pre_results = crate::hooks_runtime::run_matching_hooks(
+                        &pre_hooks,
+                        "before_tool",
+                        &pre_payload,
+                        ws_path,
+                    )
+                    .await;
+                    if let Some(blocker) = pre_results
+                        .iter()
+                        .find(|r| r["blocked"].as_bool() == Some(true))
+                    {
+                        let hook_id = blocker["id"].as_str().unwrap_or("hook");
+                        let detail = blocker["output"].as_str().unwrap_or("").trim();
+                        let err = if detail.is_empty() {
+                            format!("Blocked by before_tool hook `{hook_id}`")
+                        } else {
+                            format!("Blocked by before_tool hook `{hook_id}`: {detail}")
+                        };
+                        self.emit_v2(
+                            "session.tool.error",
+                            Some(&dir),
+                            json!({
+                                "sessionID": session_id,
+                                "assistantMessageID": assistant_id,
+                                "id": call_id,
+                                "error": err,
+                                "executed": false
+                            }),
+                        );
+                        parts.push(AssistantContentPart::Tool {
+                            id: call_id.clone(),
+                            name: name.clone(),
+                            executed: Some(false),
+                            time: ToolTimeV2 {
+                                created: started,
+                                ran: None,
+                                completed: Some(now_ms()),
+                            },
+                            state: AssistantToolState::Error {
+                                input: arguments.clone(),
+                                error: StructuredError {
+                                    error_type: "HookBlocked".to_string(),
+                                    message: err,
+                                    status: None,
+                                    retry_after_ms: None,
+                                },
+                                content: None,
+                                metadata: None,
+                            },
+                        });
+                        continue;
+                    }
+                }
                 self.emit_v2(
                     "session.tool.called",
                     Some(&dir),
@@ -2347,6 +2488,7 @@ impl OnethyEngine {
                     bridge: Some(Arc::new(EngineBridge(Arc::clone(self), Some((
                         assistant_id.clone(), call_id.clone(), Arc::clone(&subagent_session),
                     ))))),
+                    browser: Some(Arc::clone(&self.browser)),
                 };
                 let pre_edit_files = collect_mutated_files(name, arguments, ws_path);
                 for (_, full_path, _) in &pre_edit_files {
@@ -2665,7 +2807,7 @@ impl OnethyEngine {
             let assistant_msg = PublicSessionMessage::Assistant {
                 id: assistant_id.clone(),
                 agent: agent_id.to_string(),
-                model: model_ref.clone(),
+                model: step_model_ref.clone(),
                 content: parts,
                 finish: Some(finish.to_string()),
                 cost: Some(0.0),
@@ -2697,6 +2839,25 @@ impl OnethyEngine {
             if pending_calls.is_empty() {
                 break;
             }
+        }
+        let after_hooks = self.hooks_v2(Some(ws_path));
+        if !after_hooks.is_empty() {
+            let after_payload = json!({
+                "event": "after_prompt",
+                "sessionID": session_id,
+                "agent": agent_id,
+                "steps": step,
+            });
+            let hook_ws = ws_path.to_path_buf();
+            tokio::spawn(async move {
+                let _ = crate::hooks_runtime::run_matching_hooks(
+                    &after_hooks,
+                    "after_prompt",
+                    &after_payload,
+                    &hook_ws,
+                )
+                .await;
+            });
         }
         Ok(())
     }
@@ -3794,6 +3955,30 @@ impl OnethyEngine {
                 cfg.automode.tier =
                     crate::automode::AutoTier::parse(tier).as_str().to_string();
             }
+            if let Some(tr) = am
+                .get("thinkingRouting")
+                .or_else(|| am.get("thinking_routing"))
+                .and_then(Value::as_bool)
+            {
+                cfg.automode.thinking_routing = tr;
+            }
+            if let Some(sm) = am
+                .get("selectedModels")
+                .or_else(|| am.get("selected_models"))
+            {
+                if sm.is_null() {
+                    cfg.automode.selected_models = None;
+                } else if let Some(arr) = sm.as_array() {
+                    let list: Vec<String> = arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .collect();
+                    cfg.automode.selected_models = if list.is_empty() { None } else { Some(list) };
+                }
+            }
         }
         if let Some(steps) = patch
             .get("max_steps")
@@ -3896,7 +4081,12 @@ impl OnethyEngine {
                 "maxSteps": cfg.max_steps,
                 "defaultProvider": cfg.default_provider,
                 "defaultModel": cfg.default_model,
-                "automode": { "enabled": cfg.automode.enabled, "tier": cfg.automode.tier },
+                "automode": {
+                    "enabled": cfg.automode.enabled,
+                    "tier": cfg.automode.tier,
+                    "thinkingRouting": cfg.automode.thinking_routing,
+                    "selectedModels": cfg.automode.selected_models,
+                },
             }
         });
         if let Some(s) = shell {
@@ -3966,6 +4156,7 @@ impl OnethyEngine {
                 session_id: None,
                 active_model: None,
                 bridge: Some(Arc::new(EngineBridge(Arc::clone(self), None))),
+                browser: Some(Arc::clone(&self.browser)),
             };
             let res = registry
                 .call(name, arguments, &ctx)
@@ -4276,6 +4467,35 @@ pub fn subagent_metadata(
     })
 }
 
+pub fn subagent_metadata_with_model(
+    child_session_id: &str,
+    agent_id: &str,
+    agent_name: &str,
+    title: &str,
+    status: &str,
+    model: &ModelRef,
+    model_name: Option<&str>,
+) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("sessionID".to_string(), json!(child_session_id));
+    obj.insert("agent".to_string(), json!(agent_id));
+    obj.insert("agentName".to_string(), json!(agent_name));
+    obj.insert("title".to_string(), json!(title));
+    obj.insert("status".to_string(), json!(status));
+    obj.insert("providerID".to_string(), json!(model.provider_id));
+    obj.insert("modelID".to_string(), json!(model.id));
+    obj.insert(
+        "modelName".to_string(),
+        json!(model_name.unwrap_or(&model.id)),
+    );
+    if let Some(ref variant) = model.variant {
+        if !variant.trim().is_empty() {
+            obj.insert("variant".to_string(), json!(variant));
+        }
+    }
+    Value::Object(obj)
+}
+
 pub struct EngineBridge(pub Arc<OnethyEngine>, Option<SubagentProgressSlot>);
 
 #[async_trait]
@@ -4330,6 +4550,38 @@ impl EngineToolBridge for EngineBridge {
         };
         let title = subagent_title(description, prompt);
         let agent_name = agent_display_name(&self.0.list_agents_in(Some(cwd)), agent);
+        let keys = self.0.saved_keys_map();
+        let local = self.0.v2.local_active.read().expect("local").clone();
+        let base_model = inherited_model.unwrap_or_else(|| {
+            self.0
+                .v2
+                .catalog
+                .read()
+                .expect("catalog")
+                .default_model_ref(&keys, &local)
+        });
+        // Subagents respect BOTH AutoMode (`enabled`) and Auto Thinking (`thinking_routing`):
+        // - Both ON: child routes model (from pool/tier) AND effort from its own prompt.
+        // - AutoMode ON, Auto Thinking OFF: child routes model from its own prompt, keeps parent effort.
+        // - AutoMode OFF, Auto Thinking ON: child keeps parent model, routes effort from its own prompt.
+        // - Both OFF: child inherits parent's exact model + effort unchanged.
+        let automode = self.0.config().automode;
+        let all_models = self.0.models_v2(None);
+        let model_ref = if automode.enabled || automode.thinking_routing {
+            crate::automode::route_for_prompt_with_config(
+                &all_models,
+                &base_model,
+                None,
+                &automode,
+                prompt,
+            )
+        } else {
+            base_model
+        };
+        let model_display = all_models
+            .iter()
+            .find(|m| m.provider_id == model_ref.provider_id && m.id == model_ref.id)
+            .map(|m| m.name.as_str());
         let child = self
             .0
             .create_session_v2(
@@ -4338,14 +4590,23 @@ impl EngineToolBridge for EngineBridge {
                     parent_id: parent_session_id.map(ToString::to_string),
                     title: Some(format!("{agent_name} · {title}")),
                     agent: Some(agent.to_string()),
-                    model: inherited_model.clone(),
+                    model: Some(model_ref.clone()),
                     ..Default::default()
                 },
             )
             .map_err(|e| e.to_string())?;
         if let (Some(parent), Some((assistant_id, call_id, child_slot))) = (parent_session_id, &self.1) {
+            let meta = subagent_metadata_with_model(
+                &child.id,
+                agent,
+                &agent_name,
+                &title,
+                "running",
+                &model_ref,
+                model_display,
+            );
             if let Ok(mut slot) = child_slot.lock() {
-                *slot = Some(subagent_metadata(&child.id, agent, &agent_name, &title, "running"));
+                *slot = Some(meta.clone());
             }
             self.0.emit_v2(
                 "session.tool.progress",
@@ -4354,7 +4615,7 @@ impl EngineToolBridge for EngineBridge {
                     "sessionID": parent,
                     "assistantMessageID": assistant_id,
                     "id": call_id,
-                    "metadata": subagent_metadata(&child.id, agent, &agent_name, &title, "running")
+                    "metadata": meta
                 }),
             );
         }
@@ -4368,40 +4629,16 @@ impl EngineToolBridge for EngineBridge {
                 },
             )
             .map_err(|e| e.to_string())?;
-
-        let keys = self.0.saved_keys_map();
-        let local = self.0.v2.local_active.read().expect("local").clone();
-        let base_model = inherited_model.or(child.model).unwrap_or_else(|| {
-            self.0
-                .v2
-                .catalog
-                .read()
-                .expect("catalog")
-                .default_model_ref(&keys, &local)
-        });
-        // Subagents route too: with AutoMode on, the child's own prompt
-        // complexity picks model+effort; off, it inherits the parent model.
-        let automode = self.0.config().automode;
-        let model_ref = if automode.enabled {
-            crate::automode::route_for_prompt(
-                &self.0.models_v2(None),
-                &base_model,
-                None,
-                true,
-                crate::automode::AutoTier::parse(&automode.tier),
-                prompt,
-            )
-        } else {
-            base_model
-        };
         tracing::info!(
-            "[subagent] spawned child={} parent={:?} agent={} model={}/{} variant={:?}",
+            "[subagent] spawned child={} parent={:?} agent={} model={}/{} variant={:?} automode={} auto_thinking={}",
             child.id,
             parent_session_id,
             agent,
             model_ref.provider_id,
             model_ref.id,
-            model_ref.variant
+            model_ref.variant,
+            automode.enabled,
+            automode.thinking_routing
         );
         if let Ok(Some(mut session)) = self.0.store.get_session_v2(&child.id) {
             session.time.busy = Some(now_ms());
@@ -4909,6 +5146,7 @@ impl OnethyEngine {
             session_id: None,
             active_model: None,
             bridge: Some(Arc::new(EngineBridge(Arc::clone(self), None))),
+            browser: Some(Arc::clone(&self.browser)),
         };
         let res = self
             .tools
@@ -5123,63 +5361,186 @@ impl OnethyEngine {
     }
 }
 
-pub async fn check_github_updates_v2() -> Value {
-    let current = env!("CARGO_PKG_VERSION").to_string();
-    let url = "https://api.github.com/repos/danie2022157-ui/onethy-code-rust/releases/latest";
-    let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(5))
-        .user_agent("OnethyCode")
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => {
-            return json!({ "current": current, "latest": current, "updateAvailable": false, "url": Value::Null, "assetName": Value::Null, "assetUrl": Value::Null });
-        }
+fn parse_semver(raw: &str) -> Option<(u64, u64, u64, String)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (core, pre) = match trimmed.split_once('-') {
+        Some((c, p)) => (c, p.to_string()),
+        None => (trimmed, String::new()),
     };
-    let Ok(resp) = client.get(url).send().await else {
-        return json!({ "current": current, "latest": current, "updateAvailable": false, "url": Value::Null, "assetName": Value::Null, "assetUrl": Value::Null });
-    };
-    let Ok(val) = resp.json::<Value>().await else {
-        return json!({ "current": current, "latest": current, "updateAvailable": false, "url": Value::Null, "assetName": Value::Null, "assetUrl": Value::Null });
-    };
-    let tag = val
-        .get("tag_name")
-        .and_then(Value::as_str)
-        .unwrap_or(&current);
-    let latest = tag.trim_start_matches('v').to_string();
-    let html_url = val.get("html_url").cloned().unwrap_or(Value::Null);
-    let (asset_name, asset_url) = find_windows_release_asset(&val);
-    json!({
-        "current": current,
-        "latest": latest,
-        "tag": tag,
-        "updateAvailable": latest != current,
-        "url": html_url,
-        "assetName": asset_name,
-        "assetUrl": asset_url,
-    })
+    let core = core.split_once('+').map(|(c, _)| c).unwrap_or(core);
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    Some((major, minor, patch, pre))
 }
 
-fn find_windows_release_asset(release: &Value) -> (Option<String>, Option<String>) {
+/// Returns `true` strictly when `latest` is a newer SemVer version than `current`.
+pub fn is_newer_version(latest: &str, current: &str) -> bool {
+    let (Some(l), Some(c)) = (parse_semver(latest), parse_semver(current)) else {
+        return false;
+    };
+    match (l.0, l.1, l.2).cmp(&(c.0, c.1, c.2)) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => match (l.3.is_empty(), c.3.is_empty()) {
+            // Stable release is newer than a prerelease of the same version
+            (true, false) => true,
+            (false, true) => false,
+            (true, true) => false,
+            (false, false) => l.3 > c.3,
+        },
+    }
+}
+
+pub fn parse_sha256sums(content: &str) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(file) = parts.next() else {
+            continue;
+        };
+        if hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            let clean_name = file.trim_start_matches('*').to_ascii_lowercase();
+            map.insert(clean_name, hash.to_ascii_lowercase());
+        }
+    }
+    map
+}
+
+struct ReleaseAssets {
+    desktop: Option<(String, String)>,
+    cli: Option<(String, String)>,
+    web_ui: Option<(String, String)>,
+    checksums: Option<(String, String)>,
+    fallback: Option<(String, String)>,
+}
+
+fn collect_windows_release_assets(release: &Value) -> ReleaseAssets {
+    let mut out = ReleaseAssets {
+        desktop: None,
+        cli: None,
+        web_ui: None,
+        checksums: None,
+        fallback: None,
+    };
     let Some(assets) = release.get("assets").and_then(Value::as_array) else {
-        return (None, None);
+        return out;
     };
     for asset in assets {
         let Some(name) = asset.get("name").and_then(Value::as_str) else {
             continue;
         };
+        let Some(url) = asset
+            .get("browser_download_url")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+        else {
+            continue;
+        };
         let lower = name.to_ascii_lowercase();
-        if lower.ends_with(".exe") || lower.ends_with(".msi") || lower.ends_with(".zip") {
-            let url = asset
-                .get("browser_download_url")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
-            if url.is_some() {
-                return (Some(name.to_string()), url);
-            }
+        if lower == "onethycode.exe" || lower == "onethy-desktop.exe" {
+            out.desktop = Some((name.to_string(), url));
+        } else if lower == "onethy.exe" {
+            out.cli = Some((name.to_string(), url));
+        } else if lower == "web-ui.zip" {
+            out.web_ui = Some((name.to_string(), url));
+        } else if lower == "sha256sums.txt" || lower == "checksums.txt" {
+            out.checksums = Some((name.to_string(), url));
+        } else if out.fallback.is_none()
+            && (lower.ends_with(".exe") || lower.ends_with(".msi") || lower.ends_with(".zip"))
+        {
+            out.fallback = Some((name.to_string(), url));
         }
     }
-    (None, None)
+    out
+}
+
+pub async fn check_github_updates_v2() -> Value {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let url = "https://api.github.com/repos/danie2022157-ui/onethy-code-rust/releases/latest";
+    let empty_resp = || {
+        json!({
+            "current": current,
+            "latest": current,
+            "tag": format!("v{current}"),
+            "updateAvailable": false,
+            "url": Value::Null,
+            "notes": Value::Null,
+            "publishedAt": Value::Null,
+            "assetName": Value::Null,
+            "assetUrl": Value::Null,
+            "assets": {}
+        })
+    };
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .user_agent(format!("OnethyCode/{current}"))
+        .build()
+    else {
+        return empty_resp();
+    };
+    let Ok(resp) = client.get(url).send().await else {
+        return empty_resp();
+    };
+    if !resp.status().is_success() {
+        return empty_resp();
+    }
+    let Ok(val) = resp.json::<Value>().await else {
+        return empty_resp();
+    };
+    let tag = val
+        .get("tag_name")
+        .and_then(Value::as_str)
+        .unwrap_or(&current);
+    let latest = tag.trim_start_matches(['v', 'V']).to_string();
+    let html_url = val.get("html_url").cloned().unwrap_or(Value::Null);
+    let notes = val.get("body").cloned().unwrap_or(Value::Null);
+    let published_at = val.get("published_at").cloned().unwrap_or(Value::Null);
+    let assets = collect_windows_release_assets(&val);
+    let primary = assets
+        .desktop
+        .as_ref()
+        .or(assets.cli.as_ref())
+        .or(assets.fallback.as_ref());
+    let (asset_name, asset_url) = match primary {
+        Some((n, u)) => (Some(n.clone()), Some(u.clone())),
+        None => (None, None),
+    };
+    json!({
+        "current": current,
+        "latest": latest,
+        "tag": tag,
+        "updateAvailable": is_newer_version(&latest, &current),
+        "url": html_url,
+        "notes": notes,
+        "publishedAt": published_at,
+        "assetName": asset_name,
+        "assetUrl": asset_url,
+        "assets": {
+            "desktop": assets.desktop.as_ref().map(|(n, u)| json!({ "name": n, "url": u })),
+            "cli": assets.cli.as_ref().map(|(n, u)| json!({ "name": n, "url": u })),
+            "webUi": assets.web_ui.as_ref().map(|(n, u)| json!({ "name": n, "url": u })),
+            "checksums": assets.checksums.as_ref().map(|(n, u)| json!({ "name": n, "url": u })),
+        }
+    })
+}
+
+fn updates_staging_root() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("onethycode")
+        .join("updates")
 }
 
 pub async fn download_github_update_v2() -> Result<Value, String> {
@@ -5194,60 +5555,311 @@ pub async fn download_github_update_v2() -> Result<Value, String> {
         .and_then(Value::as_str)
         .unwrap_or(&latest)
         .to_string();
-    let Some(asset_name) = info.get("assetName").and_then(Value::as_str) else {
-        return Err("Nenhum instalador Windows (.exe/.msi/.zip) encontrado na ultima release do GitHub.".to_string());
-    };
-    let Some(asset_url) = info.get("assetUrl").and_then(Value::as_str) else {
-        return Err("URL de download ausente na ultima release do GitHub.".to_string());
-    };
+
+    let mut to_download: Vec<(String, String, String)> = Vec::new();
+    for (role, key) in [("desktop", "desktop"), ("cli", "cli"), ("webUi", "webUi")] {
+        if let Some(obj) = info.get("assets").and_then(|a| a.get(key)) {
+            if let (Some(name), Some(url)) = (
+                obj.get("name").and_then(Value::as_str),
+                obj.get("url").and_then(Value::as_str),
+            ) {
+                to_download.push((role.to_string(), name.to_string(), url.to_string()));
+            }
+        }
+    }
+    if to_download.is_empty() {
+        if let (Some(name), Some(url)) = (
+            info.get("assetName").and_then(Value::as_str),
+            info.get("assetUrl").and_then(Value::as_str),
+        ) {
+            to_download.push(("primary".to_string(), name.to_string(), url.to_string()));
+        } else {
+            return Err(
+                "Nenhum artefato de atualização Windows encontrado na última release do GitHub."
+                    .to_string(),
+            );
+        }
+    }
 
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
-        .user_agent("OnethyCode")
+        .timeout(std::time::Duration::from_secs(180))
+        .user_agent(format!("OnethyCode/{}", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| e.to_string())?;
-    let resp = client
-        .get(asset_url)
-        .send()
-        .await
-        .map_err(|e| format!("Falha ao baixar update: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Download falhou com HTTP {}", resp.status()));
-    }
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    if bytes.is_empty() {
-        return Err("Arquivo de atualizacao vazio.".to_string());
+
+    // Optional SHA256SUMS.txt integrity verification
+    let mut expected_sums: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    if let Some(sum_url) = info
+        .get("assets")
+        .and_then(|a| a.get("checksums"))
+        .and_then(|c| c.get("url"))
+        .and_then(Value::as_str)
+    {
+        if let Ok(resp) = client.get(sum_url).send().await {
+            if resp.status().is_success() {
+                if let Ok(txt) = resp.text().await {
+                    expected_sums = parse_sha256sums(&txt);
+                }
+            }
+        }
     }
 
     let safe_tag: String = tag
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         .collect();
-    let safe_name: String = asset_name
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        .collect();
-    let base_dir = dirs::data_local_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("onethycode")
-        .join("updates")
-        .join(if safe_tag.is_empty() { "latest" } else { &safe_tag });
-    std::fs::create_dir_all(&base_dir).map_err(|e| e.to_string())?;
-    let staged_path = base_dir.join(if safe_name.is_empty() {
-        "OnethyCode-Setup.exe"
+    let base_dir = updates_staging_root().join(if safe_tag.is_empty() {
+        "latest"
     } else {
-        &safe_name
+        &safe_tag
     });
-    std::fs::write(&staged_path, &bytes).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&base_dir).map_err(|e| e.to_string())?;
+
+    let mut total_bytes = 0usize;
+    let mut verified_checksums = false;
+    let mut staged_files = serde_json::Map::new();
+    let mut primary_staged: Option<PathBuf> = None;
+
+    for (role, asset_name, asset_url) in &to_download {
+        let resp = client
+            .get(asset_url)
+            .send()
+            .await
+            .map_err(|e| format!("Falha ao baixar {asset_name}: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "Download de {asset_name} falhou com HTTP {}",
+                resp.status()
+            ));
+        }
+        let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+        if bytes.is_empty() {
+            return Err(format!("Arquivo de atualização vazio: {asset_name}"));
+        }
+        let actual_hash = sha256_hex(&bytes);
+        if let Some(expected) = expected_sums.get(&asset_name.to_ascii_lowercase()) {
+            if &actual_hash != expected {
+                return Err(format!(
+                    "Falha de integridade SHA-256 para {asset_name} (esperado {expected}, obtido {actual_hash})."
+                ));
+            }
+            verified_checksums = true;
+        }
+        let safe_name: String = asset_name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            .collect();
+        let out_path = base_dir.join(if safe_name.is_empty() {
+            "OnethyCode.exe"
+        } else {
+            &safe_name
+        });
+        std::fs::write(&out_path, &bytes).map_err(|e| e.to_string())?;
+        total_bytes = total_bytes.saturating_add(bytes.len());
+        if primary_staged.is_none() {
+            primary_staged = Some(out_path.clone());
+        }
+        staged_files.insert(
+            role.clone(),
+            json!({
+                "name": asset_name,
+                "path": out_path.to_string_lossy(),
+                "bytes": bytes.len(),
+                "sha256": actual_hash
+            }),
+        );
+    }
+
+    let manifest = json!({
+        "version": latest,
+        "tag": tag,
+        "stagingDir": base_dir.to_string_lossy(),
+        "verifiedSha256": verified_checksums,
+        "files": staged_files,
+        "downloadedAt": now_ms(),
+    });
+    let _ = std::fs::write(
+        base_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap_or_default(),
+    );
+    let _ = std::fs::write(
+        updates_staging_root().join("latest-staged.json"),
+        serde_json::to_string_pretty(&manifest).unwrap_or_default(),
+    );
 
     Ok(json!({
         "version": latest,
         "tag": tag,
-        "assetName": asset_name,
-        "stagedPath": staged_path.to_string_lossy(),
-        "bytes": bytes.len(),
+        "assetName": to_download.first().map(|(_, n, _)| n.clone()),
+        "stagedPath": primary_staged.map(|p| p.to_string_lossy().to_string()),
+        "stagingDir": base_dir.to_string_lossy(),
+        "files": staged_files,
+        "verifiedSha256": verified_checksums,
+        "bytes": total_bytes,
         "ready": true
     }))
+}
+
+fn resolve_production_install_dir() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            let lower = parent.to_string_lossy().to_ascii_lowercase();
+            // Never overwrite a Cargo target/debug or target/release directory
+            if !lower.contains("\\target\\") && !lower.contains("/target/") && !lower.contains("onethy-target") {
+                return parent.to_path_buf();
+            }
+        }
+    }
+    dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Programs")
+        .join("OnethyCode")
+}
+
+/// Applies the staged GitHub release update atomically with backup & rollback.
+/// Downloads the latest release automatically if nothing is staged yet.
+pub async fn apply_github_update_v2(restart: bool) -> Result<Value, String> {
+    let latest_pointer = updates_staging_root().join("latest-staged.json");
+    let manifest: Value = match std::fs::read_to_string(&latest_pointer)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+    {
+        Some(m)
+            if m.get("stagingDir")
+                .and_then(Value::as_str)
+                .map(|d| Path::new(d).is_dir())
+                .unwrap_or(false) =>
+        {
+            m
+        }
+        _ => {
+            let downloaded = download_github_update_v2().await?;
+            downloaded
+        }
+    };
+
+    let staging_dir = manifest
+        .get("stagingDir")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .ok_or_else(|| "Diretório de staging da atualização não encontrado.".to_string())?;
+    let install_dir = resolve_production_install_dir();
+    let version = manifest
+        .get("version")
+        .and_then(Value::as_str)
+        .unwrap_or("latest")
+        .to_string();
+
+    #[cfg(windows)]
+    {
+        let script_path = staging_dir.join("apply-update.ps1");
+        let ps_stage = escape_ps_single_quoted(&staging_dir.to_string_lossy());
+        let ps_install = escape_ps_single_quoted(&install_dir.to_string_lossy());
+        let ps_restart = if restart { "$true" } else { "$false" };
+        let script = format!(
+            r#"$ErrorActionPreference = 'Stop'
+$stage = '{ps_stage}'
+$dest = '{ps_install}'
+$restart = {ps_restart}
+New-Item -ItemType Directory -Force -Path $dest | Out-Null
+
+# Wait briefly for current app/CLI to release file handles, then close remaining instances in install dir
+Start-Sleep -Milliseconds 600
+foreach ($procName in @('OnethyCode', 'onethy')) {{
+  Get-Process -Name $procName -ErrorAction SilentlyContinue | Where-Object {{
+    try {{ $_.Path -and $_.Path.StartsWith($dest, [System.StringComparison]::OrdinalIgnoreCase) }} catch {{ $false }}
+  }} | ForEach-Object {{
+    Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+  }}
+}}
+Start-Sleep -Milliseconds 500
+
+$backups = @()
+try {{
+  foreach ($bin in @('OnethyCode.exe', 'onethy.exe')) {{
+    $src = Join-Path $stage $bin
+    $dst = Join-Path $dest $bin
+    if (Test-Path -LiteralPath $src) {{
+      if (Test-Path -LiteralPath $dst) {{
+        $bak = "$dst.bak"
+        Copy-Item -LiteralPath $dst -Destination $bak -Force
+        $backups += @(@{{ dst = $dst; bak = $bak }})
+      }}
+      Copy-Item -LiteralPath $src -Destination $dst -Force
+    }}
+  }}
+  $uiZip = Join-Path $stage 'web-ui.zip'
+  if (Test-Path -LiteralPath $uiZip) {{
+    $extract = Join-Path $stage 'web-ui-extract'
+    if (Test-Path -LiteralPath $extract) {{ Remove-Item -LiteralPath $extract -Recurse -Force }}
+    Expand-Archive -LiteralPath $uiZip -DestinationPath $extract -Force
+    $uiDest = Join-Path $dest 'web-ui'
+    $uiBak = "$uiDest.bak"
+    if (Test-Path -LiteralPath $uiBak) {{ Remove-Item -LiteralPath $uiBak -Recurse -Force }}
+    if (Test-Path -LiteralPath $uiDest) {{ Move-Item -LiteralPath $uiDest -Destination $uiBak -Force }}
+    $nested = Join-Path $extract 'web-ui'
+    if (Test-Path -LiteralPath $nested) {{
+      Move-Item -LiteralPath $nested -Destination $uiDest -Force
+    }} else {{
+      Move-Item -LiteralPath $extract -Destination $uiDest -Force
+    }}
+    if (Test-Path -LiteralPath $uiBak) {{ Remove-Item -LiteralPath $uiBak -Recurse -Force -ErrorAction SilentlyContinue }}
+  }}
+  foreach ($b in $backups) {{
+    if (Test-Path -LiteralPath $b.bak) {{ Remove-Item -LiteralPath $b.bak -Force -ErrorAction SilentlyContinue }}
+  }}
+}} catch {{
+  foreach ($b in $backups) {{
+    if (Test-Path -LiteralPath $b.bak) {{ Copy-Item -LiteralPath $b.bak -Destination $b.dst -Force -ErrorAction SilentlyContinue }}
+  }}
+  throw
+}}
+
+if ($restart) {{
+  $appExe = Join-Path $dest 'OnethyCode.exe'
+  if (Test-Path -LiteralPath $appExe) {{
+    Start-Process -FilePath $appExe -WorkingDirectory $dest | Out-Null
+  }}
+}}
+"#
+        );
+        std::fs::write(&script_path, script).map_err(|e| e.to_string())?;
+        std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-WindowStyle",
+                "Hidden",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                &script_path.to_string_lossy(),
+            ])
+            .spawn()
+            .map_err(|e| format!("Falha ao iniciar aplicador de atualização: {e}"))?;
+
+        Ok(json!({
+            "applied": true,
+            "scheduled": true,
+            "restart": restart,
+            "version": version,
+            "installDir": install_dir.to_string_lossy(),
+            "stagingDir": staging_dir.to_string_lossy()
+        }))
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = restart;
+        Ok(json!({
+            "applied": false,
+            "scheduled": false,
+            "version": version,
+            "installDir": install_dir.to_string_lossy(),
+            "stagingDir": staging_dir.to_string_lossy(),
+            "message": "Auto-apply script is implemented for Windows; install manually from stagingDir."
+        }))
+    }
 }
 
 pub fn escape_ps_single_quoted(input: &str) -> String {
@@ -6794,15 +7406,47 @@ mod tests {
         assert_eq!(entries[0]["info"]["experimental"]["permissionMode"], "interactive");
         assert_eq!(entries[0]["info"]["shell"], "pwsh.exe");
         assert_eq!(entries[1]["type"], "directory");
-        // AutoMode roundtrip: patch -> config() -> entries (TUI/Web UI path).
+        // AutoMode & Auto Thinking roundtrip: patch -> config() -> entries (TUI/Web UI path).
         engine
-            .patch_config_v2(&json!({ "automode": { "enabled": true, "tier": "balanced" } }))
+            .patch_config_v2(&json!({
+                "automode": {
+                    "enabled": true,
+                    "tier": "balanced",
+                    "thinkingRouting": true,
+                    "selectedModels": ["openai/gpt-6-luna", "github-copilot/claude-sonnet-5"]
+                }
+            }))
             .unwrap();
         assert!(engine.config().automode.enabled);
         assert_eq!(engine.config().automode.tier, "balanced");
+        assert!(engine.config().automode.thinking_routing);
+        assert_eq!(
+            engine.config().automode.selected_models.as_deref(),
+            Some(&["openai/gpt-6-luna".to_string(), "github-copilot/claude-sonnet-5".to_string()][..])
+        );
         let entries = engine.config_entries_v2(None);
         assert_eq!(entries[0]["info"]["experimental"]["automode"]["enabled"], true);
         assert_eq!(entries[0]["info"]["experimental"]["automode"]["tier"], "balanced");
+        assert_eq!(entries[0]["info"]["experimental"]["automode"]["thinkingRouting"], true);
+        assert_eq!(
+            entries[0]["info"]["experimental"]["automode"]["selectedModels"][0],
+            "openai/gpt-6-luna"
+        );
+        let sub_meta = subagent_metadata_with_model(
+            "ses_sub",
+            "explore",
+            "Explore",
+            "scan auth",
+            "running",
+            &ModelRef {
+                id: "gpt-6-luna".to_string(),
+                provider_id: "openai".to_string(),
+                variant: Some("high".to_string()),
+            },
+            Some("GPT-6 Luna"),
+        );
+        assert_eq!(sub_meta["modelName"], "GPT-6 Luna");
+        assert_eq!(sub_meta["variant"], "high");
 
         let _ = fs::remove_dir_all(root);
     }
@@ -6840,5 +7484,19 @@ mod tests {
         assert_eq!(deleted.additions, 0);
         assert_eq!(deleted.deletions, 1);
         assert!(deleted.patch.contains("-bye\n"));
+
+        assert!(is_newer_version("0.2.0", "0.1.0"));
+        assert!(is_newer_version("v0.2.1", "0.2.0"));
+        assert!(is_newer_version("0.2.0", "0.2.0-beta.1"));
+        assert!(!is_newer_version("0.1.0", "0.2.0"));
+        assert!(!is_newer_version("0.2.0", "0.2.0"));
+        let sums = parse_sha256sums(
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  OnethyCode.exe\n\
+             # comment\n\
+             0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef *web-ui.zip\n",
+        );
+        assert_eq!(sums.len(), 2);
+        assert!(sums.contains_key("onethycode.exe"));
+        assert!(sums.contains_key("web-ui.zip"));
     }
 }

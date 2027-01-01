@@ -1,14 +1,43 @@
-# OnethyCode (100% Rust)
+<div align="center">
 
-Plataforma de desenvolvimento assistido por IA reescrita em **Rust puro** — **zero Electron**, **zero Node.js/Bun em tempo de execução** e inicialização instantânea com WebView2 nativo no Windows.
+# OnethyCode
+
+### Engenharia de software com IA — do planejamento ao código verificado.
+
+**Seu workspace open source de desenvolvimento com IA — no aplicativo Desktop nativo, na Web UI e no terminal (CLI/TUI).**
+
+AutoMode & Auto Pensamento · Subagentes paralelos · 85 ferramentas nativas · Navegador CEF integrado · Inspetor de Contexto · Revisão de Código · Customizações & Hooks · Auto-Update verificado
+
+[![Licença MIT](https://img.shields.io/badge/Licen%C3%A7a-MIT-C8A45D?style=flat-square)](LICENSE)
+[![Versão](https://img.shields.io/github/v/release/danie2022157-ui/onethy-code-rust?style=flat-square&label=Vers%C3%A3o&color=161616)](https://github.com/danie2022157-ui/onethy-code-rust/releases/latest)
+[![Interface](https://img.shields.io/badge/Interface-Desktop%20%2B%20Web%20%2B%20TUI%20%2B%20CLI-2563EB?style=flat-square)](#interface-e-comandos)
+[![Ferramentas](https://img.shields.io/badge/Ferramentas%20Nativas-85-10B981?style=flat-square)](#3-85-ferramentas-nativas-e-controle-de-permissões)
+
+<a href="https://github.com/danie2022157-ui/onethy-code-rust/releases/latest"><img src="https://img.shields.io/badge/Download-Windows%20x64-C8A45D?style=for-the-badge&logo=windows&logoColor=white" alt="Download OnethyCode para Windows" /></a>
+<a href="https://github.com/danie2022157-ui/onethy-code-rust/releases/latest"><img src="https://img.shields.io/github/v/release/danie2022157-ui/onethy-code-rust?style=for-the-badge&label=Release&color=161616" alt="Última release" /></a>
+
+<br /><br />
+
+<img src="docs/screenshots/01-home-workspace.png" width="94%" alt="OnethyCode — Workspace principal com sessões, projetos, customizações e composer inteligente" />
+
+**Planeje. Pesquise. Programe. Navegue. Teste. Revise. Continue.**
+
+[Começar](#comece-em-minutos) · [Capturas de Tela](#galeria-da-interface) · [Funcionalidades](#funcionalidades-em-detalhes) · [Subagentes & AutoMode](#2-automode-omni-fusion-e-auto-pensamento) · [Navegador Nativo](#4-navegador-nativo-integrado-browser-engine-cef) · [Arquitetura](#arquitetura-do-sistema) · [Atualizações](#sistema-de-atualizações) · [English](#english-overview)
+
+</div>
+
+> [!NOTE]
+> O **OnethyCode** é construído com motor nativo de alta performance (inicialização instantânea, zero Electron, zero Node.js/Bun em tempo de execução) e armazenamento local ACID. Provedores de IA e integrações MCP utilizam suas próprias credenciais e permissões explícitas.
 
 ---
 
-## Instalação no Windows (Produção)
+## Comece em minutos
 
-### Opção 1 — Comando rápido (PowerShell)
+### Windows — Instalação rápida (Desktop + Terminal)
 
-Instala automaticamente a versão mais recente (`OnethyCode.exe`, `onethy.exe` e `web-ui`), adiciona ao `PATH` do usuário e cria os atalhos no Menu Iniciar e na Área de Trabalho:
+**Opção 1 — Comando único no PowerShell (Recomendado)**
+
+Baixa a última release do GitHub, valida a integridade via **SHA-256** (`SHA256SUMS.txt`), instala `OnethyCode.exe`, `onethy.exe` e `web-ui` em `%LOCALAPPDATA%\Programs\OnethyCode\` (com backup/rollback automático), registra o `PATH` do usuário e cria os atalhos no Menu Iniciar e na Área de Trabalho:
 
 ```powershell
 irm https://raw.githubusercontent.com/danie2022157-ui/onethy-code-rust/main/scripts/install.ps1 | iex
@@ -20,208 +49,431 @@ Para instalar uma versão específica ou sem abrir o app ao final:
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/danie2022157-ui/onethy-code-rust/main/scripts/install.ps1))) -Version v0.2.0 -NoLaunch
 ```
 
-### Opção 2 — Download manual (GitHub Releases)
+**Opção 2 — Download manual nas [Releases](https://github.com/danie2022157-ui/onethy-code-rust/releases/latest)**
 
-1. Acesse a página de [Releases](https://github.com/danie2022157-ui/onethy-code-rust/releases/latest).
-2. Baixe os três arquivos:
-   - `OnethyCode.exe` (aplicativo Desktop Tauri v2 / WebView2)
-   - `onethy.exe` (CLI, servidor HTTP/SSE e TUI nativa)
-   - `web-ui.zip` (interface Web empacotada)
-3. Extraia tudo para `%LOCALAPPDATA%\Programs\OnethyCode\` (com a pasta `web-ui\` ao lado dos executáveis).
-4. Execute `OnethyCode.exe` ou rode `onethy` no terminal.
+1. Baixe `OnethyCode.exe` (Desktop), `onethy.exe` (CLI/Servidor/TUI) e `web-ui.zip`.
+2. Extraia tudo para `%LOCALAPPDATA%\Programs\OnethyCode\` (com a pasta `web-ui\` ao lado dos executáveis).
+3. Execute `OnethyCode.exe` ou abra o terminal e digite `onethy`.
 
-### Opção 3 — Compilar pelo código-fonte
-
-**Pré-requisitos:**
-- [Rust](https://rustup.rs/) (`stable`)
-- Para o app Desktop (`onethy-desktop`): Visual Studio Build Tools (`Desktop development with C++`) e toolchain `x86_64-pc-windows-msvc`
-- Para recompilar a Web UI (`ui/`): [Bun](https://bun.sh/)
+**Opção 3 — Compilar pelo código-fonte**
 
 ```powershell
 git clone https://github.com/danie2022157-ui/onethy-code-rust.git
 cd onethy-code-rust
 
-# Verificar lint e testes
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-
-# Compilar CLI / Servidor / TUI
+# Compilar CLI, Servidor HTTP/SSE e TUI
 cargo build --release -p onethy-cli
 
-# Compilar Desktop nativo Tauri v2 (WebView2)
+# Compilar aplicativo Desktop nativo (WebView2)
 cargo build --release --manifest-path crates\onethy-desktop\Cargo.toml
-
-# (Opcional) Compilar Web UI independente
-cd ui
-bun install
-cd packages\app
-bun run build
 ```
+
+### Comandos essenciais após instalar
+
+```powershell
+onethy                     # Abre a TUI interativa no terminal
+onethy desktop             # Abre o aplicativo Desktop de produção
+onethy serve --port 4096   # Inicia o servidor HTTP/SSE/WebSocket local
+onethy update --check      # Verifica novas versões (SemVer)
+onethy update              # Baixa, valida SHA-256 e aplica atualização com rollback
+onethy doctor              # Diagnóstico completo do ambiente, modelos e navegador
+```
+
+---
+
+## Galeria da Interface
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/02-chat-session.png" alt="Chat com modelo ativo, nível de pensamento e ferramentas" />
+      <br /><sub><strong>Chat Inteligente</strong> — exibe o modelo ativo, nível de pensamento localizado (ex.: <em>Pensamento: Baixo</em>), raciocínio expansível, resumo de ferramentas e contagem de linhas criadas/editadas/excluídas.</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/03-context-inspector.png" alt="Inspetor de Contexto na sidebar unificada" />
+      <br /><sub><strong>Inspetor de Contexto</strong> — treemap visual, taxa de acerto de cache, gráfico por turno (Adic./Total/Cache) e detalhamento por categoria e regras.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/04-native-browser.png" alt="Navegador Nativo CEF na sidebar unificada" />
+      <br /><sub><strong>Navegador Nativo CEF</strong> — motor isolado sob demanda dentro da sidebar unificada, com abas, perfil anônimo, viewport responsivo, DevTools, seletor de elementos e 31 ferramentas de agente.</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/05-customizations.png" alt="Hub de Customizações — Agentes, Skills, MCP, Hooks e Plugins" />
+      <br /><sub><strong>Hub de Customizações</strong> — gestão centralizada de Agentes, Skills, Servidores MCP, Hooks, Instruções, Plugins, Canvases e Ferramentas.</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Sumário
+
+1. [O que é o OnethyCode?](#o-que-é-o-onethycode)
+2. [Visão geral das capacidades](#visão-geral-das-capacidades)
+3. [Funcionalidades em detalhes](#funcionalidades-em-detalhes)
+4. [Sistema de Subagentes e Orquestração](#sistema-de-subagentes-e-orquestração)
+5. [Memória, Contexto e Continuidade](#memória-contexto-e-continuidade)
+6. [Produção vs Desenvolvimento (`onethydev`)](#produção-vs-desenvolvimento-onethydev)
+7. [Sistema de Atualizações](#sistema-de-atualizações)
+8. [Interface e Comandos](#interface-e-comandos)
+9. [Arquitetura do Sistema](#arquitetura-do-sistema)
+10. [Segurança, Privacidade e Controle](#segurança-privacidade-e-controle)
+11. [Qualidade e Testes](#qualidade-e-testes)
+12. [Perguntas Frequentes](#perguntas-frequentes)
+13. [English Overview](#english-overview)
+
+---
+
+## O que é o OnethyCode?
+
+O **OnethyCode** é um ambiente completo de engenharia de software assistido por IA que une **modelos configuráveis, roteamento inteligente de modelo e esforço de raciocínio, subagentes paralelos, navegador nativo CEF, ferramentas locais e revisão de código** em uma arquitetura unificada.
+
+Ele apoia o ciclo real de engenharia: **entender o projeto → planejar → pesquisar → implementar → navegar/testar → revisar diffs → retomar contexto**.
+
+| Módulo | Responsabilidade |
+| :--- | :--- |
+| **Omni Fusion (AutoMode)** | Seleção automática de modelo por complexidade/tier e pool configurável (Fusion Matrix) |
+| **Auto Pensamento** | Escalonamento dinâmico de esforço de raciocínio (`low` / `medium` / `high` / `xhigh` / `max`) para agentes e subagentes |
+| **Subagentes Paralelos** | Delegação concorrente com `JoinSet`, sessões-filhas rastreáveis e limite seguro de profundidade |
+| **OnethyCode Browser Engine** | Motor CEF nativo isolado, WebSocket binário + WebGL, 31 ferramentas `browser_*`, handoff humano e DevTools |
+| **Memory Bank** | Memória persistente local por projeto (`.omnicode/memory-bank/`) e global do usuário |
+| **Omni Mission & Heal** | Grafo de tarefas com dependências, diagnóstico de erros e ciclos controlados de correção |
+| **Customizações & Hooks** | Descoberta automática de `AGENTS.md`/`ONETHY.md`/`CLAUDE.md`, Skills (`SKILL.md`), Agentes, MCPs e Hooks de ciclo completo |
+
+---
+
+## Visão geral das capacidades
+
+| Área | Funcionalidade | Destaques |
+| :--- | :--- | :--- |
+| **Desktop & Web UI** | App Desktop nativo (Tauri v2 / WebView2) + Web UI servida localmente | Zero Electron, tray, deep link `onethycode://`, seletores nativos de pasta/arquivo, notificações |
+| **Chat & Diffs** | Streaming SSE em tempo real com raciocínio expansível | Exibe **modelo ativo + nível de pensamento** em cada resposta, resumo de **arquivos criados/editados/excluídos** e contagem **`+linhas / -linhas`** |
+| **Seletor de Modelos** | Modal compacto com busca, favoritos, recentes e preview lateral | Cartão lateral com provedor, contexto e matriz de capacidades (Imagem, PDF, Áudio, Vídeo, Raciocínio, Ferramentas) + barra de esforço inferior |
+| **AutoMode & Auto Pensamento** | Roteamento independente de modelo e esforço no engine | Sincronizado entre Web UI, Desktop, TUI e API; aplicado consistentemente a **agentes principais e subagentes** |
+| **Sidebar Unificada** | Painel lateral único integrado à sessão | **Arquivos**, **Contexto** (treemap + gráfico + cache), **Navegador** (CEF), **Revisão Linha a Linha**, **Logs do Sistema**, **`/btw`** e **Terminal PTY** |
+| **Navegador Nativo CEF** | Motor Chromium/CEF dedicado sob demanda | Zero RAM até abrir aba, zero-copy BGRA + WebGL, abas persistentes/anônimas, perfis, Element Picker, DevTools e 31 tools `browser_*` |
+| **Internacionalização (i18n)** | Idioma global controlado pelas Configurações | Interface principal, badges do chat, cards de subagentes e todos os painéis (Navegador, Contexto, Revisão, Logs, `/btw`) seguem o idioma selecionado ao vivo |
+| **TUI Nativa** | Interface de terminal completa (`ratatui` + `crossterm`) | Sessões, `/auto`, `/models`, `/templates`, `/find`, `/pin`, `/tips`, reconexão segura |
+| **Auto-Update** | Verificação SemVer, download multi-artefato e apply atômico | Validação **SHA-256** (`SHA256SUMS.txt`), backup/rollback automático, `onethy update` e integração Desktop/Web |
+
+---
+
+## Funcionalidades em detalhes
+
+### 1. Modelos, Provedores e Seletor Inteligente
+
+- **Streaming SSE nativo** via TLS do sistema operacional (`native-tls` / SChannel no Windows):
+  - **OpenAI** (Chat Completions e **Responses API**, incluindo OAuth ChatGPT/Codex)
+  - **Anthropic** (Claude, com suporte a `thinking.budget_tokens`)
+  - **Google Gemini** (com suporte a `thinkingConfig`)
+  - **OpenRouter** (incluindo modelos `:free` e fallback automático quando tools não são suportadas)
+  - **GitHub Copilot** (Device Flow + sincronização dinâmica de catálogo)
+  - **Provedores personalizados e endpoints locais** (Ollama, proxies OpenAI-compatíveis, etc.)
+- **Modal de seleção de modelos otimizado**:
+  - Busca instantânea, seções de Favoritos, Recentes e por Provedor.
+  - **Painel lateral de detalhes** ao passar o mouse: Provedor, janela de Contexto formatada e checklist de capacidades (**Imagem**, **PDF**, **Áudio**, **Vídeo**, **Raciocínio**, **Ferramentas**).
+  - **Barra segmentada de esforço** na base (`Low` · `Medium` · `High` · `XHigh` · `Max`) para ajuste imediato.
+- **Transparência total no chat**:
+  - Cada resposta do assistente exibe o **agente, modelo usado e badge de esforço de pensamento** (no idioma configurado).
+  - Alterações de arquivos exibem resumo automático (`arquivos criados · editados · excluídos`) com total **`+N / -M`** e badges por arquivo.
+
+### 2. AutoMode (Omni Fusion) e Auto Pensamento
+
+O roteamento vive centralizado no engine (`crates/onethy-core/src/automode.rs`) e é sincronizado automaticamente via `PATCH /api/config` sempre que alterado na Web UI, Desktop ou TUI:
+
+| AutoMode (Modelo) | Auto Pensamento | Agente Principal | Subagentes |
+| :---: | :---: | :--- | :--- |
+| **OFF** | **OFF** | Mantém modelo manual + esforço manual exatos | Herdam modelo e esforço exatos do turno pai |
+| **OFF** | **ON** | Mantém modelo manual e roteia apenas o esforço pelo prompt | Herdam modelo pai e roteiam esforço pelo prompt do subagente |
+| **ON** | **OFF** | Roteia modelo por complexidade/tier/pool, mantém esforço manual | Roteiam modelo pelo prompt do subagente (no pool/tier), mantêm esforço |
+| **ON** | **ON** | Roteia **modelo e esforço** dinamicamente por complexidade | Roteiam **modelo e esforço** independentemente por tarefa |
+
+- **Fusion Matrix (Pool de modelos permitidos)**: os modelos permitidos configurados na UI são sincronizados com o backend (`selectedModels`) e respeitados tanto no agente principal quanto nos subagentes.
+- **Níveis (Tiers)**: `Auto` (por complexidade), `Efficiency` (rápido/econômico), `Balanced` (uso geral) e `Intelligence` (raciocínio pesado).
+
+### 3. 85 Ferramentas Nativas e Controle de Permissões
+
+O catálogo nativo registra **85 ferramentas** (13 base + 31 estendidas + 10 avançadas + 31 de navegador), além de ferramentas dinâmicas de servidores **MCP** conectados:
+
+| Grupo | Exemplos de Ferramentas |
+| :--- | :--- |
+| **Arquivos & Edição** | `read_file`, `write_file`, `edit_file`, `delete_file`, `apply_patch`, `list_dir`, `glob`, `grep`, `file_diff` |
+| **Execução & Sistema** | `shell`, `todo`, `question`, `schedule`, `desktop_control` |
+| **Web & Mídia** | `webfetch`, `websearch`, `generate_image` |
+| **Delegação & Missões** | `subagent`, `omni_mission`, `omni_bus` |
+| **Engenharia & Git** | `git_status`, `git_diff`, `omni_checkpoint`, `omni_commit`, `omni_intelligence`, `omni_heal` |
+| **Memória & Extensões** | `memory_*`, `omni_memory`, `skill`, `omni_mcp`, `mcp_resource` |
+| **Navegador CEF (31)** | `browser_navigate`, `browser_snapshot`, `browser_click`, `browser_fill`, `browser_type`, `browser_press`, `browser_select`, `browser_hover`, `browser_drag`, `browser_scroll`, `browser_wait_for`, `browser_dialog`, `browser_upload`, `browser_eval`, `browser_tabs`, `browser_handoff`, `browser_take_screenshot`, `browser_screenshot_diff`, `browser_pdf`, `browser_network`, `browser_console`, `browser_emulate`, `browser_recording`, `browser_demonstrate`, etc. |
+
+- **Modos de permissão sincronizados**: **Autopilot** (execução contínua) e **Interativo / Perguntar** (aprovação antes de ações sensíveis).
+- **Revert real por snapshot**: arquivos modificados ou criados antes de cada edição são fotografados e podem ser restaurados diretamente.
+
+### 4. Navegador Nativo Integrado (Browser Engine CEF)
+
+O navegador do OnethyCode usa um **motor CEF isolado** (`crates/onethy-browser`) servido via Gateway WebSocket binário (`browser_gateway.rs`) diretamente na sidebar unificada:
+
+- **Inicialização sob demanda (lazy)**: zero consumo de RAM/CPU até abrir uma aba.
+- **Renderização acelerada**: frames `BGRA8` zero-copy renderizados via **WebGL GPU shader**, coalescimento de mouse/scroll a 60 Hz (`requestAnimationFrame`) e ack imediato de frames.
+- **Colaboração Humano + Agente**:
+  - Abas persistentes e anônimas, múltiplos perfis isolados, favoritos, histórico e detecção de portas locais.
+  - **Handoff interativo (`browser_handoff`)**: o agente pausa para login, 2FA ou CAPTCHA e retoma quando você confirma.
+  - **Seletor de Elementos (Element Picker)**: clique em qualquer componente da página e envie um comentário contextualizado direto para o chat.
+  - **DevTools embutido**: Console, Network e Cookies/Storage em tempo real.
+  - **Viewport responsivo**: alternância em 1 clique entre `Desktop`, `Tablet 768px` e `Mobile 390px`.
+
+### 5. Customizações, Instruções, Skills, MCP e Hooks
+
+- **Instruções de projeto e globais**: `AGENTS.md`, `ONETHY.md`, `CLAUDE.md` e instruções globais são injetados automaticamente no prompt do sistema a cada turno.
+- **Auto-load de Skills (`SKILL.md`)**: skills compatíveis com a intenção do prompt entram automaticamente no contexto (top 3 relevantes).
+- **Ciclo completo de Hooks (`hooks_runtime.rs`)**:
+  - `before_prompt` (`UserPromptSubmit`)
+  - `before_tool` (`PreToolUse` — suporta bloqueio real via `exit 2` ou `{"block": true}` e filtro por ferramenta via matcher regex/pipe)
+  - `after_tool` (`PostToolUse`)
+  - `after_prompt` (`Stop`)
+  - Botão **Testar Hook** direto na UI (`POST /api/hooks/test`).
+- **Servidores MCP (stdio e HTTP)** com teste de saúde, timeout de 10s, descoberta de tools e recursos.
+- **Diagnóstico de erros visível**: arquivos de agente/skill/instrução com erro de sintaxe aparecem listados em `GET /api/customizations/errors`.
+
+### 6. Idioma Global (Configurações)
+
+Toda a interface — incluindo a Web UI principal, o badge de esforço de pensamento no chat, os cards de subagentes, os resumos de diff, as guias da sidebar e os 5 painéis embutidos (**Navegador**, **Contexto**, **Revisão de Código**, **Logs do Sistema** e **`/btw`**) — sincroniza automaticamente com o idioma escolhido em **Configurações** (`oc_locale`), atualizando ao vivo sem precisar recarregar.
+
+---
+
+## Sistema de Subagentes e Orquestração
+
+Quando o agente principal precisa investigar múltiplas frentes ou delegar subtarefas especializadas, ele invoca a ferramenta `subagent`:
+
+```mermaid
+flowchart TD
+    U[Prompt do Usuário] --> P[Agente Principal · Sessão Pai]
+    P --> D{Múltiplos subagentes no mesmo passo?}
+    D -->|Sim| PAR[Dispatch Paralelo via tokio::JoinSet]
+    D -->|Não| SEQ[Execução Direta]
+    PAR --> R1[Subagente 1 · Sessão-Filha]
+    PAR --> R2[Subagente 2 · Sessão-Filha]
+    SEQ --> R1
+    R1 --> AM[AutoMode / Auto Pensamento por prompt da tarefa]
+    R2 --> AM
+    AM --> CARD[Card em tempo real no Chat: Agente · Tarefa · Modelo · Pensamento · Status]
+    CARD --> RET[Retorno consolidado ao Agente Principal]
+```
+
+- **Isolamento em sessão-filha real (`parent_id`)**: cada subagente cria sua própria sessão rastreável no armazenamento local, com histórico próprio, acesso às ferramentas de workspace/navegador/MCP e hooks ativos.
+- **Fan-out paralelo real**: múltiplas chamadas `subagent` no mesmo passo são executadas simultaneamente via `tokio::task::JoinSet`.
+- **Guarda de profundidade (`MAX_SUBAGENT_DEPTH = 2`)**: impede recursão infinita permitindo subagentes auxiliares controlados.
+- **Card transparente no chat**: exibe em tempo real `{Agente} · {Tarefa}` junto com `{Modelo} · {Pensamento} · {status}`.
+
+---
+
+## Memória, Contexto e Continuidade
+
+- **Inspetor de Contexto**: mostra uso percentual da janela de contexto, taxa de acerto de cache, treemap interativo, gráfico por mensagem (`Adic.` / `Total` / `Cache`), breakdown detalhado e exportação em JSON bruto.
+- **Memory Bank local**:
+  - Por projeto: `<projeto>/.omnicode/memory-bank/` (`project-brief.md`, `system-patterns.md`, `tech-context.md`, `active-context.md`).
+  - Global do usuário: `%APPDATA%\onethycode\memory\`.
+- **Sessões `/btw`**: perguntas rápidas paralelas sobre a conversa atual sem poluir o histórico principal da sessão.
+- **Armazenamento ACID em `redb`** com importação automática de dados legados (`onethy import-legacy`).
 
 ---
 
 ## Produção vs Desenvolvimento (`onethydev`)
 
-Os ambientes ficam completamente isolados para você usar o app de produção no dia a dia e abrir o modo dev apenas quando quiser testar mudanças:
+Os ambientes de produção e desenvolvimento ficam completamente isolados:
 
 | Ambiente | Como abrir | Porta | Pasta de dados |
 | :--- | :--- | :---: | :--- |
-| **Produção** | Atalho **OnethyCode** / `OnethyCode.exe` | `4096` | `%APPDATA%\onethycode` |
-| **Desenvolvimento** | Comando `onethydev` | `4097` | `%LOCALAPPDATA%\onethycode-dev` |
+| **Produção** | Atalho **OnethyCode** / `OnethyCode.exe` / `onethy` | `4096` | `%APPDATA%\onethycode` |
+| **Desenvolvimento** | `onethydev` | `4097` | `%LOCALAPPDATA%\onethycode-dev` |
 
-**Instalação (uma vez só):** de dentro da pasta do repositório, rode
+Para instalar o shim `onethydev` no Windows:
 
 ```powershell
 .\scripts\onethydev.ps1 install
 ```
 
-Isso cria o shim `onethydev.cmd` em `%USERPROFILE%\.local\bin` (adicionando essa pasta ao PATH do usuário se ainda não estiver lá) apontando para o `scripts\onethydev.ps1` deste repositório. Feche e reabra o terminal e depois é só rodar `onethydev` de qualquer pasta — ele sempre executa a versão atual do repo, sem cópia desatualizada. Se mover o repositório de lugar, rode `onethydev update` (ou o `install` de novo) para reapontar o shim.
-
-### Subcomandos do `onethydev`
-
-| Comando | O que faz |
+| Subcomando `onethydev` | O que faz |
 | :--- | :--- |
-| `onethydev` | **Padrão:** compila debug, abre o **shell desktop Tauri** (porta `4097`, dados dev, navegador nativo do agente) e hot-reload ao salvar `.rs`/`.html`/`.js`/`.css`/`Cargo.toml` |
-| `onethydev chrome` / `onethydev -Shell chrome` | Mesmo dev, mas janela Chrome/Edge `--app` (sem navegador nativo do agente) |
-| `onethydev tui` | Compila incrementalmente e abre a TUI nativa em Rust |
-| `onethydev desktop` | Compila/abre o shell Desktop Tauri dev uma vez, sem watcher (porta `4097`, dados dev, sem tocar produção) |
-| `onethydev ui` | Sobe o backend Rust + Vite HMR para editar a Web UI sem recompilar Rust |
-| `onethydev sync` | Compila `ui/packages/app` e sincroniza `dist` para `web-ui/` do repositório |
-| `onethydev logs` | Acompanha os logs estruturados em tempo real |
-| `onethydev doctor` | Executa diagnóstico completo do ambiente, servidor, modelos, agentes e ferramentas |
-| `onethydev install` / `onethydev update` | Instala/atualiza o shim `onethydev.cmd` em `%USERPROFILE%\.local\bin` apontando para este repositório (primeira vez: `.\scripts\onethydev.ps1 install`) |
+| `onethydev` | Compila debug, abre o shell Desktop dev na porta `4097` e ativa hot-reload automático |
+| `onethydev tui` | Compila incrementalmente e abre a TUI em modo dev |
+| `onethydev ui` | Sobe backend + Vite HMR para desenvolver a Web UI |
+| `onethydev sync` | Compila `ui/packages/app` e sincroniza para `web-ui/` |
+| `onethydev logs` / `doctor` | Acompanha logs estruturados ou executa diagnóstico |
 
-### Subcomandos do `onethy` (CLI de produção)
+---
+
+## Sistema de Atualizações
+
+O sistema de atualização do OnethyCode suporta **verificação SemVer real**, **validação de integridade SHA-256**, **staging multi-artefato** (`OnethyCode.exe`, `onethy.exe`, `web-ui.zip`) e **aplicação atômica com backup e rollback**:
+
+- **Pelo terminal (CLI)**:
+  ```powershell
+  onethy update --check      # Consulta a última release sem baixar
+  onethy update              # Baixa, valida SHA-256, substitui com backup e reinicia
+  onethy update --no-restart # Aplica a atualização sem reabrir o Desktop automaticamente
+  ```
+- **Pelo aplicativo Desktop / Web UI**:
+  - `GET /api/experimental/desktop/check-updates` — compara versão atual vs última release no GitHub (SemVer estrito, sem falsos alertas de downgrade) e retorna release notes e lista de artefatos.
+  - `POST /api/experimental/desktop/download-update` — baixa os artefatos em `%LOCALAPPDATA%\onethycode\updates\<tag>\` e valida todos os hashes contra `SHA256SUMS.txt`.
+  - `POST /api/experimental/desktop/apply-update` — realiza backup `.bak`, substitui os binários e `web-ui\` com rollback automático em caso de erro e reinicia o aplicativo.
+
+---
+
+## Interface e Comandos
+
+### Comandos da CLI (`onethy`)
 
 ```powershell
-onethy                     # Abre a interface principal / TUI
-onethy serve --port 4096   # Inicia o servidor HTTP/SSE local
-onethy doctor              # Verifica ambiente, ferramentas e conectividade
+onethy                                   # Abre a TUI nativa
+onethy desktop                           # Abre o aplicativo Desktop
+onethy serve --host 127.0.0.1 --port 4096 # Sobe servidor HTTP/SSE/WebSocket
+onethy run "explique este projeto"       # Execução headless de um prompt
+onethy update [--check] [--no-restart]   # Verifica e aplica atualizações
+onethy browser status                    # Estado do motor CEF nativo
+onethy browser install                   # Baixa/provisiona o motor CEF
+onethy agents list                       # Lista agentes configurados
+onethy skills list                       # Lista skills descobertas
+onethy memory list                       # Lista arquivos do Memory Bank
+onethy logs --follow                     # Acompanha logs em tempo real
+onethy service status                    # Estado do serviço em segundo plano
+onethy doctor                            # Diagnóstico completo do sistema
 ```
 
----
+### Comandos na TUI
 
-## Funcionalidades
-
-### Modelos, Provedores e Autenticação
-- Suporte nativo via streaming SSE usando TLS nativo do Windows (`native-tls` / SChannel):
-  - **OpenAI** (Chat Completions e **Responses API**)
-  - **Anthropic** (Claude)
-  - **Google Gemini**
-  - **OpenRouter** (incluindo modelos gratuitos `:free`, headers corretos, tratamento de erros de stream e fallback automático quando o modelo não suporta *tools*)
-  - **Endpoints locais / compatíveis** (ex.: Ollama)
-- **Anexos multimodais** (imagens/arquivos) enviados diretamente para OpenAI, Anthropic e Gemini.
-- **Conexão via API Key ou OAuth** (Device Flow para **OpenCode Console** e **GitHub Copilot**; PKCE loopback para **OpenRouter**, **OpenAI/ChatGPT**, **GitLab** e **Google** quando `GOOGLE_OAUTH_CLIENT_ID` estiver configurada).
-- Troca, ativação, renomeação e remoção de múltiplas credenciais por provedor com atualização instantânea via SSE (`integration.updated`).
-
-### AutoMode (Omni Fusion) — roteamento no engine
-
-O AutoMode vive no core (`crates/onethy-core/src/automode.rs`) e é aplicado pelo engine no início de cada turno, então TUI, Web UI, desktop e API roteiam igual. Configuração persistida em `automode: { enabled, tier }` (`auto` classifica por complexidade: simples → efficiency/low, complexo → intelligence/high; tiers forçados são respeitados). Desligado, o modelo manual é preservado exatamente. Subagentes também roteiam pela complexidade da própria tarefa. Ligar/trocar tier na Web UI ou na TUI (`/auto`) grava na config persistida.
-
-### Navegador nativo embutido (WebView Tauri) — 100% autossuficiente
-
-O navegador do OnethyCode é totalmente próprio: WebView nativo do sistema dentro do app desktop, controlado pelo agente pelas tools `browser_*`. Não precisa instalar navegador externo, extensão nem servidor MCP — confira o estado com `onethy browser status` (ou no `doctor`).
-A linguagem visual segue o modelo de estados do Browse: chip de grupo **🤖 Agentes** com contador (colapsável), badge **OFF/ON/RUN/WAIT** clicável como kill-switch (retomar a aba), faixa "Agente controlando esta aba" com botão **Parar**, indicadores de recording/network/console/demonstrate, abas marcadas **AGENTE/VOCÊ**, barra de endereço pill e card **✋ Sua vez** com **Continue/Cancelar** no handoff. Nada disso é injetado na página: vive na chrome UI nativa, acima do WebView.
-Na Web UI, o painel **Navegador** fica na sidebar da sessão (mesma de Contexto/Arquivos/Logs, menu de painéis): um iframe (`/api/browser-native/ui`) com barra de endereço que posiciona o WebView nativo sobre o painel. O painel também é executor da ponte (heartbeat + long-poll igual ao drawer, com claim atômico no server — se os dois estiverem vivos, só um executa cada comando), então as tools `browser_*` funcionam usando só a Web UI no desktop. Drawer e painel compartilham o estado (mesma origem): sessão de abas restaurada ao reabrir, favoritos (☆ na barra de endereço, ★ lista com remover) e permissões liberadas por origem. Fora do desktop, o painel mostra o estado da ponte do navegador nativo. No app desktop, o drawer **Navegador** também é um WebView nativo do sistema (WebView2 no Windows) e o agente controla a mesma aba pelas tools `browser_*` (ponte: fila de comandos no server local, UI desktop executa via Tauri, script estruturado na página devolve o resultado). Requer o app desktop aberto; sem ele, as tools retornam erro claro orientando abrir o desktop. Ações que mexem na página (click/fill/type/press/select/drag/dialog/upload/eval) pedem aprovação no modo interativo.
-
-| Tool | Estado |
-|---|---|
-| `browser_navigate` (navigate) | ✅ funciona |
-| `browser_snapshot` (snapshot) | ✅ funciona (outline + refs `e12`, `within`/`limit`, valores editáveis/senha não expostos) |
-| `browser_click` (click) | ✅ funciona (ref `e12`/seletor/texto/ponto; falha nomeando quem cobre o alvo, salvo `force`) |
-| `browser_fill` (fill) | ✅ funciona |
-| `browser_type` (type) | ✅ funciona |
-| `browser_press` (press) | ✅ funciona |
-| `browser_select` (select) | ✅ funciona |
-| `browser_hover` (hover) | ✅ funciona |
-| `browser_drag` (drag) | ⚠️ parcial (eventos HTML5/mouse; drag nativo de SO não) |
-| `browser_scroll` (scroll) | ✅ funciona |
-| `browser_wait_for` (wait_for) | ✅ funciona (texto/seletor/tempo) |
-| `browser_dialog` (dialog) | ⚠️ parcial (hook no início da página: status/accept/dismiss/auto + `prompt_value`; dialog anterior à instalação não é controlável) |
-| `browser_upload` (upload) | ✅ funciona (`path`/`paths`, input ou botão associado, 10MB/arquivo e 20MB total via DataTransfer) |
-| `browser_eval` / `browser_execute` (eval/execute) | ✅ funciona (com aprovação) |
-| `browser_back` / `browser_forward` / `browser_reload` | ✅ funciona |
-| `browser_tabs` (tabs) | ✅ funciona (abas reais list/new/close/activate, com owner/group e handoff esperando) |
-| `browser_status` (status) | ✅ funciona (badge ON/RUN/WAIT, ação ativa, handoff, network/console/recording) |
-| `browser_handoff` (handoff) | ✅ funciona de verdade (agente pausa em WAIT, card pede login/2FA/pagamento, **Continue** retoma, Cancelar retoma a aba, timeout 10min) |
-| `browser_screenshot` (screenshot) | ✅ funciona no Windows (WebView2 `CapturePreview` via COM, PNG em `.onethy-browser/` no workspace); fora do Windows, erro claro |
-| `browser_screenshot_diff` (screenshot_diff) | ✅ funciona (baseline gerenciado em `.onethy-browser`, changed_pixels/ratio/mean_delta + PNG diff vermelho) |
-| `browser_pdf` (pdf) | ✅ funciona no Windows (WebView2 `PrintToPdf` via COM); fora do Windows, erro claro |
-| `browser_network` (network) | ⚠️ parcial (hook fetch/XHR: start/list/stop/clear + HAR redigido sem headers/body; não pega documento inicial/imagens/WebSocket como CDP) |
-| `browser_recording` (recording) | ⚠️ parcial (frames PNG periódicos + `manifest.json` em `.onethy-browser/recording-*`; não é vídeo/áudio) |
-| `browser_console` (console) | ⚠️ parcial (hook de console/erros da página: start/list/stop/clear) |
-| `browser_emulate` (emulate) | ⚠️ parcial (color scheme, geolocation e viewport na página; user agent nativo não muda) |
-| `browser_demonstrate` (demonstrate) | ⚠️ parcial (grava cliques/fills/selects do usuário com valores sensíveis redigidos) |
-| `browser_settings` (settings) | ✅ funciona (grupo, cursor do agente, colapsar grupo) |
-| `browser_webmcp` (webmcp) | ⚠️ parcial (lista/chama tools WebMCP se a página oferecer) |
-
-Recursos do drawer e do painel: múltiplas abas (Ctrl+T, ✕ fecha, só a ativa visível) com título e favicon reais na tab strip, sessão restaurada ao reabrir o app (abas, URLs e aba ativa), favoritos persistidos, pop-ups/`target=_blank` abrindo como aba nova (só http/https, nunca janela solta) e permissões de site negadas por padrão (câmera/microfone/localização/notificações — o pedido negado mostra banner para liberar por origem, valendo no próximo pedido da página), perfil persistente (cookies/logins sobrevivem a fechar/abrir — pasta `browser-profile` nos dados do ambiente: dev em `%LOCALAPPDATA%\onethycode-dev\browser-profile`, produção no app data: Windows `%APPDATA%\<bundle>\browser-profile`, macOS `~/Library/Application Support/<bundle>/browser-profile`, Linux `~/.local/share/<bundle>/browser-profile`), downloads para a pasta Downloads do usuário com aviso de início/fim na linha de status, buscar na página (Ctrl+F, Enter/Shift+Enter, Esc), zoom por aba (botões +/−, Ctrl+/Ctrl−, Ctrl+scroll; `set_zoom` nativo do Tauri), histórico local com sugestões ao focar a barra de endereço, e barra de endereço sincronizada por eventos de navegação do Tauri (`on_navigation`/`on_page_load`). Fechar o drawer mantém as abas vivas (só esconde os WebViews).
-
-Limites honestos: páginas com CSP muito restritiva podem bloquear o retorno do script injetado (a tool dá timeout claro) e o reporte de título/favicon; screenshot/pdf só no Windows (WebView2 CapturePreview/PrintToPdf); network/console/demonstrate são hooks na página (fetch/XHR/console/eventos), não CDP — documento inicial, imagens, scripts, WebSocket e frames de outra origem podem faltar, e HAR sai sem headers/body com URLs redigidas; recording é sequência de frames PNG com manifesto, não vídeo nem áudio; emulate não troca o user agent nativo; permissão liberada vale no próximo pedido da página (o pedido atual já foi negado); drawer e painel usando a mesma aba ao mesmo tempo disputam os bounds do WebView (último a sincronizar vence) — o claim de comandos do agente, esse sim, é atômico.
-
-### Performance das rotas pesadas
-
-`/api/vcs` tem cache por diretório + fingerprint do `.git` (HEAD/origin-HEAD/packed-refs, TTL 10s) e comandos git em paralelo no miss. `/api/agent`, `/api/skill`, `/api/command` e `/api/reference` usam cache tipado `Arc` com fingerprint por mtime das pastas de customização (invalida ao criar/editar agente/skill/comando), locks singleflight por chave (discovery em paralelo, sem serializar) e pré-aquecimento em background na subida do server. `context/breakdown` tem cache por sessão+updated+fingerprint (TTL 5s) para o polling da UI. Medido localmente (Linux, build debug, mediana após a 1ª chamada): `/api/vcs` 2,3ms, `/api/agent` 2,8ms, `/api/skill` 2,1ms, `/api/reference` 2,4ms, breakdown 2,1ms — no Windows os misses são mais caros, por isso o cache/pré-aquecimento importam mais lá.
-
-### TUI Nativa em Rust (`onethy-tui`)
-- Construída com `ratatui` + `crossterm` seguindo o visual clássico do OnethyCode.
-- Suporte a sessões, troca de modelos, paleta de comandos, renderização de markdown, indicadores de status e recuperação segura caso o servidor desconecte (sem perder o texto digitado).
-- **Facilidade de uso:** onboarding no primeiro uso (sem provedor/modelo, a TUI orienta conectar em `/models`), erros acionáveis (401/429/modelo/rede/contexto viram próximo passo em PT-BR), `/templates` com prompts prontos (bug, feature, review, explain, test, refactor), `/find <texto>` busca em todas as sessões, `/pin` fixa a sessão atual (📌 primeiro em `/sessions`, persistido), `/tips` com dicas rápidas, sino + duração ao concluir tarefa longa (≥30s) e ajuda (`?`/`/help`) com os comandos novos.
-
-### Desktop Nativo Tauri v2 (`onethy-desktop`)
-- Baseado no **WebView2 nativo do Windows** (zero Electron, binário leve e rápido).
-- Ícone na bandeja do sistema (*tray*), notificações nativas, protocolo de deep link `onethycode://`, seletores nativos de pasta/arquivos, abertura no Explorer/VS Code/Cursor/Windows Terminal, suporte a SSH e verificador/downloader de atualizações via GitHub Releases.
-
-### Customizações (agentes, skills, MCPs, hooks)
-- **Skill carrega sozinha:** quando o prompt combina com o nome, as `keywords:` do frontmatter ou a descrição de uma skill (match por palavra inteira, sem acento/caixa), o conteúdo do `SKILL.md` entra no contexto do turno (top 3, com limite de tamanho e nota de qual skill carregou) — vale na TUI, Web UI e desktop, via engine. Sem match, a skill continua só listada.
-- **Agente por projeto:** `.onethy/agents/*.md` do workspace entra junto dos globais e vence em conflito de id; o conhecimento viaja com o repo.
-- **Erro visível:** agente/skill/instrução com parse quebrado aparece na tela de Customizações com arquivo e motivo (`GET /api/customizations/errors`), em vez de sumir.
-- **MCP com saúde:** status honesto por servidor (`configured` até testar, `connected` com nº de tools, `error` com o motivo) e botão **Testar** com timeout de 10s (`POST /api/mcp/:name/test`).
-- **Galeria + export/import:** templates PT-BR embutidos (agentes Revisor/Arquiteto/Documentador, skills Revisão/Testes/Git Seguro) instaláveis num clique; exportar customizações em JSON **sem segredos** (sem API keys, comandos de hook redigidos) e importar com validação de caminho (sem path traversal).
-- **Hook rodar agora:** botão na tela de Hooks executa o hook configurado com payload de exemplo e mostra stdout/stderr/exit code (`POST /api/hooks/test` com `name`).
-
-### Agentes, Ferramentas e Persistência
-- **Loop de agente multi-step** com modos **Autopilot** (execução automática) e **Interativo** (aprovação de permissões).
-- **Ferramentas de workspace:** `read_file`, `write_file`, `edit_file`, `list_dir`, `glob`, `grep`, `shell`, `git_status`, `git_diff`, `memory_*` e suporte a servidores MCP externos (stdio/HTTP) e cliente WebSocket.
-- **Revert com snapshot real de arquivos** (restaura arquivos modificados/criados no disco para o estado anterior).
-- **File watcher em tempo real** (`notify`) emitindo eventos SSE ao alterar arquivos no projeto.
-- **Terminal PTY integrado** e **SSH** com leitura automática de `~/.ssh/config`.
-- **Automações e agendador** (`in`, `every` e expressões `cron`).
-- **Logs estruturados e organizados** com redação automática de segredos, filtro por origem/nível/busca e exportação.
-- **Banco local ACID em Rust (`redb`)** e **Global Memory Bank** (`%APPDATA%\onethycode\memory`) com importação de dados legados SQLite.
+| Comando | Finalidade |
+| :--- | :--- |
+| `/help` ou `?` | Lista comandos e atalhos disponíveis |
+| `/models` | Seleciona provedor, modelo e esforço de raciocínio |
+| `/auto` | Liga/desliga AutoMode (Omni Fusion) e alterna tier |
+| `/sessions` | Lista, retoma e gerencia sessões (com `/pin` para fixar) |
+| `/find <texto>` | Busca em todas as sessões salvas |
+| `/templates` | Prompts prontos (bug, feature, review, explain, test, refactor) |
+| `/tips` | Dicas rápidas de produtividade |
 
 ---
 
-## Arquitetura do Workspace
+## Arquitetura do Sistema
+
+```mermaid
+flowchart TD
+    U[Desenvolvedor] --> DESK[Desktop Tauri v2 / WebView2]
+    U --> WEB[Web UI SolidJS]
+    U --> TUI[TUI Nativa Ratatui]
+    U --> CLI[CLI onethy]
+    DESK --> SRV[Servidor HTTP / SSE / WS · Axum]
+    WEB --> SRV
+    TUI --> SRV
+    CLI --> CORE[OnethyEngine · Core]
+    SRV --> CORE
+    CORE --> AUTO[AutoMode & Auto Pensamento]
+    CORE --> SUB[Subagentes Paralelos · JoinSet]
+    CORE --> PROV[Provedores SSE · OpenAI / Anthropic / Gemini / OpenRouter / Copilot]
+    CORE --> TOOLS[85 Ferramentas Nativas + MCP + Hooks]
+    CORE --> STORE[Armazenamento ACID redb + Memory Bank]
+    TOOLS --> CEF[Browser Engine CEF · Gateway WS Binário]
+    CORE --> UPD[Auto-Updater · SemVer + SHA-256 + Rollback]
+```
+
+### Estrutura do Workspace
 
 | Crate / Pasta | Responsabilidade |
 | :--- | :--- |
-| `crates/onethy-protocol` | Modelos de domínio compartilhados, eventos SSE, schemas v2 de provedores, integrações, sessões e MCP |
-| `crates/onethy-storage` | Banco local ACID (`redb`), `config.toml`, Memory Bank, descoberta de customizações e importação SQLite legada |
-| `crates/onethy-tools` | Ferramentas de arquivo, busca, shell, Git, memória, missões/cura e guard de permissões |
-| `crates/onethy-providers` | Catálogo de modelos e clientes streaming SSE (OpenAI Chat/Responses, Anthropic, Gemini, OpenRouter) |
-| `crates/onethy-core` | Engine de sessão v2, loop de agente, OAuth (Device Flow + PKCE), snapshots, watcher, PTY, SSH, logs, scheduler e updater |
-| `crates/onethy-server` | Servidor HTTP/SSE/WebSocket (`axum` + `tokio`), API v2 completa |
+| `crates/onethy-protocol` | Schemas v2, eventos SSE, tipos de sessão, provedores, AutoMode e MCP |
+| `crates/onethy-storage` | Banco ACID (`redb`), `config.toml`, Memory Bank, descoberta de customizações e importação legada |
+| `crates/onethy-browser` | Motor nativo CEF, CDP, sessões/abas/perfis, permissões, frames BGRA e provisionamento |
+| `crates/onethy-tools` | 85 ferramentas nativas (workspace, shell, Git, memória, missões, 31 tools de navegador) e permissões |
+| `crates/onethy-providers` | Catálogo dinâmico e clientes streaming SSE com parâmetros de esforço de raciocínio por provedor |
+| `crates/onethy-core` | Engine de sessão v2, subagentes paralelos, AutoMode/Auto Pensamento, OAuth, snapshots, hooks, PTY, SSH, logs, scheduler e updater |
+| `crates/onethy-server` | Servidor HTTP/SSE/WebSocket (`axum`), Browser Gateway, painéis embutidos (Navegador, Contexto, Revisão, Logs, `/btw`) |
 | `crates/onethy-tui` | Interface de terminal nativa (`ratatui` + `crossterm`) |
-| `crates/onethy-cli` | Binário standalone `onethy.exe` (CLI, servidor, TUI e diagnóstico) |
-| `crates/onethy-desktop` | Shell Desktop nativo Tauri v2 (`OnethyCode.exe`, WebView2, tray, notificações, deep link) |
-| `ui/` | Workspace independente da Web UI (SolidJS + Vite) |
+| `crates/onethy-cli` | Binário standalone `onethy.exe` |
+| `crates/onethy-desktop` | Aplicativo Desktop nativo Tauri v2 (`OnethyCode.exe`) |
+| `ui/` | Código-fonte da Web UI (SolidJS + Vite) |
+| `scripts/` | `install.ps1` (instalador produção com SHA-256) e `onethydev.ps1` (ambiente dev isolado) |
 
 ---
 
-## Verificação e Desenvolvimento
+## Segurança, Privacidade e Controle
+
+1. **Permissões explícitas**: modo Interativo solicita aprovação para ações sensíveis; Autopilot pode ser alternado por projeto ou globalmente.
+2. **Redação automática de segredos**: chaves de API e tokens são redigidos nos logs estruturados e na exportação de customizações.
+3. **Verificação de integridade**: downloads de atualização e do motor CEF são validados por SHA-256 antes da aplicação.
+4. **Isolamento de diretórios**: produção (`%APPDATA%\onethycode`) e desenvolvimento (`%LOCALAPPDATA%\onethycode-dev`) nunca compartilham banco de dados nem perfis de navegador.
+5. **Hooks com bloqueio seguro**: hooks `before_tool` podem vetar chamadas de ferramenta antes da execução.
+
+---
+
+## Qualidade e Testes
 
 ```powershell
-# Lint rigoroso (zero warnings)
+# Lint rigoroso (zero warnings em todos os alvos)
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Suíte de testes de todos os crates
+# Suíte de testes do workspace
 cargo test --workspace
-
-# Atualizar apenas a build de desenvolvimento
-cargo build -p onethy-cli
 ```
 
-## Licença
+---
 
-Distribuído sob a licença **MIT**.
+## Perguntas Frequentes
+
+<details>
+<summary><strong>O OnethyCode precisa de Node.js, Bun ou Electron para rodar?</strong></summary>
+
+Não. A instalação de produção utiliza apenas executáveis nativos (`OnethyCode.exe` e `onethy.exe`) + `web-ui` estática. O Desktop usa o WebView2 nativo do Windows.
+
+</details>
+
+<details>
+<summary><strong>O AutoMode e o Auto Pensamento funcionam também para subagentes?</strong></summary>
+
+Sim. Quando ativados, tanto o agente principal quanto cada subagente roteiam modelo (respeitando o tier e o pool da Fusion Matrix) e/ou esforço de raciocínio de acordo com a complexidade da própria tarefa. Quando desativados, o modelo e o esforço selecionados manualmente são preservados sem alteração.
+
+</details>
+
+<details>
+<summary><strong>Como o Navegador Nativo funciona sem consumir memória o tempo todo?</strong></summary>
+
+O motor CEF só é iniciado quando você abre a primeira aba ou quando o agente invoca uma ferramenta `browser_*`. Antes disso, o consumo é zero.
+
+</details>
+
+<details>
+<summary><strong>Como atualizar o OnethyCode?</strong></summary>
+
+Execute `onethy update` no terminal ou use o verificador de atualizações no aplicativo. Ele compara versões por SemVer, valida os arquivos com `SHA256SUMS.txt`, faz backup antes de substituir e reverte automaticamente se algo falhar.
+
+</details>
+
+---
+
+## English Overview
+
+**OnethyCode** is an open-source, native AI software engineering workspace spanning a lightweight **Tauri v2 Desktop app**, **Web UI**, **Terminal TUI**, and **CLI** — with zero Electron and zero Node.js/Bun runtime overhead.
+
+**Highlights:**
+- **AutoMode (Omni Fusion) & Auto Thinking**: independent model routing (with configurable Fusion Matrix pool & tiers) and dynamic reasoning effort routing (`low` / `medium` / `high` / `xhigh` / `max`) across both main agents and parallel subagents.
+- **Chat Transparency**: every assistant reply displays the active model and localized reasoning effort badge; file edits show created/edited/deleted counts with `+additions / -deletions`.
+- **85 Native Tools + MCP + Full Hooks Lifecycle**: workspace editing with real file-snapshot revert, shell/PTY, Git, Memory Bank, `AGENTS.md`/`ONETHY.md`/`CLAUDE.md` auto-injection, `SKILL.md` auto-loading, and `before_prompt` / `before_tool` (blocking) / `after_tool` / `after_prompt` hooks.
+- **Integrated Native CEF Browser**: lazy-started isolated CEF engine with WebGL GPU rendering, 31 `browser_*` agent tools, human-in-the-loop handoff, Element Picker, responsive viewports, and DevTools inside the unified right sidebar.
+- **Verified Auto-Updater**: strict SemVer checks, multi-asset download (`OnethyCode.exe`, `onethy.exe`, `web-ui.zip`), `SHA256SUMS.txt` verification, backup/rollback atomic apply, and `onethy update`.
+- **Live Settings Localization**: full UI, chat metadata, and all embedded panels dynamically follow the language configured in Settings.
+
+**Quick Install (Windows PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/danie2022157-ui/onethy-code-rust/main/scripts/install.ps1 | iex
+```
+
+---
+
+<div align="center">
+
+**OnethyCode — desenvolva com mais contexto, ferramentas e controle.**
+
+Licença [MIT](LICENSE) · [Releases](https://github.com/danie2022157-ui/onethy-code-rust/releases) · [Issues](https://github.com/danie2022157-ui/onethy-code-rust/issues)
+
+</div>

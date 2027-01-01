@@ -2671,6 +2671,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "onethy-browser"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "flate2",
+ "hex",
+ "png",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uds_windows",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "onethy-core"
 version = "0.2.0"
 dependencies = [
@@ -2680,6 +2701,7 @@ dependencies = [
  "dirs 5.0.1",
  "futures-util",
  "ignore",
+ "onethy-browser",
  "onethy-protocol",
  "onethy-providers",
  "onethy-storage",
@@ -2707,8 +2729,6 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tokio",
- "webview2-com",
- "windows",
 ]
 
 [[package]]
@@ -2747,6 +2767,7 @@ dependencies = [
  "dirs 5.0.1",
  "futures-util",
  "ignore",
+ "onethy-browser",
  "onethy-core",
  "onethy-protocol",
  "onethy-storage",
@@ -2792,6 +2813,7 @@ dependencies = [
  "futures-util",
  "globset",
  "ignore",
+ "onethy-browser",
  "onethy-protocol",
  "onethy-storage",
  "png",

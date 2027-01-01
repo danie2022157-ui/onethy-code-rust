@@ -690,11 +690,11 @@ async fn review_ui_page() -> Html<&'static str> {
 async fn logs_ui_page() -> Html<&'static str> {
     Html(
         r#"<!doctype html>
-<html lang="pt-BR">
+<html lang="en">
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>Logs do Sistema — OnethyCode</title>
+<title>System Logs — OnethyCode</title>
 <style>
 :root{--bg:#111318;--surf:#171a21;--surf2:#1f232d;--bd:#2a2f3b;--fg:#e6e9ef;--mut:#8e98aa;--acc:#38bdf8;--err:#f87171;--warn:#fbbf24;--ok:#34d399}
 :root[data-theme="light"]{--bg:#f8fafc;--surf:#fff;--surf2:#f1f5f9;--bd:#e2e8f0;--fg:#0f172a;--mut:#64748b;--acc:#0284c7;--err:#dc2626;--warn:#b45309;--ok:#059669}
@@ -712,36 +712,59 @@ input{flex:1;min-width:120px}
 </head>
 <body>
 <div class="bar">
-  <select id="lvl"><option value="">Todos níveis</option><option value="ERROR">ERROR</option><option value="WARN">WARN</option><option value="INFO">INFO</option><option value="DEBUG">DEBUG</option></select>
-  <input id="q" placeholder="Filtrar logs..." />
-  <button class="btn" id="btnRef">Atualizar</button>
-  <button class="btn" id="btnExp">Exportar</button>
-  <button class="btn" id="btnClr">Limpar</button>
+  <select id="lvl"><option value="" id="optAll">All levels</option><option value="ERROR">ERROR</option><option value="WARN">WARN</option><option value="INFO">INFO</option><option value="DEBUG">DEBUG</option></select>
+  <input id="q" placeholder="Filter logs..." />
+  <button class="btn" id="btnRef">Refresh</button>
+  <button class="btn" id="btnExp">Export</button>
+  <button class="btn" id="btnClr">Clear</button>
 </div>
-<div class="body" id="out">Carregando logs...</div>
+<div class="body" id="out">Loading logs...</div>
 <script>
 const $=id=>document.getElementById(id);
+function getLang(){
+  try{const m=(document.cookie||'').match(/(?:^|;\s*)oc_locale=([^;]+)/);if(m)return decodeURIComponent(m[1]).toLowerCase()}catch(_){}
+  try{const r=localStorage.getItem('opencode.global.dat:language');if(r){const p=JSON.parse(r);if(p&&p.locale)return String(p.locale).toLowerCase()}}catch(_){}
+  try{const pl=window.parent&&window.parent.document&&window.parent.document.documentElement.lang;if(pl)return pl.toLowerCase()}catch(_){}
+  return(document.documentElement.lang||navigator.language||'en').toLowerCase();
+}
+const I18N={
+  en:{title:'System Logs — OnethyCode',all:'All levels',filter:'Filter logs...',refresh:'Refresh',exp:'Export',clear:'Clear',loading:'Loading logs...',empty:'No logs found.',err:'Error loading logs: ',exported:'Exported: '},
+  pt:{title:'Logs do Sistema — OnethyCode',all:'Todos os níveis',filter:'Filtrar logs...',refresh:'Atualizar',exp:'Exportar',clear:'Limpar',loading:'Carregando logs...',empty:'Nenhum log encontrado.',err:'Erro ao carregar logs: ',exported:'Exportado: '},
+  es:{title:'Registros del Sistema — OnethyCode',all:'Todos los niveles',filter:'Filtrar registros...',refresh:'Actualizar',exp:'Exportar',clear:'Limpiar',loading:'Cargando registros...',empty:'No se encontraron registros.',err:'Error al cargar registros: ',exported:'Exportado: '},
+  fr:{title:'Journaux Système — OnethyCode',all:'Tous les niveaux',filter:'Filtrer les journaux...',refresh:'Actualiser',exp:'Exporter',clear:'Effacer',loading:'Chargement des journaux...',empty:'Aucun journal trouvé.',err:'Erreur de chargement : ',exported:'Exporté : '},
+  de:{title:'Systemprotokolle — OnethyCode',all:'Alle Ebenen',filter:'Protokolle filtern...',refresh:'Aktualisieren',exp:'Exportieren',clear:'Leeren',loading:'Protokolle werden geladen...',empty:'Keine Protokolle gefunden.',err:'Fehler beim Laden: ',exported:'Exportiert: '}
+};
+function curDict(){const l=getLang();if(l==='br'||l.startsWith('pt'))return I18N.pt;if(l.startsWith('es'))return I18N.es;if(l.startsWith('fr'))return I18N.fr;if(l.startsWith('de'))return I18N.de;return I18N.en;}
+let lastLang='';
+function applyLang(){
+  const l=getLang();if(l===lastLang)return;lastLang=l;
+  const d=curDict();
+  document.documentElement.lang=l;document.title=d.title;
+  $('optAll').textContent=d.all;$('q').placeholder=d.filter;
+  $('btnRef').textContent=d.refresh;$('btnExp').textContent=d.exp;$('btnClr').textContent=d.clear;
+}
 function syncTheme(){try{const b=getComputedStyle(window.parent.document.body).backgroundColor;const m=b&&b.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);if(m){document.documentElement.setAttribute('data-theme',(0.299*+m[1]+0.587*+m[2]+0.114*+m[3])>150?'light':'dark');}}catch(_){}}
-syncTheme();setInterval(syncTheme,3000);
+applyLang();syncTheme();setInterval(()=>{applyLang();syncTheme()},1500);
 async function load(){
+  const d=curDict();
   const p=new URLSearchParams({lines:'300'});
   if($('lvl').value)p.set('level',$('lvl').value);
   if($('q').value.trim())p.set('search',$('q').value.trim());
   try{
-    const r=await fetch('/api/experimental/logs?'+p);const d=await r.json();
-    const lines=d.lines||[];
+    const r=await fetch('/api/experimental/logs?'+p);const j=await r.json();
+    const lines=j.lines||[];
     const el=$('out');
     const atBottom=el.scrollHeight-el.scrollTop-el.clientHeight<40;
     el.innerHTML=lines.length?lines.map(l=>{
       const cls=l.includes('level=ERROR')?'lvl-ERROR':l.includes('level=WARN')?'lvl-WARN':l.includes('level=DEBUG')?'lvl-DEBUG':'lvl-INFO';
       return '<div class="row '+cls+'">'+String(l).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]))+'</div>';
-    }).join(''):'<div style="color:var(--mut);padding:12px">Nenhum log encontrado.</div>';
+    }).join(''):'<div style="color:var(--mut);padding:12px">'+d.empty+'</div>';
     if(atBottom)el.scrollTop=el.scrollHeight;
-  }catch(e){$('out').textContent='Erro ao carregar logs: '+e.message}
+  }catch(e){$('out').textContent=d.err+e.message}
 }
 $('btnRef').onclick=load;$('lvl').onchange=load;$('q').oninput=load;
 $('btnClr').onclick=async()=>{await fetch('/api/experimental/logs',{method:'DELETE'});load()};
-$('btnExp').onclick=async()=>{const r=await fetch('/api/experimental/logs/export',{method:'POST'});const d=await r.json();alert('Exportado: '+(d.path||'ok'))};
+$('btnExp').onclick=async()=>{const r=await fetch('/api/experimental/logs/export',{method:'POST'});const j=await r.json();alert(curDict().exported+(j.path||'ok'))};
 load();setInterval(load,4000);
 </script>
 </body>

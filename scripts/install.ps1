@@ -16,7 +16,7 @@ $ApiUrl = if ($Version -eq "latest") {
 }
 
 Write-Host ""
-Write-Host "Instalador OnethyCode (100% Rust)" -ForegroundColor Cyan
+Write-Host "Instalador OnethyCode" -ForegroundColor Cyan
 Write-Host "Origem: $ApiUrl"
 Write-Host "Destino: $InstallDir"
 Write-Host ""
@@ -30,6 +30,7 @@ Write-Host "[1/5] Release encontrada: $tagName" -ForegroundColor Green
 $desktopAsset = $release.assets | Where-Object { $_.name -in @("OnethyCode.exe", "onethy-desktop.exe") } | Select-Object -First 1
 $cliAsset = $release.assets | Where-Object { $_.name -eq "onethy.exe" } | Select-Object -First 1
 $uiAsset = $release.assets | Where-Object { $_.name -eq "web-ui.zip" } | Select-Object -First 1
+$sumAsset = $release.assets | Where-Object { $_.name -in @("SHA256SUMS.txt", "checksums.txt") } | Select-Object -First 1
 
 if (-not $desktopAsset -and -not $cliAsset) {
     throw "Nenhum executavel Windows encontrado na release $tagName."
@@ -45,29 +46,69 @@ foreach ($name in @("OnethyCode", "onethy")) {
 }
 Start-Sleep -Milliseconds 400
 
-# 3. Baixar e instalar arquivos
+# 3. Baixar, validar SHA-256 e instalar arquivos (com backup/rollback)
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("onethy-install-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
 
+$expectedHashes = @{}
+if ($sumAsset) {
+    try {
+        $sumFile = Join-Path $tmpDir "SHA256SUMS.txt"
+        Invoke-WebRequest -Uri $sumAsset.browser_download_url -Headers $headers -OutFile $sumFile -UseBasicParsing
+        foreach ($line in (Get-Content -LiteralPath $sumFile)) {
+            if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(\S+)\s*$') {
+                $expectedHashes[$Matches[2].ToLowerInvariant()] = $Matches[1].ToLowerInvariant()
+            }
+        }
+    } catch {
+        Write-Host "  Aviso: nao foi possivel baixar SHA256SUMS.txt; seguindo sem verificacao." -ForegroundColor DarkYellow
+    }
+}
+
+function Verify-DownloadHash([string]$filePath, [string]$assetName) {
+    $key = $assetName.ToLowerInvariant()
+    if ($expectedHashes.ContainsKey($key)) {
+        $actual = (Get-FileHash -LiteralPath $filePath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actual -ne $expectedHashes[$key]) {
+            throw "Falha de integridade SHA-256 para $assetName (esperado $($expectedHashes[$key]), obtido $actual)."
+        }
+        Write-Host "  SHA-256 verificado: $assetName" -ForegroundColor DarkGreen
+    }
+}
+
+$backups = @()
 try {
     Write-Host "[3/5] Baixando arquivos da release $tagName..." -ForegroundColor Cyan
     if ($desktopAsset) {
         $dstDesktop = Join-Path $tmpDir "OnethyCode.exe"
         Invoke-WebRequest -Uri $desktopAsset.browser_download_url -Headers $headers -OutFile $dstDesktop -UseBasicParsing
-        Copy-Item -LiteralPath $dstDesktop -Destination (Join-Path $InstallDir "OnethyCode.exe") -Force
+        Verify-DownloadHash $dstDesktop $desktopAsset.name
+        $targetDesktop = Join-Path $InstallDir "OnethyCode.exe"
+        if (Test-Path -LiteralPath $targetDesktop) {
+            Copy-Item -LiteralPath $targetDesktop -Destination "$targetDesktop.bak" -Force
+            $backups += @{ dst = $targetDesktop; bak = "$targetDesktop.bak" }
+        }
+        Copy-Item -LiteralPath $dstDesktop -Destination $targetDesktop -Force
         Write-Host "  Instalado: OnethyCode.exe" -ForegroundColor Green
     }
     if ($cliAsset) {
         $dstCli = Join-Path $tmpDir "onethy.exe"
         Invoke-WebRequest -Uri $cliAsset.browser_download_url -Headers $headers -OutFile $dstCli -UseBasicParsing
-        Copy-Item -LiteralPath $dstCli -Destination (Join-Path $InstallDir "onethy.exe") -Force
+        Verify-DownloadHash $dstCli $cliAsset.name
+        $targetCli = Join-Path $InstallDir "onethy.exe"
+        if (Test-Path -LiteralPath $targetCli) {
+            Copy-Item -LiteralPath $targetCli -Destination "$targetCli.bak" -Force
+            $backups += @{ dst = $targetCli; bak = "$targetCli.bak" }
+        }
+        Copy-Item -LiteralPath $dstCli -Destination $targetCli -Force
         Write-Host "  Instalado: onethy.exe" -ForegroundColor Green
     }
     if ($uiAsset) {
         $dstZip = Join-Path $tmpDir "web-ui.zip"
         $extractDir = Join-Path $tmpDir "web-ui-extract"
         Invoke-WebRequest -Uri $uiAsset.browser_download_url -Headers $headers -OutFile $dstZip -UseBasicParsing
+        Verify-DownloadHash $dstZip $uiAsset.name
         Expand-Archive -LiteralPath $dstZip -DestinationPath $extractDir -Force
         $targetUi = Join-Path $InstallDir "web-ui"
         if (Test-Path $targetUi) {
@@ -81,6 +122,14 @@ try {
         }
         Write-Host "  Instalado: web-ui\" -ForegroundColor Green
     }
+    foreach ($b in $backups) {
+        if (Test-Path -LiteralPath $b.bak) { Remove-Item -LiteralPath $b.bak -Force -ErrorAction SilentlyContinue }
+    }
+} catch {
+    foreach ($b in $backups) {
+        if (Test-Path -LiteralPath $b.bak) { Copy-Item -LiteralPath $b.bak -Destination $b.dst -Force -ErrorAction SilentlyContinue }
+    }
+    throw
 } finally {
     if (Test-Path $tmpDir) {
         Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -115,7 +164,7 @@ if (-not $NoShortcuts -and (Test-Path (Join-Path $InstallDir "OnethyCode.exe")))
         $shortcut = $shell.CreateShortcut($lnkPath)
         $shortcut.TargetPath = $exePath
         $shortcut.WorkingDirectory = $InstallDir
-        $shortcut.Description = "OnethyCode (100% Rust)"
+        $shortcut.Description = "OnethyCode"
         $shortcut.IconLocation = "$exePath,0"
         $shortcut.Save()
         Write-Host "  Atalho criado: $lnkPath" -ForegroundColor Green

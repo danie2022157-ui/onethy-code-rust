@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
   "crates/onethy-protocol",
+  "crates/onethy-browser",
   "crates/onethy-storage",
   "crates/onethy-tools",
   "crates/onethy-providers",
@@ -48,6 +49,21 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2.5"
 uuid = { version = "1.11", features = ["v4", "serde"] }
+
+[profile.dev.package.onethy-browser]
+opt-level = 3
+
+[profile.dev.package.base64]
+opt-level = 3
+
+[profile.dev.package.serde_json]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.dev.package.png]
+opt-level = 3
 
 [profile.release]
 lto = true

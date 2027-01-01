@@ -91,6 +91,41 @@ pub fn discover_gui_plugins(custom_root: &Path, workspace: Option<&Path>) -> Vec
     out
 }
 
+pub fn hook_event_matches(configured: &str, runtime_event: &str) -> bool {
+    let normalize = |raw: &str| -> String {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "before_prompt" | "pre_prompt" | "userpromptsubmit" | "user_prompt_submit" => {
+                "before_prompt".to_string()
+            }
+            "before_tool" | "pre_tool" | "pretooluse" | "pre_tool_use" => "before_tool".to_string(),
+            "after_tool" | "post_tool" | "posttooluse" | "post_tool_use" => "after_tool".to_string(),
+            "after_prompt" | "post_prompt" | "stop" | "session_idle" => "after_prompt".to_string(),
+            "session_start" | "sessionstart" => "session_start".to_string(),
+            other => other.to_string(),
+        }
+    };
+    normalize(configured) == normalize(runtime_event)
+}
+
+fn hook_tool_matches(hook: &Value, payload: &Value) -> bool {
+    let matcher = hook
+        .get("tool")
+        .or_else(|| hook.get("matcher"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "*");
+    let Some(matcher) = matcher else {
+        return true;
+    };
+    let Some(tool_name) = payload.get("tool").and_then(Value::as_str) else {
+        return true;
+    };
+    matcher
+        .split('|')
+        .map(str::trim)
+        .any(|pat| pat.eq_ignore_ascii_case(tool_name))
+}
+
 pub async fn run_matching_hooks(
     hooks: &[Value],
     event_name: &str,
@@ -104,7 +139,10 @@ pub async fn run_matching_hooks(
             continue;
         }
         let ev = hook["event"].as_str().unwrap_or("");
-        if !ev.eq_ignore_ascii_case(event_name) {
+        if !hook_event_matches(ev, event_name) {
+            continue;
+        }
+        if !hook_tool_matches(hook, payload) {
             continue;
         }
         let cmd_str = hook["command"].as_str().unwrap_or("").trim();
@@ -113,11 +151,17 @@ pub async fn run_matching_hooks(
         }
         let id = hook["id"].as_str().unwrap_or("hook").to_string();
         let res = execute_hook_command(cmd_str, payload, workspace).await;
+        let blocked = res.1 == 2
+            || serde_json::from_str::<Value>(res.2.trim())
+                .ok()
+                .and_then(|v| v.get("block").and_then(Value::as_bool))
+                .unwrap_or(false);
         results.push(json!({
             "id": id,
             "event": event_name,
             "ok": res.0,
             "exitCode": res.1,
+            "blocked": blocked,
             "output": res.2,
         }));
     }
@@ -157,5 +201,46 @@ pub async fn execute_hook_command(command: &str, payload: &Value, workspace: &Pa
         }
         Ok(Err(e)) => (false, -1, e.to_string()),
         Err(_) => (false, -1, "hook command timed out (15s)".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_canonical_and_alias_hook_events_and_tool_filters() {
+        assert!(hook_event_matches("PreToolUse", "before_tool"));
+        assert!(hook_event_matches("PostToolUse", "after_tool"));
+        assert!(hook_event_matches("UserPromptSubmit", "before_prompt"));
+        assert!(hook_event_matches("Stop", "after_prompt"));
+        assert!(!hook_event_matches("PreToolUse", "after_tool"));
+
+        let hook = json!({ "tool": "shell|write_file" });
+        assert!(hook_tool_matches(&hook, &json!({ "tool": "shell" })));
+        assert!(hook_tool_matches(&hook, &json!({ "tool": "write_file" })));
+        assert!(!hook_tool_matches(&hook, &json!({ "tool": "read_file" })));
+    }
+
+    #[tokio::test]
+    async fn before_tool_hook_with_exit_2_sets_blocked_flag() {
+        let ws = std::env::temp_dir();
+        let hooks = vec![json!({
+            "id": "guard-shell",
+            "event": "PreToolUse",
+            "tool": "shell",
+            "enabled": true,
+            "command": "Write-Output 'command denied'; exit 2"
+        })];
+        let results = run_matching_hooks(
+            &hooks,
+            "before_tool",
+            &json!({ "tool": "shell" }),
+            &ws,
+        )
+        .await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["blocked"], true);
+        assert_eq!(results[0]["exitCode"], 2);
     }
 }

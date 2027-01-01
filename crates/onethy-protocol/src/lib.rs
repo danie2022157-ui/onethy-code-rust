@@ -311,7 +311,8 @@ pub struct OnethyConfig {
 }
 
 /// AutoMode (Omni Fusion) persisted setting, shared by every client.
-/// The engine routes each prompt when `enabled` is set.
+/// The engine routes each prompt when `enabled` (Auto Model) and/or
+/// `thinking_routing` (Auto Thinking) is set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutoModeConfig {
     #[serde(default)]
@@ -319,6 +320,16 @@ pub struct AutoModeConfig {
     /// "auto" | "efficiency" | "balanced" | "intelligence"
     #[serde(default = "default_automode_tier")]
     pub tier: String,
+    /// Automatically scale reasoning effort (`variant`) per prompt for agents and subagents.
+    #[serde(default, alias = "thinkingRouting")]
+    pub thinking_routing: bool,
+    /// Optional Fusion Matrix allowlist of `"providerID/modelID"` keys.
+    #[serde(
+        default,
+        alias = "selectedModels",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub selected_models: Option<Vec<String>>,
 }
 
 fn default_automode_tier() -> String {
@@ -330,6 +341,8 @@ impl Default for AutoModeConfig {
         Self {
             enabled: false,
             tier: default_automode_tier(),
+            thinking_routing: false,
+            selected_models: None,
         }
     }
 }

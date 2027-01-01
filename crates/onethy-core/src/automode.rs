@@ -1,12 +1,11 @@
-//! AutoMode (Omni Fusion) routing, shared by every client.
+//! AutoMode (Omni Fusion) and Auto Thinking routing, shared by every client.
 //!
-//! The engine applies this at the start of each turn when
-//! `config.automode.enabled` is set, so TUI, Web UI, desktop and API all
-//! behave the same. Clients may still route locally for display, but the
-//! engine decision is authoritative. Subagents never re-route: they inherit
-//! the parent turn's model.
+//! The engine applies this at the start of each turn (for both main agents and
+//! subagents) using `config.automode` (`enabled`, `thinking_routing`, `tier`,
+//! `selected_models`), so TUI, Web UI, desktop and API behave identically.
 
 use onethy_protocol::v2::{ModelInfoV2, ModelRef, ModelVariant};
+use onethy_protocol::AutoModeConfig;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AutoTier {
@@ -149,9 +148,124 @@ fn resolve_model_variant(variants: &[ModelVariant], target: &str) -> Option<Stri
     Some(variants[0].id.clone())
 }
 
-/// Route one prompt. Disabled AutoMode preserves the selected model and
-/// effort exactly; enabled picks a model from the target tier (same provider
-/// first) and the routed effort, unless a manual effort overrides it.
+fn model_in_pool(pool: Option<&[String]>, m: &ModelInfoV2) -> bool {
+    let Some(keys) = pool.filter(|p| !p.is_empty()) else {
+        return true;
+    };
+    let full = format!("{}/{}", m.provider_id, m.id);
+    keys.iter()
+        .any(|k| k.eq_ignore_ascii_case(&full) || k.eq_ignore_ascii_case(&m.id))
+}
+
+/// Route one prompt with full `AutoModeConfig` controls:
+/// - `cfg.enabled`: routes the model by prompt complexity + tier + `selected_models` pool.
+/// - `cfg.thinking_routing`: routes reasoning effort (`variant`) by prompt complexity,
+///   independently of whether Auto Model (`cfg.enabled`) is ON or OFF.
+/// - When both are OFF, preserves `selected` and `manual_effort` exactly.
+pub fn route_for_prompt_with_config(
+    models: &[ModelInfoV2],
+    selected: &ModelRef,
+    manual_effort: Option<&str>,
+    cfg: &AutoModeConfig,
+    prompt: &str,
+) -> ModelRef {
+    let manual = manual_effort
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"))
+        .map(ToString::to_string);
+
+    if !cfg.enabled && !cfg.thinking_routing {
+        return ModelRef {
+            id: selected.id.clone(),
+            provider_id: selected.provider_id.clone(),
+            variant: manual.or_else(|| selected.variant.clone()),
+        };
+    }
+
+    let tier = AutoTier::parse(&cfg.tier);
+    let (target_tier, auto_effort) = if cfg.enabled {
+        classify_prompt(tier, prompt)
+    } else {
+        // Auto Thinking alone always classifies effort dynamically from prompt complexity.
+        classify_prompt(AutoTier::Auto, prompt)
+    };
+
+    let chosen = if cfg.enabled {
+        let pool = cfg.selected_models.as_deref();
+        models
+            .iter()
+            .find(|m| {
+                m.enabled
+                    && model_in_pool(pool, m)
+                    && m.provider_id == selected.provider_id
+                    && m.id == selected.id
+                    && classify_model_tier(&m.id, &m.name) == target_tier
+            })
+            .or_else(|| {
+                models.iter().find(|m| {
+                    m.enabled
+                        && model_in_pool(pool, m)
+                        && m.provider_id == selected.provider_id
+                        && classify_model_tier(&m.id, &m.name) == target_tier
+                })
+            })
+            .or_else(|| {
+                models.iter().find(|m| {
+                    m.enabled
+                        && model_in_pool(pool, m)
+                        && classify_model_tier(&m.id, &m.name) == target_tier
+                })
+            })
+            .or_else(|| {
+                // If no pool model matches the exact tier, fall back to any enabled model in the pool
+                // (preferring same provider) before falling back to `selected`.
+                pool.filter(|p| !p.is_empty()).and_then(|_| {
+                    models
+                        .iter()
+                        .find(|m| {
+                            m.enabled
+                                && model_in_pool(pool, m)
+                                && m.provider_id == selected.provider_id
+                        })
+                        .or_else(|| models.iter().find(|m| m.enabled && model_in_pool(pool, m)))
+                })
+            })
+            .or_else(|| {
+                models
+                    .iter()
+                    .find(|m| m.provider_id == selected.provider_id && m.id == selected.id)
+            })
+    } else {
+        models
+            .iter()
+            .find(|m| m.provider_id == selected.provider_id && m.id == selected.id)
+    };
+
+    let (provider_id, id, variants) = match chosen {
+        Some(m) => (m.provider_id.clone(), m.id.clone(), m.variants.as_slice()),
+        None => (selected.provider_id.clone(), selected.id.clone(), &[][..]),
+    };
+
+    let variant = if let Some(m_eff) = manual {
+        Some(m_eff)
+    } else if cfg.thinking_routing {
+        resolve_model_variant(variants, auto_effort)
+    } else {
+        // Auto Thinking is OFF: preserve user's selected variant if compatible (or unchanged if same model).
+        selected.variant.clone().filter(|v| {
+            variants.is_empty()
+                || variants.iter().any(|mv| mv.id.eq_ignore_ascii_case(v))
+        })
+    };
+
+    ModelRef {
+        id,
+        provider_id,
+        variant,
+    }
+}
+
+/// Route one prompt (legacy signature: enables both model and thinking routing when `enabled` is true).
 pub fn route_for_prompt(
     models: &[ModelInfoV2],
     selected: &ModelRef,
@@ -160,48 +274,13 @@ pub fn route_for_prompt(
     tier: AutoTier,
     prompt: &str,
 ) -> ModelRef {
-    if !enabled {
-        return ModelRef {
-            id: selected.id.clone(),
-            provider_id: selected.provider_id.clone(),
-            variant: manual_effort
-                .map(ToString::to_string)
-                .or_else(|| selected.variant.clone()),
-        };
-    }
-
-    let (target_tier, auto_effort) = classify_prompt(tier, prompt);
-    let chosen = models
-        .iter()
-        .find(|m| {
-            m.enabled
-                && m.provider_id == selected.provider_id
-                && classify_model_tier(&m.id, &m.name) == target_tier
-        })
-        .or_else(|| {
-            models
-                .iter()
-                .find(|m| m.enabled && classify_model_tier(&m.id, &m.name) == target_tier)
-        })
-        .or_else(|| {
-            models
-                .iter()
-                .find(|m| m.provider_id == selected.provider_id && m.id == selected.id)
-        });
-
-    let (provider_id, id, variants) = match chosen {
-        Some(m) => (m.provider_id.clone(), m.id.clone(), m.variants.as_slice()),
-        None => (selected.provider_id.clone(), selected.id.clone(), &[][..]),
+    let cfg = AutoModeConfig {
+        enabled,
+        tier: tier.as_str().to_string(),
+        thinking_routing: enabled,
+        selected_models: None,
     };
-    let variant = match manual_effort {
-        Some(manual) => Some(manual.to_string()),
-        None => resolve_model_variant(variants, auto_effort),
-    };
-    ModelRef {
-        id,
-        provider_id,
-        variant,
-    }
+    route_for_prompt_with_config(models, selected, manual_effort, &cfg, prompt)
 }
 
 #[cfg(test)]
@@ -335,5 +414,57 @@ mod tests {
             classify_prompt(AutoTier::Auto, "rode o test de novo"),
             ("intelligence", "high")
         );
+    }
+
+    #[test]
+    fn auto_thinking_only_routes_effort_without_changing_model() {
+        let cfg = AutoModeConfig {
+            enabled: false,
+            tier: "auto".to_string(),
+            thinking_routing: true,
+            selected_models: None,
+        };
+        let simple = route_for_prompt_with_config(&models(), &selected(), None, &cfg, "oi");
+        assert_eq!(simple.id, "claude-sonnet-5");
+        assert_eq!(simple.variant.as_deref(), Some("low"));
+
+        let complex = route_for_prompt_with_config(
+            &models(),
+            &selected(),
+            None,
+            &cfg,
+            "refatore a arquitetura async em rust e corrija o bug",
+        );
+        assert_eq!(complex.id, "claude-sonnet-5");
+        assert_eq!(complex.variant.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn auto_model_without_auto_thinking_preserves_manual_variant() {
+        let cfg = AutoModeConfig {
+            enabled: true,
+            tier: "auto".to_string(),
+            thinking_routing: false,
+            selected_models: None,
+        };
+        let mut sel = selected();
+        sel.variant = Some("medium".to_string());
+        let simple = route_for_prompt_with_config(&models(), &sel, None, &cfg, "oi");
+        assert_eq!(simple.id, "gemini-3.8-flash");
+        assert_eq!(simple.variant.as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn auto_model_respects_selected_models_pool() {
+        let cfg = AutoModeConfig {
+            enabled: true,
+            tier: "auto".to_string(),
+            thinking_routing: true,
+            selected_models: Some(vec!["github-copilot/claude-sonnet-5".to_string()]),
+        };
+        // Even for a simple prompt, pool restricts selection to claude-sonnet-5
+        let simple = route_for_prompt_with_config(&models(), &selected(), None, &cfg, "oi");
+        assert_eq!(simple.id, "claude-sonnet-5");
+        assert_eq!(simple.variant.as_deref(), Some("low"));
     }
 }

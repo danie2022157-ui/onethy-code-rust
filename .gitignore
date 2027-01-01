@@ -1,4 +1,5 @@
 target/
+target-*/
 crates/onethy-desktop/target/
 crates/onethy-desktop/gen/
 **/*.rs.bk

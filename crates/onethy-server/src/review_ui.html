@@ -136,24 +136,24 @@ tr.line-hunk { background: var(--hunk-bg); color: var(--accent); }
       <circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/>
       <path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/>
     </svg>
-    <span>Revisão de Código — OnethyCode</span>
-    <span class="pill" id="file-count">0 arquivos</span>
-    <span class="pill" id="comment-count">0 comentários</span>
+    <span id="hdr-title">Code Review — OnethyCode</span>
+    <span class="pill" id="file-count">0 files</span>
+    <span class="pill" id="comment-count">0 comments</span>
   </div>
   <div class="topbar-right">
-    <button class="btn" onclick="loadDiff()">Atualizar</button>
+    <button class="btn" id="btn-refresh" onclick="loadDiff()">Refresh</button>
     <button class="btn primary" id="send-btn" onclick="sendCommentsToAgent()" disabled>
-      Enviar comentários ao agente
+      Send comments to agent
     </button>
   </div>
 </header>
 <div class="layout">
   <aside class="sidebar">
-    <div class="sidebar-head">Arquivos alterados</div>
+    <div class="sidebar-head" id="sidebar-head">Changed files</div>
     <div id="file-list"></div>
   </aside>
   <main class="diff-pane" id="diff-pane">
-    <div class="empty">Carregando alterações do workspace...</div>
+    <div class="empty" id="loading-msg">Loading workspace changes...</div>
   </main>
 </div>
 <div class="toast" id="toast"></div>
@@ -163,10 +163,48 @@ const sessionId = params.get('session') || '';
 const directory = params.get('directory') || '';
 if (params.get('theme') === 'light') document.documentElement.setAttribute('data-theme', 'light');
 
+function getLang() {
+  try { const m = (document.cookie || '').match(/(?:^|;\s*)oc_locale=([^;]+)/); if (m) return decodeURIComponent(m[1]).toLowerCase(); } catch (_) {}
+  try { const r = localStorage.getItem('opencode.global.dat:language'); if (r) { const p = JSON.parse(r); if (p && p.locale) return String(p.locale).toLowerCase(); } } catch (_) {}
+  try { const pl = window.parent?.document?.documentElement?.lang; if (pl) return pl.toLowerCase(); } catch (_) {}
+  return (document.documentElement.lang || navigator.language || 'en').toLowerCase();
+}
+const I18N = {
+  en: { title: 'Code Review — OnethyCode', files: n => `${n} file(s)`, comments: n => `${n} comment(s)`, refresh: 'Refresh', send: 'Send comments to agent', changed: 'Changed files', loading: 'Loading workspace changes...', loadErr: 'Failed to load diff: ', noPending: 'No pending Git changes.', clean: 'Clean workspace — no diff found.', notes: n => `${n} note(s)`, line: n => `Line ${n}`, remove: 'Remove', placeholder: (f, l) => `Write your review comment for ${f}:${l}...`, cancel: 'Cancel', addComment: 'Add comment', commentLine: n => `Comment line ${n}`, preview: 'Preview', keep: 'Keep', undo: 'Revert', noLines: 'No diff lines to display.', kept: f => `File kept: ${f}`, reverted: f => `Revert requested: ${f}`, sent: n => `${n} comment(s) sent to the agent!`, sendErr: 'Error sending comments to session.' },
+  pt: { title: 'Revisão de Código — OnethyCode', files: n => `${n} arquivo(s)`, comments: n => `${n} comentário(s)`, refresh: 'Atualizar', send: 'Enviar comentários ao agente', changed: 'Arquivos alterados', loading: 'Carregando alterações do workspace...', loadErr: 'Falha ao carregar diff: ', noPending: 'Sem alterações pendentes no Git.', clean: 'Workspace limpo — nenhum diff encontrado.', notes: n => `${n} nota(s)`, line: n => `Linha ${n}`, remove: 'Remover', placeholder: (f, l) => `Escreva seu comentário de revisão para ${f}:${l}...`, cancel: 'Cancelar', addComment: 'Adicionar comentário', commentLine: n => `Comentar linha ${n}`, preview: 'Preview', keep: 'Manter', undo: 'Reverter', noLines: 'Sem linhas de diff para exibir.', kept: f => `Arquivo mantido: ${f}`, reverted: f => `Revert solicitado: ${f}`, sent: n => `${n} comentário(s) enviados para o agente na sessão!`, sendErr: 'Erro ao enviar comentários para a sessão.' },
+  es: { title: 'Revisión de Código — OnethyCode', files: n => `${n} archivo(s)`, comments: n => `${n} comentario(s)`, refresh: 'Actualizar', send: 'Enviar comentarios al agente', changed: 'Archivos modificados', loading: 'Cargando cambios del espacio de trabajo...', loadErr: 'Error al cargar diff: ', noPending: 'Sin cambios pendientes en Git.', clean: 'Espacio limpio — sin diffs.', notes: n => `${n} nota(s)`, line: n => `Línea ${n}`, remove: 'Eliminar', placeholder: (f, l) => `Escribe tu comentario de revisión para ${f}:${l}...`, cancel: 'Cancelar', addComment: 'Añadir comentario', commentLine: n => `Comentar línea ${n}`, preview: 'Vista previa', keep: 'Mantener', undo: 'Revertir', noLines: 'Sin líneas de diff para mostrar.', kept: f => `Archivo mantenido: ${f}`, reverted: f => `Reversión solicitada: ${f}`, sent: n => `${n} comentario(s) enviados al agente.`, sendErr: 'Error al enviar comentarios.' },
+  fr: { title: 'Revue de Code — OnethyCode', files: n => `${n} fichier(s)`, comments: n => `${n} commentaire(s)`, refresh: 'Actualiser', send: 'Envoyer les commentaires', changed: 'Fichiers modifiés', loading: 'Chargement des modifications...', loadErr: 'Échec du chargement : ', noPending: 'Aucune modification Git.', clean: 'Espace propre — aucun diff.', notes: n => `${n} note(s)`, line: n => `Ligne ${n}`, remove: 'Supprimer', placeholder: (f, l) => `Écrivez votre commentaire pour ${f}:${l}...`, cancel: 'Annuler', addComment: 'Ajouter', commentLine: n => `Commenter la ligne ${n}`, preview: 'Aperçu', keep: 'Garder', undo: 'Annuler', noLines: 'Aucune ligne de diff.', kept: f => `Fichier conservé : ${f}`, reverted: f => `Annulation demandée : ${f}`, sent: n => `${n} commentaire(s) envoyés !`, sendErr: "Erreur lors de l'envoi." },
+  de: { title: 'Code-Review — OnethyCode', files: n => `${n} Datei(en)`, comments: n => `${n} Kommentar(e)`, refresh: 'Aktualisieren', send: 'Kommentare an Agent senden', changed: 'Geänderte Dateien', loading: 'Änderungen werden geladen...', loadErr: 'Diff konnte nicht geladen werden: ', noPending: 'Keine ausstehenden Git-Änderungen.', clean: 'Sauberer Workspace — kein Diff.', notes: n => `${n} Notiz(en)`, line: n => `Zeile ${n}`, remove: 'Entfernen', placeholder: (f, l) => `Review-Kommentar für ${f}:${l}...`, cancel: 'Abbrechen', addComment: 'Hinzufügen', commentLine: n => `Zeile ${n} kommentieren`, preview: 'Vorschau', keep: 'Behalten', undo: 'Rückgängig', noLines: 'Keine Diff-Zeilen.', kept: f => `Datei behalten: ${f}`, reverted: f => `Zurücksetzen angefordert: ${f}`, sent: n => `${n} Kommentar(e) gesendet!`, sendErr: 'Fehler beim Senden.' },
+};
+function tr() {
+  const l = getLang();
+  if (l === 'br' || l.startsWith('pt')) return I18N.pt;
+  if (l.startsWith('es')) return I18N.es;
+  if (l.startsWith('fr')) return I18N.fr;
+  if (l.startsWith('de')) return I18N.de;
+  return I18N.en;
+}
+let lastLang = '';
+function applyLang(rerender) {
+  const l = getLang();
+  if (l === lastLang) return;
+  lastLang = l;
+  const d = tr();
+  document.documentElement.lang = l;
+  document.title = d.title;
+  document.getElementById('hdr-title').textContent = d.title;
+  document.getElementById('btn-refresh').textContent = d.refresh;
+  document.getElementById('send-btn').textContent = d.send;
+  document.getElementById('sidebar-head').textContent = d.changed;
+  if (rerender) renderAll();
+}
+
 let files = [];
 let activeFile = null;
 let comments = [];
 let draftLine = null;
+applyLang(false);
+setInterval(() => applyLang(true), 1500);
 
 function toast(msg) {
   const el = document.getElementById('toast');
@@ -196,19 +234,20 @@ async function loadDiff() {
     if (!activeFile && files.length > 0) activeFile = files[0].file;
     renderAll();
   } catch (e) {
-    document.getElementById('diff-pane').innerHTML = `<div class="empty">Falha ao carregar diff: ${escapeHtml(e.message)}</div>`;
+    document.getElementById('diff-pane').innerHTML = `<div class="empty">${escapeHtml(tr().loadErr + e.message)}</div>`;
   }
 }
 
 function renderAll() {
-  document.getElementById('file-count').textContent = `${files.length} arquivo(s)`;
-  document.getElementById('comment-count').textContent = `${comments.length} comentário(s)`;
+  const d = tr();
+  document.getElementById('file-count').textContent = d.files(files.length);
+  document.getElementById('comment-count').textContent = d.comments(comments.length);
   document.getElementById('send-btn').disabled = comments.length === 0 || !sessionId;
 
   const list = document.getElementById('file-list');
   if (files.length === 0) {
-    list.innerHTML = '<div class="empty">Sem alterações pendentes no Git.</div>';
-    document.getElementById('diff-pane').innerHTML = '<div class="empty">Workspace limpo — nenhum diff encontrado.</div>';
+    list.innerHTML = `<div class="empty">${escapeHtml(d.noPending)}</div>`;
+    document.getElementById('diff-pane').innerHTML = `<div class="empty">${escapeHtml(d.clean)}</div>`;
     return;
   }
   list.innerHTML = files.map(f => {
@@ -218,7 +257,7 @@ function renderAll() {
       <div class="file-meta">
         <span class="stat-add">+${f.additions || 0}</span>
         <span class="stat-del">-${f.deletions || 0}</span>
-        ${cCount ? `<span class="pill">${cCount} nota(s)</span>` : ''}
+        ${cCount ? `<span class="pill">${escapeHtml(d.notes(cCount))}</span>` : ''}
       </div>
     </div>`;
   }).join('');
@@ -255,6 +294,7 @@ function parseUnifiedDiff(patch) {
 }
 
 function renderFileDiff(file) {
+  const d = tr();
   const rows = parseUnifiedDiff(file.patch || '');
   const tableRows = rows.map((r, idx) => {
     const lineNum = r.newLn || r.oldLn || (idx + 1);
@@ -263,23 +303,23 @@ function renderFileDiff(file) {
     let extra = '';
     for (const c of lineComments) {
       extra += `<tr><td colspan="4"><div class="comment-card">
-        <div><strong>Linha ${c.line}</strong>: ${escapeHtml(c.body)}</div>
-        <button class="btn danger" onclick="removeComment('${c.id}')">Remover</button>
+        <div><strong>${escapeHtml(d.line(c.line))}</strong>: ${escapeHtml(c.body)}</div>
+        <button class="btn danger" onclick="removeComment('${c.id}')">${escapeHtml(d.remove)}</button>
       </div></td></tr>`;
     }
     if (draftLine === lineNum) {
       extra += `<tr><td colspan="4"><div class="comment-box">
-        <textarea id="draft-text" placeholder="Escreva seu comentário de revisão para ${escapeHtml(file.file)}:${lineNum}..."></textarea>
+        <textarea id="draft-text" placeholder="${escapeHtml(d.placeholder(file.file, lineNum))}"></textarea>
         <div style="display:flex;gap:6px;margin-top:6px;justify-content:flex-end;">
-          <button class="btn" onclick="cancelDraft()">Cancelar</button>
-          <button class="btn primary" onclick="saveDraft('${escapeHtml(file.file).replace(/'/g,"\\'")}', ${lineNum})">Adicionar comentário</button>
+          <button class="btn" onclick="cancelDraft()">${escapeHtml(d.cancel)}</button>
+          <button class="btn primary" onclick="saveDraft('${escapeHtml(file.file).replace(/'/g,"\\'")}', ${lineNum})">${escapeHtml(d.addComment)}</button>
         </div>
       </div></td></tr>`;
     }
     return `<tr class="${cls}">
       <td class="ln">${r.oldLn}</td>
       <td class="ln">${r.newLn}</td>
-      <td class="act">${r.kind !== 'hunk' ? `<button class="add-comment-btn" title="Comentar linha ${lineNum}" onclick="openDraft(${lineNum})">+</button>` : ''}</td>
+      <td class="act">${r.kind !== 'hunk' ? `<button class="add-comment-btn" title="${escapeHtml(d.commentLine(lineNum))}" onclick="openDraft(${lineNum})">+</button>` : ''}</td>
       <td class="code">${escapeHtml(r.text)}</td>
     </tr>${extra}`;
   }).join('');
@@ -288,12 +328,12 @@ function renderFileDiff(file) {
     <div class="file-header">
       <div class="file-name">${escapeHtml(file.file)}</div>
       <div style="display:flex;gap:6px;">
-        <a class="btn" href="/api/experimental/preview?path=${encodeURIComponent(file.file)}&directory=${encodeURIComponent(directory)}" target="_blank">Preview</a>
-        ${sessionId ? `<button class="btn ok" onclick="decideFile('${escapeHtml(file.file).replace(/'/g,"\\'")}', 'keep')">Manter</button>
-        <button class="btn danger" onclick="decideFile('${escapeHtml(file.file).replace(/'/g,"\\'")}', 'undo')">Reverter</button>` : ''}
+        <a class="btn" href="/api/experimental/preview?path=${encodeURIComponent(file.file)}&directory=${encodeURIComponent(directory)}" target="_blank">${escapeHtml(d.preview)}</a>
+        ${sessionId ? `<button class="btn ok" onclick="decideFile('${escapeHtml(file.file).replace(/'/g,"\\'")}', 'keep')">${escapeHtml(d.keep)}</button>
+        <button class="btn danger" onclick="decideFile('${escapeHtml(file.file).replace(/'/g,"\\'")}', 'undo')">${escapeHtml(d.undo)}</button>` : ''}
       </div>
     </div>
-    <table class="diff-table"><tbody>${tableRows || '<tr><td colspan="4" class="empty">Sem linhas de diff para exibir.</td></tr>'}</tbody></table>
+    <table class="diff-table"><tbody>${tableRows || `<tr><td colspan="4" class="empty">${escapeHtml(d.noLines)}</td></tr>`}</tbody></table>
   `;
 }
 
@@ -324,7 +364,8 @@ async function decideFile(file, status) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ file, status }),
   });
-  toast(status === 'keep' ? `Arquivo mantido: ${file}` : `Revert solicitado: ${file}`);
+  const d = tr();
+  toast(status === 'keep' ? d.kept(file) : d.reverted(file));
 }
 
 async function sendCommentsToAgent() {
@@ -334,12 +375,13 @@ async function sendCommentsToAgent() {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ comments, dispatchToSession: true }),
   });
+  const d = tr();
   if (res.ok) {
-    toast(`${comments.length} comentário(s) enviados para o agente na sessão!`);
+    toast(d.sent(comments.length));
     comments = [];
     renderAll();
   } else {
-    toast('Erro ao enviar comentários para a sessão.');
+    toast(d.sendErr);
   }
 }
 

@@ -148,8 +148,8 @@
   <div class="tabs" id="tabsBar"></div>
   <div class="scroll" id="body"></div>
   <form class="composer" id="askForm">
-    <input id="askInput" placeholder="Pergunta rápida (/btw) sem poluir o chat..." autocomplete="off" />
-    <button type="submit" class="btn contrast">Perguntar</button>
+    <input id="askInput" placeholder="Quick side question (/btw) without cluttering the chat..." autocomplete="off" />
+    <button type="submit" class="btn contrast" id="askSubmit">Ask</button>
   </form>
 </div>
 <script>
@@ -157,6 +157,39 @@
   const $ = id => document.getElementById(id);
   const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;' }[c]));
   const PREFIX = 'onethy.btw.v1:';
+
+  function getLang() {
+    try { const m = (document.cookie || '').match(/(?:^|;\s*)oc_locale=([^;]+)/); if (m) return decodeURIComponent(m[1]).toLowerCase(); } catch (_) {}
+    try { const r = localStorage.getItem('opencode.global.dat:language'); if (r) { const p = JSON.parse(r); if (p && p.locale) return String(p.locale).toLowerCase(); } } catch (_) {}
+    try { const pl = window.parent?.document?.documentElement?.lang; if (pl) return pl.toLowerCase(); } catch (_) {}
+    return (document.documentElement.lang || navigator.language || 'en').toLowerCase();
+  }
+  const I18N = {
+    en: { ph: 'Quick side question (/btw) without cluttering the chat...', ask: 'Ask', emptyTitle: 'Quick questions (/btw)', emptyDesc: 'Use <code>/btw your question</code> in chat or ask below without adding messages to the main conversation.', close: 'Close', answering: 'Answering...', retry: 'Try again', fallbackMeta: '/btw answer', copyA: 'Copy answer', copyQ: 'Copy question', emptyAns: '(empty response)', err: m => `Could not answer (${m})` },
+    pt: { ph: 'Pergunta rápida (/btw) sem poluir o chat...', ask: 'Perguntar', emptyTitle: 'Perguntas rápidas (/btw)', emptyDesc: 'Use <code>/btw sua pergunta</code> no chat ou pergunte abaixo sem adicionar mensagens à conversa principal.', close: 'Fechar', answering: 'Respondendo...', retry: 'Tentar novamente', fallbackMeta: 'Resposta /btw', copyA: 'Copiar resposta', copyQ: 'Copiar pergunta', emptyAns: '(resposta vazia)', err: m => `Não foi possível responder (${m})` },
+    es: { ph: 'Pregunta rápida (/btw) sin llenar el chat...', ask: 'Preguntar', emptyTitle: 'Preguntas rápidas (/btw)', emptyDesc: 'Usa <code>/btw tu pregunta</code> en el chat o pregunta abajo sin añadir mensajes a la conversación principal.', close: 'Cerrar', answering: 'Respondiendo...', retry: 'Reintentar', fallbackMeta: 'Respuesta /btw', copyA: 'Copiar respuesta', copyQ: 'Copiar pregunta', emptyAns: '(respuesta vacía)', err: m => `No se pudo responder (${m})` },
+    fr: { ph: 'Question rapide (/btw) sans encombrer le chat...', ask: 'Demander', emptyTitle: 'Questions rapides (/btw)', emptyDesc: 'Utilisez <code>/btw votre question</code> ou posez-la ci-dessous sans encombrer la conversation principale.', close: 'Fermer', answering: 'Réponse en cours...', retry: 'Réessayer', fallbackMeta: 'Réponse /btw', copyA: 'Copier la réponse', copyQ: 'Copier la question', emptyAns: '(réponse vide)', err: m => `Impossible de répondre (${m})` },
+    de: { ph: 'Schnelle Frage (/btw) ohne den Chat zu überladen...', ask: 'Fragen', emptyTitle: 'Schnelle Fragen (/btw)', emptyDesc: 'Verwende <code>/btw deine Frage</code> im Chat oder frage unten, ohne den Hauptchat zu verändern.', close: 'Schließen', answering: 'Antwortet...', retry: 'Erneut versuchen', fallbackMeta: '/btw Antwort', copyA: 'Antwort kopieren', copyQ: 'Frage kopieren', emptyAns: '(leere Antwort)', err: m => `Antwort fehlgeschlagen (${m})` },
+  };
+  function tr() {
+    const l = getLang();
+    if (l === 'br' || l.startsWith('pt')) return I18N.pt;
+    if (l.startsWith('es')) return I18N.es;
+    if (l.startsWith('fr')) return I18N.fr;
+    if (l.startsWith('de')) return I18N.de;
+    return I18N.en;
+  }
+  let lastLang = '';
+  function syncLang(rerender) {
+    const l = getLang();
+    if (l === lastLang) return;
+    lastLang = l;
+    const d = tr();
+    document.documentElement.lang = l;
+    $('askInput').placeholder = d.ph;
+    $('askSubmit').textContent = d.ask;
+    if (rerender) render();
+  }
 
   function syncTheme() {
     let mode = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
@@ -176,8 +209,9 @@
     } catch (_) {}
     document.documentElement.setAttribute('data-theme', mode);
   }
+  syncLang(false);
   syncTheme();
-  setInterval(syncTheme, 3000);
+  setInterval(() => { syncLang(true); syncTheme(); }, 1500);
 
   function detectSessionId() {
     const p = new URLSearchParams(location.search);
@@ -244,14 +278,15 @@
   }
 
   function render() {
+    const d = tr();
     const tabs = $('tabsBar');
     if (!state.chats.length) {
       tabs.style.display = 'none';
       $('body').innerHTML = `
         <div class="empty">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
-          <strong>Perguntas rápidas (/btw)</strong>
-          <span>Use <code>/btw sua pergunta</code> no chat ou pergunte abaixo sem adicionar mensagens à conversa principal.</span>
+          <strong>${esc(d.emptyTitle)}</strong>
+          <span>${d.emptyDesc}</span>
         </div>`;
       return;
     }
@@ -259,7 +294,7 @@
     tabs.innerHTML = state.chats.map(c => `
       <div class="tab ${c.id === state.activeId ? 'active' : ''}" data-id="${esc(c.id)}" title="${esc(c.question)}">
         <span class="ttl">${esc(c.question)}</span>
-        <button type="button" class="x" data-close="${esc(c.id)}" title="Fechar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+        <button type="button" class="x" data-close="${esc(c.id)}" title="${esc(d.close)}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
       </div>`).join('');
     tabs.querySelectorAll('.tab').forEach(el => {
       el.onclick = () => { state.activeId = el.dataset.id; saveStore(); render(); };
@@ -280,19 +315,19 @@
     const meta = [cur.agent, cur.model, cur.duration ? fmtDur(cur.duration) : ''].filter(Boolean).join(' · ');
     let answerHtml = '';
     if (cur.pending) {
-      answerHtml = '<div class="pending"><span class="spinner"></span><span>Respondendo...</span></div>';
+      answerHtml = `<div class="pending"><span class="spinner"></span><span>${esc(d.answering)}</span></div>`;
     } else if (cur.error) {
-      answerHtml = `<div class="err-box"><span>${esc(cur.error)}</span><button type="button" class="btn" id="btnRetry">Tentar novamente</button></div>`;
+      answerHtml = `<div class="err-box"><span>${esc(cur.error)}</span><button type="button" class="btn" id="btnRetry">${esc(d.retry)}</button></div>`;
     } else if (typeof cur.answer === 'string') {
       answerHtml = `<div class="answer">${renderMd(cur.answer)}</div>
-        <div class="meta-row"><span>${esc(meta || 'Resposta /btw')}</span><button type="button" class="btn" id="btnCopyA">Copiar resposta</button></div>`;
+        <div class="meta-row"><span>${esc(meta || d.fallbackMeta)}</span><button type="button" class="btn" id="btnCopyA">${esc(d.copyA)}</button></div>`;
     }
     $('body').innerHTML = `
       <div class="q-card">
         <div class="q-text">${esc(cur.question)}</div>
         <div class="meta-row">
           <span>${esc(cur.created ? new Date(cur.created).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '')}</span>
-          <button type="button" class="btn" id="btnCopyQ">Copiar pergunta</button>
+          <button type="button" class="btn" id="btnCopyQ">${esc(d.copyQ)}</button>
         </div>
       </div>
       ${answerHtml}`;
@@ -322,12 +357,12 @@
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const json = await res.json();
       const text = (json?.data?.text ?? json?.text ?? '').trim();
-      item.answer = text || '(resposta vazia)';
+      item.answer = text || tr().emptyAns;
       item.duration = Math.max(0, Date.now() - started);
       item.pending = false;
     } catch (err) {
       item.pending = false;
-      item.error = 'Não foi possível responder (' + err.message + ')';
+      item.error = tr().err(err.message);
     }
     saveStore(); render();
   }

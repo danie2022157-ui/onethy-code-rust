@@ -837,6 +837,7 @@ pub struct OnethyEngine {
     pub semantic: Arc<semantic::SemanticIndex>,
     pub pairing: Arc<integrations::PairingManager>,
     pub shares: Arc<integrations::ShareStore>,
+    pub browser: Arc<onethy_browser::BrowserRuntime>,
     pub v2: v2_engine::V2Runtime,
 }
 
@@ -905,6 +906,7 @@ impl OnethyEngine {
             semantic: Arc::new(semantic::SemanticIndex::load(&data_dir)),
             pairing: Arc::new(integrations::PairingManager::new()),
             shares: Arc::new(integrations::ShareStore::load(&data_dir)),
+            browser: onethy_browser::BrowserRuntime::new(&data_dir),
             v2: v2_engine::V2Runtime::new(),
         });
         engine.apply_stored_custom_providers();
@@ -927,20 +929,13 @@ impl OnethyEngine {
         Ok(next)
     }
 
-    /// Status of the built-in native browser: the agent controls the
-    /// desktop WebView through the `browser_*` tools. No external
-    /// browser, extension, or MCP server is required.
-    pub fn browser_status(&self) -> Value {
-        let bridge = onethy_tools::browser_bridge::status();
-        json!({
-            "engine": "native-webview",
-            "self_contained": true,
-            "desktop_connected": bridge["desktop_connected"],
-            "browser_open": bridge["browser_open"],
-            "url": bridge["url"],
-            "queued": bridge["queued"],
-            "tools": "browser_*",
-        })
+
+    pub fn browser(&self) -> Arc<onethy_browser::BrowserRuntime> {
+        Arc::clone(&self.browser)
+    }
+
+    pub fn browser_status(&self) -> serde_json::Value {
+        serde_json::to_value(self.browser.status()).unwrap_or_else(|_| serde_json::json!({}))
     }
 
     pub fn permissions(&self) -> Arc<PermissionBroker> {
@@ -1377,6 +1372,7 @@ impl OnethyEngine {
             session_id: Some(session_id.to_string()),
             active_model: None,
             bridge: None,
+            browser: Some(Arc::clone(&self.browser)),
         };
 
         let mut available_tools = self.tools.definitions_filtered(agent.allowed_tools.as_deref());
