@@ -248,6 +248,7 @@ pub fn v2_router() -> Router<AppState> {
         .route("/api/experimental/desktop/pick-directory", post(desktop_pick_directory))
         .route("/api/experimental/desktop/pick-files", post(desktop_pick_files))
         .route("/api/experimental/desktop/open-path", post(desktop_open_path))
+        .route("/api/experimental/desktop/open-external", post(desktop_open_external))
         .route("/api/experimental/desktop/reveal-path", post(desktop_reveal_path))
         .route("/api/experimental/desktop/check-updates", get(desktop_check_updates))
         .route("/api/experimental/desktop/download-update", post(desktop_download_update))
@@ -3969,17 +3970,52 @@ pub async fn serve_web_asset(Path(file): Path<String>) -> Response {
     };
     let mime = guess_mime(&asset_path);
 
-    if file.starts_with("current-") && file.ends_with(".js") {
+    if file.starts_with("current-") && !file.starts_with("current-tool-state-") && file.ends_with(".js") {
         if let Ok(text) = String::from_utf8(bytes.clone()) {
             let sync_default_from = r#"setAutoApproveDefault(e){t(`permissions`,`autoApprove`,e)}"#;
             let sync_default_to = r#"setAutoApproveDefault(e){t(`permissions`,`autoApprove`,e),fetch("/api/experimental/config",{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({permissionMode:e?"autopilot":"interactive"})}).catch(()=>{})}"#;
             let sync_default_from_dq = r#"setAutoApproveDefault(e){t("permissions","autoApprove",e)}"#;
             let sync_override_from = r#"setAutoApproveOverride(n,r){let i={...e.permissions?.autoApproveProjects};r===void 0?delete i[n]:i[n]=r,t(`permissions`,`autoApproveProjects`,it(i))}"#;
             let sync_override_to = r#"setAutoApproveOverride(n,r){let i={...e.permissions?.autoApproveProjects};r===void 0?delete i[n]:i[n]=r,t(`permissions`,`autoApproveProjects`,it(i)),typeof r=="boolean"&&fetch("/api/experimental/config",{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({permissionMode:r?"autopilot":"interactive"})}).catch(()=>{})}"#;
+            let sse_refresh_from = r#"if(!e.location){(e.type===`config.updated`||e.type===`agent.updated`)&&_.refetch();return}"#;
+            let sse_refresh_to = r#"if(!e.location){(e.type===`config.updated`||e.type===`agent.updated`)&&_.refetch();if(e.type===`config.updated`||e.type===`provider.updated`||e.type===`model.updated`||e.type===`integration.updated`){const dirs=[void 0,...Object.keys(y.children).map(d=>({directory:d}))];for(const loc of dirs){t.location.provider.invalidate(loc);t.location.model.invalidate(loc);t.location.integration.invalidate(loc);t.location.provider.sync(loc).catch(()=>{});t.location.model.sync(loc).catch(()=>{});t.location.integration.sync(loc).catch(()=>{})}}return}"#;
             let patched = text
                 .replace(sync_default_from, sync_default_to)
                 .replace(sync_default_from_dq, sync_default_to)
-                .replace(sync_override_from, sync_override_to);
+                .replace(sync_override_from, sync_override_to)
+                .replace(sse_refresh_from, sse_refresh_to)
+                .replace(
+                    "[`edit`,`write`,`patch`,`apply_patch`].includes(e.name)?`edit`:",
+                    "[`edit`,`edit_file`,`write`,`write_file`,`patch`,`apply_patch`,`delete_file`].includes(e.name)?`edit`:",
+                )
+                .replace(
+                    "function ks(e){return e.queryClient.fetchQuery(Os(e.scope,e.project)).then(t=>e.setGlobalStore(`project`,t.map(t=>Ss(t,e.queryClient.getQueryData(bs(e.scope,t.id))))))}",
+                    "function ks(e){return e.queryClient.fetchQuery({...Os(e.scope,e.project),staleTime:0}).then(t=>e.setGlobalStore(`project`,t.map(t=>Ss(t,e.queryClient.getQueryData(bs(e.scope,t.id))))))}",
+                )
+                .replace(
+                    "function y(e){return u.api.location.get({location:{directory:e}}).then(async e=>(await f.project.refresh(),r.touch(e.project.id),h().find(t=>t.id===e.project.id))).catch(e=>{$o({variant:`error`,title:a.t(`common.requestFailed`),description:us(e,a.t)})})}",
+                    r#"function y(e){return u.api.location.get({location:{directory:e}}).then(async res=>{await f.project.refresh();const pid=res?.project?.id,canon=res?.project?.canonical||res?.directory||e;pid&&r.touch(pid);return h().find(t=>t.id===pid)||h().find(t=>R(t.worktree)===R(canon))||(pid?{id:pid,canonical:canon,worktree:canon,name:canon.split(/[/\\]/).filter(Boolean).pop()||canon,time:{created:Date.now(),updated:Date.now(),active:Date.now()},sandboxes:[],worktrees:[{directory:canon}]}:void 0)}).catch(e=>{$o({variant:`error`,title:a.t(`common.requestFailed`),description:us(e,a.t)})})}"#,
+                );
+            if patched.len() != text.len() {
+                return (
+                    [
+                        (header::CONTENT_TYPE, mime),
+                        (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
+                        (header::PRAGMA, "no-cache"),
+                    ],
+                    Body::from(patched),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    if file.starts_with("dialog-custom-") && file.ends_with(".js") {
+        if let Ok(text) = String::from_utf8(bytes.clone()) {
+            let patched = text.replace(
+                "function J(e){let t=h();return async()=>{let n=e()?{directory:e()}:void 0;await Promise.allSettled([t.location.config.sync(n),t.location.provider.sync(n),t.location.model.sync(n),t.location.integration.sync(n)])}}",
+                "function J(e){let t=h();return async()=>{let n=e()?{directory:e()}:void 0;const locs=n?[n,void 0]:[void 0];for(const loc of locs){t.location.config.invalidate(loc);t.location.provider.invalidate(loc);t.location.model.invalidate(loc);t.location.integration.invalidate(loc)}await Promise.allSettled(locs.flatMap(loc=>[t.location.config.sync(loc),t.location.provider.sync(loc),t.location.model.sync(loc),t.location.integration.sync(loc)]))}}",
+            );
             if patched.len() != text.len() {
                 return (
                     [
@@ -3996,10 +4032,16 @@ pub async fn serve_web_asset(Path(file): Path<String>) -> Response {
 
     if file.starts_with("index-") && file.ends_with(".js") {
         if let Ok(text) = String::from_utf8(bytes.clone()) {
-            let patch = r#"platform:`web`,async openDirectoryPickerDialog(o={}){const r=await fetch("/api/experimental/desktop/pick-directory",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({title:o&&o.title,multiple:!!(o&&o.multiple)})});if(!r.ok)return null;const d=await r.json();return o&&o.multiple?(Array.isArray(d.paths)?d.paths:(d.path?[d.path]:null)):(d.path||null)},async openFilePickerDialog(o={}){const r=await fetch("/api/experimental/desktop/pick-files",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({title:o&&o.title,multiple:!!(o&&o.multiple)})});if(!r.ok)return null;const d=await r.json();const paths=Array.isArray(d.paths)?d.paths:[];return o&&o.multiple?paths:(paths[0]||null)},async openFilePathPickerDialog(o={}){const r=await fetch("/api/experimental/desktop/pick-files",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({title:o&&o.title,multiple:!!(o&&o.multiple)})});if(!r.ok)return[];const d=await r.json();return Array.isArray(d.paths)?d.paths:[]},openLink(u){if(!u)return;if(/^https?:|^mailto:/i.test(u)){window.open(u,"_blank","noopener,noreferrer");return}fetch("/api/experimental/desktop/open-path",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path:u})})},async openPath(path,app){await fetch("/api/experimental/desktop/open-path",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path,app})})},async revealPath(path){const r=await fetch("/api/experimental/desktop/reveal-path",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path})});return r.ok},async notify(title,body){const r=await fetch("/api/experimental/desktop/notify",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({title,body})});return r.ok},async checkUpdate(){const r=await fetch("/api/experimental/desktop/check-updates");if(!r.ok)return null;return r.json()},async downloadUpdate(){const r=await fetch("/api/experimental/desktop/download-update",{method:"POST"});if(!r.ok)throw new Error("HTTP "+r.status);return r.json()},async applyUpdate(restart=!0){const r=await fetch("/api/experimental/desktop/apply-update",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({restart:!!restart})});if(!r.ok)throw new Error("HTTP "+r.status);return r.json()},async update(){await this.downloadUpdate();return this.applyUpdate(!0)},async restart(){return this.applyUpdate(!0)},async readLogs(o={}){const p=new URLSearchParams();if(o.source)p.set("source",o.source);if(o.level)p.set("level",o.level);if(o.search)p.set("search",o.search);if(o.lines)p.set("lines",String(o.lines));const r=await fetch("/api/experimental/logs?"+p.toString());if(!r.ok)throw new Error("HTTP "+r.status);return r.json()},async exportDebugLogs(){const r=await fetch("/api/experimental/logs/export",{method:"POST"});if(!r.ok)throw new Error("HTTP "+r.status);const d=await r.json();return d.path},draftStore:"#;
+            let patch = r#"platform:`web`,async openDirectoryPickerDialog(o={}){const r=await fetch("/api/experimental/desktop/pick-directory",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({title:o&&o.title,multiple:!!(o&&o.multiple)})});if(!r.ok)return null;const d=await r.json();return o&&o.multiple?(Array.isArray(d.paths)?d.paths:(d.path?[d.path]:null)):(d.path||null)},async openFilePickerDialog(o={}){const r=await fetch("/api/experimental/desktop/pick-files",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({title:o&&o.title,multiple:!!(o&&o.multiple)})});if(!r.ok)return null;const d=await r.json();const paths=Array.isArray(d.paths)?d.paths:[];return o&&o.multiple?paths:(paths[0]||null)},async openFilePathPickerDialog(o={}){const r=await fetch("/api/experimental/desktop/pick-files",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({title:o&&o.title,multiple:!!(o&&o.multiple)})});if(!r.ok)return[];const d=await r.json();return Array.isArray(d.paths)?d.paths:[]},async openBrowser(u){if(!u||!/^https?:|^mailto:/i.test(u))return!1;try{const r=await fetch("/api/experimental/desktop/open-external",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({url:u})});if(r.ok){const d=await r.json().catch(()=>({ok:!0}));if(d&&d.ok!==!1)return!0}}catch(_){}try{if(window.__ONETHY_TAURI_INVOKE__){const ok=await window.__ONETHY_TAURI_INVOKE__("open_external",{url:u});if(ok)return!0}}catch(_){}try{return!!window.open(u,"_blank","noopener,noreferrer")}catch(_){return!1}},openExternal(u){if(!u)return;if(/^https?:|^mailto:/i.test(u)){void this.openBrowser(u);return}fetch("/api/experimental/desktop/open-path",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path:u})})},openLink(u){return this.openExternal(u)},async openPath(path,app){await fetch("/api/experimental/desktop/open-path",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path,app})})},async revealPath(path){const r=await fetch("/api/experimental/desktop/reveal-path",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path})});return r.ok},async notify(title,body){const r=await fetch("/api/experimental/desktop/notify",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({title,body})});return r.ok},async checkUpdate(){const r=await fetch("/api/experimental/desktop/check-updates");if(!r.ok)return null;return r.json()},async downloadUpdate(){const r=await fetch("/api/experimental/desktop/download-update",{method:"POST"});if(!r.ok)throw new Error("HTTP "+r.status);return r.json()},async applyUpdate(restart=!0){const r=await fetch("/api/experimental/desktop/apply-update",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({restart:!!restart})});if(!r.ok)throw new Error("HTTP "+r.status);return r.json()},async update(){await this.downloadUpdate();return this.applyUpdate(!0)},async restart(){return this.applyUpdate(!0)},async readLogs(o={}){const p=new URLSearchParams();if(o.source)p.set("source",o.source);if(o.level)p.set("level",o.level);if(o.search)p.set("search",o.search);if(o.lines)p.set("lines",String(o.lines));const r=await fetch("/api/experimental/logs?"+p.toString());if(!r.ok)throw new Error("HTTP "+r.status);return r.json()},async exportDebugLogs(){const r=await fetch("/api/experimental/logs/export",{method:"POST"});if(!r.ok)throw new Error("HTTP "+r.status);const d=await r.json();return d.path},draftStore:"#;
             let mut patched = text
                 .replace("platform:`web`,draftStore:", patch)
-                .replace("platform:\"web\",draftStore:", patch);
+                .replace("platform:\"web\",draftStore:", patch)
+                // Remove the duplicate web-only openExternal/restart definitions later in
+                // the same platform object literal so they do not overwrite our desktop bridge.
+                .replace(
+                    r#"openExternal(e){if(!URL.canParse(e))return;let t=new URL(e);(t.protocol===`http:`||t.protocol===`https:`||t.protocol===`mailto:`)&&window.open(t.href,`_blank`,`noopener,noreferrer`)},restart:async()=>window.location.reload(),"#,
+                    "",
+                );
 
             // Unify the right sidebar: remove the redundant extra OnethyCode aux sidebar (DI/EI)
             // completely and register ALL OnethyCode side panels (Contexto menu,
@@ -4203,35 +4245,6 @@ pub async fn serve_web_asset(Path(file): Path<String>) -> Response {
                 "flex flex-wrap items-center justify-between gap-2.5 p-3 rounded-lg bg-v2-surface-surface-raised border border-v2-border-border-base shrink-0",
                 "onethy-fusion-auto-strip hidden",
             );
-            if patched.len() != text.len() {
-                return (
-                    [
-                        (header::CONTENT_TYPE, mime),
-                        (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
-                        (header::PRAGMA, "no-cache"),
-                    ],
-                    Body::from(patched),
-                )
-                    .into_response();
-            }
-        }
-    }
-
-    if file.starts_with("current-") && !file.starts_with("current-tool-state-") && file.ends_with(".js") {
-        if let Ok(text) = String::from_utf8(bytes.clone()) {
-            let patched = text
-                .replace(
-                    "[`edit`,`write`,`patch`,`apply_patch`].includes(e.name)?`edit`:",
-                    "[`edit`,`edit_file`,`write`,`write_file`,`patch`,`apply_patch`,`delete_file`].includes(e.name)?`edit`:",
-                )
-                .replace(
-                    "function ks(e){return e.queryClient.fetchQuery(Os(e.scope,e.project)).then(t=>e.setGlobalStore(`project`,t.map(t=>Ss(t,e.queryClient.getQueryData(bs(e.scope,t.id))))))}",
-                    "function ks(e){return e.queryClient.fetchQuery({...Os(e.scope,e.project),staleTime:0}).then(t=>e.setGlobalStore(`project`,t.map(t=>Ss(t,e.queryClient.getQueryData(bs(e.scope,t.id))))))}",
-                )
-                .replace(
-                    "function y(e){return u.api.location.get({location:{directory:e}}).then(async e=>(await f.project.refresh(),r.touch(e.project.id),h().find(t=>t.id===e.project.id))).catch(e=>{$o({variant:`error`,title:a.t(`common.requestFailed`),description:us(e,a.t)})})}",
-                    r#"function y(e){return u.api.location.get({location:{directory:e}}).then(async res=>{await f.project.refresh();const pid=res?.project?.id,canon=res?.project?.canonical||res?.directory||e;pid&&r.touch(pid);return h().find(t=>t.id===pid)||h().find(t=>R(t.worktree)===R(canon))||(pid?{id:pid,canonical:canon,worktree:canon,name:canon.split(/[/\\]/).filter(Boolean).pop()||canon,time:{created:Date.now(),updated:Date.now(),active:Date.now()},sandboxes:[],worktrees:[{directory:canon}]}:void 0)}).catch(e=>{$o({variant:`error`,title:a.t(`common.requestFailed`),description:us(e,a.t)})})}"#,
-                );
             if patched.len() != text.len() {
                 return (
                     [
@@ -4817,6 +4830,17 @@ async fn desktop_open_path(Json(body): Json<Value>) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
+async fn desktop_open_external(Json(body): Json<Value>) -> impl IntoResponse {
+    let url = body
+        .get("url")
+        .or_else(|| body.get("path"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let ok = open_external_native(url);
+    Json(json!({ "ok": ok }))
+}
+
 async fn desktop_reveal_path(Json(body): Json<Value>) -> impl IntoResponse {
     let target = body.get("path").and_then(Value::as_str).unwrap_or("");
     let ok = if !target.is_empty() {
@@ -4901,7 +4925,70 @@ fn pick_files_native(title: Option<&str>, multiple: bool) -> Vec<String> {
         .collect()
 }
 
+fn open_external_native(url: &str) -> bool {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:"))
+    {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // rundll32 url.dll,FileProtocolHandler passes query parameters (`&`, `?`, `=`)
+        // intact without cmd.exe shell parsing. For very long URLs (>1800 chars), use
+        // PowerShell Start-Process via env var to avoid any argument length limit.
+        if trimmed.len() <= 1800
+            && std::process::Command::new("rundll32.exe")
+                .args(["url.dll,FileProtocolHandler", trimmed])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .is_ok()
+        {
+            return true;
+        }
+        std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "Start-Process -FilePath $env:ONETHY_OPEN_URL",
+            ])
+            .env("ONETHY_OPEN_URL", trimmed)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .is_ok()
+    }
+}
+
 fn open_path_native(target: &str, app: Option<&str>) {
+    let lower = target.trim().to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+    {
+        let _ = open_external_native(target);
+        return;
+    }
     #[cfg(windows)]
     {
         let prog = match app.unwrap_or("explorer") {

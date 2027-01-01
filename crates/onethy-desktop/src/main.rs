@@ -122,20 +122,45 @@ fn reveal_path(path: String) -> bool {
 
 #[tauri::command]
 fn open_external(url: String) -> bool {
-    if !(url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:")) {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:"))
+    {
         return false;
     }
     #[cfg(windows)]
     {
-        std::process::Command::new("cmd.exe")
-            .args(["/C", "start", "", &url])
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if trimmed.len() <= 1800
+            && std::process::Command::new("rundll32.exe")
+                .args(["url.dll,FileProtocolHandler", trimmed])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .is_ok()
+        {
+            return true;
+        }
+        std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "Start-Process -FilePath $env:ONETHY_OPEN_URL",
+            ])
+            .env("ONETHY_OPEN_URL", trimmed)
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .is_ok()
     }
     #[cfg(not(windows))]
     {
         std::process::Command::new("xdg-open")
-            .arg(&url)
+            .arg(trimmed)
             .spawn()
             .is_ok()
     }
