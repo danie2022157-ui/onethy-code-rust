@@ -1007,6 +1007,8 @@ fn infer_reasoning_efforts(model_id: &str) -> &'static [&'static str] {
         || id.contains("claude-sonnet-5")
         || id.contains("claude-haiku-4.5")
         || id.contains("claude-haiku-4-5")
+        || id.contains("claude-haiku-5")
+        || id.contains("claude-fable")
         || id.contains("claude-3-7")
         || id.contains("claude-3.7")
     {

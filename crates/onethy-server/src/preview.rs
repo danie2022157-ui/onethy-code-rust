@@ -581,14 +581,15 @@ try {
   $zip.Dispose()
 }
 "#;
-        let out = tokio::process::Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-Command",
-                &format!("& {{ {script} }} '{}' '{}'", path_str.replace('\'', "''"), entry_prefix.replace('\'', "''")),
-            ])
-            .output()
-            .await;
+        let mut ps = tokio::process::Command::new("powershell.exe");
+        ps.args([
+            "-NoProfile",
+            "-Command",
+            &format!("& {{ {script} }} '{}' '{}'", path_str.replace('\'', "''"), entry_prefix.replace('\'', "''")),
+        ]);
+        #[cfg(windows)]
+        ps.creation_flags(0x0800_0000);
+        let out = ps.output().await;
         if let Ok(o) = out {
             let text = String::from_utf8_lossy(&o.stdout).trim().to_string();
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {

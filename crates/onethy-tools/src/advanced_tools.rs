@@ -184,6 +184,8 @@ async function callTool(name, args = {{}}) {{
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
 
         let run = tokio::time::timeout(Duration::from_millis(timeout_ms), cmd.output()).await;
         let _ = std::fs::remove_file(&script_path);
@@ -226,12 +228,14 @@ async function callTool(name, args = {{}}) {{
 
 fn find_executable_in_path(bin: &str) -> Option<String> {
     let checker = if cfg!(windows) { "where.exe" } else { "which" };
-    let out = std::process::Command::new(checker)
-        .arg(bin)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let mut cmd = std::process::Command::new(checker);
+    cmd.arg(bin).stdin(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
     }

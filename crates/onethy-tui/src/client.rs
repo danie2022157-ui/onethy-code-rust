@@ -930,11 +930,11 @@ impl TuiBackend {
 
     pub async fn run_shell_command(&self, dir: &str, command: &str) -> Result<String> {
         let output = if cfg!(windows) {
-            tokio::process::Command::new("cmd")
-                .args(["/C", command])
-                .current_dir(dir)
-                .output()
-                .await?
+            let mut c = tokio::process::Command::new("cmd");
+            c.args(["/C", command]).current_dir(dir);
+            #[cfg(windows)]
+            c.creation_flags(0x0800_0000);
+            c.output().await?
         } else {
             tokio::process::Command::new("sh")
                 .args(["-c", command])

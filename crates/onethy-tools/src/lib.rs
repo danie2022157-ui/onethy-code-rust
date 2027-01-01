@@ -621,7 +621,11 @@ impl Tool for GrepTool {
 
 pub(crate) async fn run_process(program: &str, args: &[&str], cwd: &Path) -> Result<ToolExecutionResult, ToolError> {
     let mut cmd = Command::new(program);
-    cmd.args(args).current_dir(cwd);
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
     let output = tokio::time::timeout(Duration::from_secs(SHELL_TIMEOUT_SECS), cmd.output())
         .await
         .map_err(|_| ToolError::Execution("command timed out".to_string()))?

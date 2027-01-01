@@ -14,8 +14,93 @@ use tauri::Manager;
 
 struct DesktopState {
     server_url: String,
-    engine: Arc<OnethyEngine>,
+    engine: Option<Arc<OnethyEngine>>,
     pending_deep_link: std::sync::Mutex<Option<String>>,
+    zoom_level: std::sync::Mutex<f64>,
+}
+
+#[tauri::command]
+fn desktop_window_drag(window: tauri::WebviewWindow) -> bool {
+    window.start_dragging().is_ok()
+}
+
+#[tauri::command]
+fn desktop_window_state(window: tauri::WebviewWindow) -> Value {
+    json!({
+        "maximized": window.is_maximized().unwrap_or(false),
+        "fullscreen": window.is_fullscreen().unwrap_or(false),
+    })
+}
+
+#[tauri::command]
+fn desktop_menu_action(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, DesktopState>,
+    action: String,
+) -> Value {
+    const ZOOM_STEPS: &[f64] = &[0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
+    match action.as_str() {
+        "window.minimize" => {
+            let _ = window.minimize();
+            json!({ "ok": true })
+        }
+        "window.toggleMaximize" => {
+            let maximized = window.is_maximized().unwrap_or(false);
+            if maximized {
+                let _ = window.unmaximize();
+            } else {
+                let _ = window.maximize();
+            }
+            json!({ "ok": true, "maximized": !maximized })
+        }
+        "window.close" => {
+            let _ = window.close();
+            json!({ "ok": true })
+        }
+        "window.new" => {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe).spawn();
+            }
+            json!({ "ok": true })
+        }
+        "view.toggleFullscreen" => {
+            let next = !window.is_fullscreen().unwrap_or(false);
+            let _ = window.set_fullscreen(next);
+            json!({ "ok": true, "fullscreen": next })
+        }
+        "view.reload" => {
+            let _ = window.eval("window.location.reload()");
+            json!({ "ok": true })
+        }
+        "view.zoomIn" | "view.zoomOut" | "view.resetZoom" => {
+            let mut cur = state.zoom_level.lock().map(|g| *g).unwrap_or(1.0);
+            cur = match action.as_str() {
+                "view.resetZoom" => 1.0,
+                "view.zoomIn" => ZOOM_STEPS
+                    .iter()
+                    .copied()
+                    .find(|&z| z > cur + 0.01)
+                    .unwrap_or(2.0),
+                _ => ZOOM_STEPS
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&z| z < cur - 0.01)
+                    .unwrap_or(0.8),
+            };
+            if let Ok(mut guard) = state.zoom_level.lock() {
+                *guard = cur;
+            }
+            let _ = window.set_zoom(cur);
+            json!({ "ok": true, "zoom": cur })
+        }
+        "app.relaunch" => {
+            onethy_core::daemon::clear_service_record_if_owner();
+            app.restart();
+        }
+        _ => json!({ "ok": false, "ignored": action }),
+    }
 }
 
 #[tauri::command]
@@ -28,9 +113,11 @@ async fn pick_directory() -> Option<String> {
     tokio::task::spawn_blocking(|| {
         #[cfg(windows)]
         {
+            use std::os::windows::process::CommandExt;
             let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.ShowNewFolderButton = $true; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }";
             let out = std::process::Command::new("powershell.exe")
                 .args(["-NoProfile", "-STA", "-Command", script])
+                .creation_flags(0x0800_0000)
                 .output()
                 .ok()?;
             let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -51,9 +138,11 @@ async fn pick_files() -> Vec<String> {
     tokio::task::spawn_blocking(|| {
         #[cfg(windows)]
         {
+            use std::os::windows::process::CommandExt;
             let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Multiselect = $true; if ($d.ShowDialog() -eq 'OK') { $d.FileNames | ForEach-Object { Write-Output $_ } }";
             let Ok(out) = std::process::Command::new("powershell.exe")
                 .args(["-NoProfile", "-STA", "-Command", script])
+                .creation_flags(0x0800_0000)
                 .output()
             else {
                 return Vec::new();
@@ -194,7 +283,11 @@ fn ssh_list_hosts() -> Vec<Value> {
 
 #[tauri::command]
 fn ssh_list_tunnels(state: tauri::State<'_, DesktopState>) -> Vec<Value> {
-    state.engine.ssh().list_tunnels()
+    state
+        .engine
+        .as_ref()
+        .map(|e| e.ssh().list_tunnels())
+        .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -204,8 +297,10 @@ async fn ssh_connect(
     remote_port: Option<u16>,
     local_port: Option<u16>,
 ) -> Result<Value, String> {
-    state
-        .engine
+    let Some(engine) = state.engine.as_ref() else {
+        return Err("SSH local engine unavailable in attached desktop window".to_string());
+    };
+    engine
         .ssh()
         .connect(&host, remote_port.unwrap_or(4096), local_port)
         .await
@@ -213,7 +308,10 @@ async fn ssh_connect(
 
 #[tauri::command]
 async fn ssh_disconnect(state: tauri::State<'_, DesktopState>, id: String) -> Result<bool, String> {
-    Ok(state.engine.ssh().disconnect(&id).await)
+    let Some(engine) = state.engine.as_ref() else {
+        return Ok(false);
+    };
+    Ok(engine.ssh().disconnect(&id).await)
 }
 
 #[tauri::command]
@@ -266,6 +364,19 @@ fn invalidate_stale_webview_cache_if_needed() {
         if !eb_default.is_dir() {
             return;
         }
+        let exe_sig = std::env::current_exe()
+            .ok()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| {
+                let ts = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                format!("{}-{ts}", m.len())
+            })
+            .unwrap_or_default();
         let web_ui_sig = onethy_server::v2_routes::resolve_web_ui_dir()
             .and_then(|d| std::fs::read_to_string(d.join("index.html")).ok())
             .map(|html| {
@@ -274,9 +385,9 @@ fn invalidate_stale_webview_cache_if_needed() {
                     h ^= *b as u64;
                     h = h.wrapping_mul(1099511628211);
                 }
-                format!("{}-{}-{h:016x}", env!("CARGO_PKG_VERSION"), html.len())
+                format!("{}-{}-{h:016x}-{exe_sig}", env!("CARGO_PKG_VERSION"), html.len())
             })
-            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+            .unwrap_or_else(|| format!("{}-{exe_sig}", env!("CARGO_PKG_VERSION")));
 
         let stamp_path = profile_root.join(".web-ui-cache-stamp");
         let prev = std::fs::read_to_string(&stamp_path).unwrap_or_default();
@@ -297,6 +408,24 @@ fn invalidate_stale_webview_cache_if_needed() {
     }
 }
 
+fn probe_existing_local_server(port: u16) -> Option<String> {
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let mut stream =
+        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(450)).ok()?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+    use std::io::{Read, Write};
+    let req = format!("GET /api/info HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut buf = [0u8; 512];
+    let n = stream.read(&mut buf).ok()?;
+    let head = String::from_utf8_lossy(&buf[..n]);
+    if head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200") {
+        return Some(format!("http://127.0.0.1:{port}"));
+    }
+    None
+}
+
 fn main() {
     onethy_core::logging::init_logging("desktop");
     invalidate_stale_webview_cache_if_needed();
@@ -307,11 +436,6 @@ fn main() {
         .build()
         .expect("failed to start tokio runtime");
 
-    let engine = OnethyEngine::open_default().expect("failed to open OnethyCode engine");
-    {
-        let _runtime_guard = runtime.enter();
-        engine.refresh_catalog_background();
-    }
     // Dev (onethydev): porta fixa pedida (4097) sem fallback silencioso,
     // dados/perfil dev via ONETHY_DATA_DIR, sem registrar deep link nem
     // daemon de produção. Produção segue 4096 com fallback aleatório.
@@ -325,37 +449,190 @@ fn main() {
     );
     let fallback_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 
-    let (addr, _handle) = runtime
-        .block_on(async {
-            match onethy_server::spawn_background(Arc::clone(&engine), primary_addr).await {
-                Ok(ok) => Ok(ok),
-                Err(err) if requested_port.is_some() => Err(err),
-                Err(_) => onethy_server::spawn_background(Arc::clone(&engine), fallback_addr).await,
-            }
-        })
-        .expect("failed to bind embedded OnethyCode HTTP server");
-
-    let server_url = format!("http://{addr}");
-    std::env::set_var("ONETHY_CODEMODE_URL", &server_url);
-    if !dev_mode {
-        let _ = onethy_core::daemon::write_service_record(&addr.ip().to_string(), addr.port());
+    // Retry opening the embedded database briefly in case a previous instance is still
+    // closing; if the lock is held by a live healthy local OnethyCode server, attach
+    // cleanly to that server instead of panicking silently under windows_subsystem.
+    let mut open_result = OnethyEngine::open_default();
+    for _ in 0..8 {
+        if open_result.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        open_result = OnethyEngine::open_default();
     }
+
+    let (engine_opt, server_url, _server_handle) = match open_result {
+        Ok(engine) => {
+            {
+                let _runtime_guard = runtime.enter();
+                engine.refresh_catalog_background();
+            }
+            let (addr, handle) = runtime
+                .block_on(async {
+                    match onethy_server::spawn_background(Arc::clone(&engine), primary_addr).await {
+                        Ok(ok) => Ok(ok),
+                        Err(err) if requested_port.is_some() => Err(err),
+                        Err(_) => {
+                            onethy_server::spawn_background(Arc::clone(&engine), fallback_addr)
+                                .await
+                        }
+                    }
+                })
+                .expect("failed to bind embedded OnethyCode HTTP server");
+            let url = format!("http://{addr}");
+            std::env::set_var("ONETHY_CODEMODE_URL", &url);
+            if !dev_mode {
+                let _ = onethy_core::daemon::write_service_record(
+                    &addr.ip().to_string(),
+                    addr.port(),
+                );
+            }
+            (Some(engine), url, Some(handle))
+        }
+        Err(err) => {
+            let mut candidate_ports = Vec::new();
+            if let Some(p) = requested_port {
+                candidate_ports.push(p);
+            }
+            if let Some(rec) = onethy_core::daemon::read_service_record() {
+                if !candidate_ports.contains(&rec.port) {
+                    candidate_ports.push(rec.port);
+                }
+            }
+            if !candidate_ports.contains(&4096) {
+                candidate_ports.push(4096);
+            }
+            if let Some(live_url) = candidate_ports
+                .into_iter()
+                .find_map(probe_existing_local_server)
+            {
+                eprintln!(
+                    "[boot] Database locked by active local server; attaching desktop window to {live_url}"
+                );
+                std::env::set_var("ONETHY_CODEMODE_URL", &live_url);
+                (None, live_url, None)
+            } else {
+                panic!("failed to open OnethyCode engine: {err}");
+            }
+        }
+    };
 
     // Ponte de invoke pro frame principal mesmo após o redirect pra
     // origem remota (127.0.0.1), onde window.__TAURI__ pode não
     // existir. O painel Navegador (iframe mesma origem) lê esta
     // função do parent. Lazy: __TAURI_INTERNALS__.invoke só existe
     // depois dos scripts de inicialização do Tauri.
-    const BRIDGE_SCRIPT: &str = "window.__ONETHY_DESKTOP__ = true;\
-         window.__ONETHY_TAURI_INVOKE__ = function (cmd, args) {\
-           var label = window.__TAURI_INTERNALS__.metadata\
-             && window.__TAURI_INTERNALS__.metadata.currentWebview\
-             && window.__TAURI_INTERNALS__.metadata.currentWebview.label;\
-           if (label && label !== 'main') {\
-             return Promise.reject(new Error('invoke indisponivel nesta webview'));\
-           }\
-           return window.__TAURI_INTERNALS__.invoke(cmd, args);\
-         };";
+    const BRIDGE_SCRIPT: &str = r#"
+(function(){
+  if (window.__ONETHY_DESKTOP_BRIDGE_INIT__) return;
+  window.__ONETHY_DESKTOP_BRIDGE_INIT__ = true;
+  window.__ONETHY_DESKTOP__ = true;
+  window.__ONETHY_ZOOM__ = window.__ONETHY_ZOOM__ || 1;
+  window.__ONETHY_FULLSCREEN__ = !!window.__ONETHY_FULLSCREEN__;
+  window.__ONETHY_TAURI_INVOKE__ = function (cmd, args) {
+    var ti = window.__TAURI_INTERNALS__;
+    if (!ti || typeof ti.invoke !== 'function') {
+      return Promise.reject(new Error('tauri internals indisponivel'));
+    }
+    var label = ti.metadata && ti.metadata.currentWebview && ti.metadata.currentWebview.label;
+    if (label && label !== 'main') {
+      return Promise.reject(new Error('invoke indisponivel nesta webview'));
+    }
+    return ti.invoke(cmd, args);
+  };
+
+  function mountNativeChrome() {
+    if (!document.body || document.getElementById('onethy-win-controls')) return;
+    var style = document.createElement('style');
+    style.id = 'onethy-win-controls-style';
+    style.textContent =
+      '#onethy-win-controls{position:fixed;top:0;right:0;width:138px;height:38px;z-index:2147483000;display:flex;align-items:stretch;pointer-events:auto;-webkit-app-region:no-drag;user-select:none;}' +
+      '#onethy-win-controls button{flex:1;height:100%;border:0;margin:0;padding:0;background:transparent;color:var(--v2-icon-icon-muted,#a1a1aa);display:inline-flex;align-items:center;justify-content:center;cursor:default;transition:background-color .12s ease,color .12s ease;outline:none;}' +
+      '#onethy-win-controls button:hover{background:rgba(128,128,128,.16);color:var(--v2-text-text-base,#f4f4f5);}' +
+      '#onethy-win-controls button[data-win-act="close"]:hover{background:#e81123;color:#ffffff;}' +
+      '#onethy-win-controls button[data-win-act="close"]:active{background:#c50f1f;color:#ffffff;}';
+    document.head.appendChild(style);
+
+    var bar = document.createElement('div');
+    bar.id = 'onethy-win-controls';
+    bar.setAttribute('aria-label', 'Controles da janela');
+    bar.innerHTML =
+      '<button type="button" data-win-act="min" title="Minimizar" aria-label="Minimizar">' +
+        '<svg width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M1 5.5h8" stroke="currentColor" stroke-width="1.1"/></svg>' +
+      '</button>' +
+      '<button type="button" data-win-act="max" title="Maximizar" aria-label="Maximizar">' +
+        '<svg width="10" height="10" viewBox="0 0 10 10" fill="none"><rect x="1.5" y="1.5" width="7" height="7" rx="0.5" stroke="currentColor" stroke-width="1.1"/></svg>' +
+      '</button>' +
+      '<button type="button" data-win-act="close" title="Fechar" aria-label="Fechar">' +
+        '<svg width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7" stroke="currentColor" stroke-width="1.15" stroke-linecap="round"/></svg>' +
+      '</button>';
+    document.body.appendChild(bar);
+
+    var maxBtn = bar.querySelector('[data-win-act="max"]');
+    function syncMaxIcon(maximized) {
+      if (!maxBtn) return;
+      maxBtn.title = maximized ? 'Restaurar' : 'Maximizar';
+      maxBtn.setAttribute('aria-label', maximized ? 'Restaurar' : 'Maximizar');
+      maxBtn.innerHTML = maximized
+        ? '<svg width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M2.5 3.5h5v5h-5z" stroke="currentColor" stroke-width="1.05"/><path d="M3.5 3.5v-1.5h5v5h-1.5" stroke="currentColor" stroke-width="1.05"/></svg>'
+        : '<svg width="10" height="10" viewBox="0 0 10 10" fill="none"><rect x="1.5" y="1.5" width="7" height="7" rx="0.5" stroke="currentColor" stroke-width="1.1"/></svg>';
+    }
+    function refreshWinState() {
+      window.__ONETHY_TAURI_INVOKE__('desktop_window_state').then(function(st){
+        if (!st) return;
+        window.__ONETHY_FULLSCREEN__ = !!st.fullscreen;
+        syncMaxIcon(!!st.maximized);
+      }).catch(function(){});
+    }
+    refreshWinState();
+    window.addEventListener('resize', refreshWinState);
+
+    bar.addEventListener('click', function(ev) {
+      var btn = ev.target && ev.target.closest ? ev.target.closest('button[data-win-act]') : null;
+      if (!btn) return;
+      ev.stopPropagation();
+      var act = btn.getAttribute('data-win-act');
+      if (act === 'min') {
+        window.__ONETHY_TAURI_INVOKE__('desktop_menu_action', { action: 'window.minimize' }).catch(function(){});
+      } else if (act === 'max') {
+        window.__ONETHY_TAURI_INVOKE__('desktop_menu_action', { action: 'window.toggleMaximize' })
+          .then(function(r){ if (r && typeof r.maximized === 'boolean') syncMaxIcon(r.maximized); })
+          .catch(function(){});
+      } else if (act === 'close') {
+        window.__ONETHY_TAURI_INVOKE__('desktop_menu_action', { action: 'window.close' }).catch(function(){});
+      }
+    });
+
+    function isDragTarget(target) {
+      if (!target || !target.closest) return false;
+      if (target.closest('#onethy-win-controls,button,a,input,textarea,select,[role="button"],[role="menuitem"],[role="tab"],[contenteditable="true"],[data-no-drag]')) {
+        return false;
+      }
+      return !!target.closest('[data-slot="agents-titlebar"],[data-slot="titlebar-v2"],[data-tauri-drag-region]');
+    }
+
+    document.addEventListener('mousedown', function(ev) {
+      if (ev.button !== 0 || ev.detail >= 2) return;
+      if (!isDragTarget(ev.target)) return;
+      window.__ONETHY_TAURI_INVOKE__('desktop_window_drag').catch(function(){});
+    });
+
+    document.addEventListener('dblclick', function(ev) {
+      if (ev.button !== 0) return;
+      if (!isDragTarget(ev.target)) return;
+      window.__ONETHY_TAURI_INVOKE__('desktop_menu_action', { action: 'window.toggleMaximize' })
+        .then(function(r){ if (r && typeof r.maximized === 'boolean') syncMaxIcon(r.maximized); })
+        .catch(function(){});
+    });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', mountNativeChrome, { once: true });
+  } else {
+    mountNativeChrome();
+  }
+})();
+"#;
     let bridge_server_url = server_url.clone();
     tauri::Builder::default()
         .append_invoke_initialization_script(BRIDGE_SCRIPT)
@@ -374,10 +651,14 @@ fn main() {
         })
         .manage(DesktopState {
             server_url,
-            engine,
+            engine: engine_opt,
             pending_deep_link: std::sync::Mutex::new(initial_deep_link),
+            zoom_level: std::sync::Mutex::new(1.0),
         })
         .setup(|app| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.set_theme(Some(tauri::Theme::Dark));
+            }
             // Executor do navegador no processo desktop: heartbeat +
             // fila da ponte, sem depender de global JS no painel.
 
@@ -453,6 +734,9 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_server_url,
+            desktop_window_drag,
+            desktop_window_state,
+            desktop_menu_action,
             pick_directory,
             pick_files,
             open_path,
@@ -472,6 +756,11 @@ fn main() {
             register_deep_link,
             take_pending_deep_link,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running OnethyCode Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building OnethyCode Tauri application")
+        .run(|_app, event| {
+            if let tauri::RunEvent::Exit = event {
+                onethy_core::daemon::clear_service_record_if_owner();
+            }
+        });
 }

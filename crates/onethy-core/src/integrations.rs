@@ -18,13 +18,11 @@ pub async fn list_wsl_distros() -> Value {
     if !cfg!(windows) {
         return json!({ "supported": false, "distros": [] });
     }
-    let out = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::process::Command::new("wsl.exe")
-            .args(["-l", "-v"])
-            .output(),
-    )
-    .await;
+    let mut wsl_list = tokio::process::Command::new("wsl.exe");
+    wsl_list.args(["-l", "-v"]).stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    wsl_list.creation_flags(0x0800_0000);
+    let out = tokio::time::timeout(Duration::from_secs(5), wsl_list.output()).await;
     let Ok(Ok(output)) = out else {
         return json!({ "supported": true, "installed": false, "distros": [] });
     };
@@ -70,7 +68,10 @@ pub async fn exec_wsl(distro: Option<&str>, command: &str) -> Result<Value, Stri
     if let Some(d) = distro.filter(|s| !s.trim().is_empty()) {
         cmd.args(["-d", d.trim()]);
     }
-    cmd.args(["--", "sh", "-lc", command]);
+    cmd.args(["--", "sh", "-lc", command])
+        .stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
     let out = tokio::time::timeout(Duration::from_secs(30), cmd.output())
         .await
         .map_err(|_| "WSL command timed out".to_string())?

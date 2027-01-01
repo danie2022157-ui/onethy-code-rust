@@ -67,8 +67,8 @@ impl CefTransport {
             "[browser] Spawning CEF sidecar process"
         );
 
-        let mut child = Command::new(executable)
-            .current_dir(working_dir)
+        let mut cmd = Command::new(executable);
+        cmd.current_dir(working_dir)
             .arg("--socket")
             .arg(&socket_path)
             // Required env vars understood by the CEF engine binary
@@ -76,8 +76,13 @@ impl CefTransport {
             .env("OPENCODE_BROWSER_CPU_FRAMES", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = cmd.spawn()?;
 
         let deadline = Instant::now() + CONNECT_TIMEOUT;
         let stream = loop {

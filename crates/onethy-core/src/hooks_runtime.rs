@@ -183,6 +183,8 @@ pub async fn execute_hook_command(command: &str, payload: &Value, workspace: &Pa
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
     let Ok(mut child) = cmd.spawn() else {
         return (false, -1, "failed to spawn hook command".to_string());
     };

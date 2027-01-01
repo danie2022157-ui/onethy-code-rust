@@ -51,11 +51,17 @@ impl SnapshotManager {
         message_id: &str,
         workspace_dir: &Path,
     ) {
-        let Ok(output) = std::process::Command::new("git")
+        let mut git_cmd = std::process::Command::new("git");
+        git_cmd
             .args(["status", "--porcelain"])
             .current_dir(workspace_dir)
-            .output()
-        else {
+            .stdin(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            git_cmd.creation_flags(0x0800_0000);
+        }
+        let Ok(output) = git_cmd.output() else {
             return;
         };
         if !output.status.success() {

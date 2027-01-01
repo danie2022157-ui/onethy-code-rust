@@ -156,7 +156,10 @@ impl GoalManager {
             c.args(["-lc", command]);
             c
         };
-        cmd.current_dir(workspace);
+        cmd.current_dir(workspace)
+            .stdin(std::process::Stdio::null());
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
         match tokio::time::timeout(std::time::Duration::from_secs(90), cmd.output()).await {
             Ok(Ok(out)) => {
                 let code = out.status.code().unwrap_or(-1);

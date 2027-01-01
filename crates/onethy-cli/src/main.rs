@@ -383,6 +383,44 @@ async fn main() -> Result<()> {
                 std::process::id(),
                 onethy_core::logging::hub().file_path().display(),
             );
+            let force_browser = std::env::var("ONETHY_DESKTOP_SHELL")
+                .map(|v| v.eq_ignore_ascii_case("browser") || v.eq_ignore_ascii_case("chrome"))
+                .unwrap_or(false);
+            if !force_browser {
+                let mut native_candidates: Vec<std::path::PathBuf> = Vec::new();
+                if std::env::var_os("ONETHY_DEV_MODE").is_some() {
+                    native_candidates.push(std::path::PathBuf::from(
+                        r"C:\Users\Public\onethy-target-dev\debug\onethy-desktop.exe",
+                    ));
+                }
+                if let Ok(exe) = std::env::current_exe() {
+                    if let Some(dir) = exe.parent() {
+                        native_candidates.push(dir.join("OnethyCode.exe"));
+                        native_candidates.push(dir.join("onethy-desktop.exe"));
+                    }
+                }
+                if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
+                    native_candidates.push(
+                        std::path::PathBuf::from(local_app)
+                            .join("Programs")
+                            .join("OnethyCode")
+                            .join("OnethyCode.exe"),
+                    );
+                }
+                if let Some(native_exe) = native_candidates.into_iter().find(|p| p.is_file()) {
+                    // Release our DB handle before spawning the native Tauri desktop app
+                    // so it can open the embedded engine without a redb lock conflict.
+                    drop(engine);
+                    let mut cmd = Command::new(&native_exe);
+                    if port != 0 {
+                        cmd.env("ONETHY_DESKTOP_PORT", port.to_string());
+                    }
+                    eprintln!("Launching native OnethyCode Desktop: {}", native_exe.display());
+                    let mut child = cmd.spawn()?;
+                    let _ = tokio::task::spawn_blocking(move || child.wait()).await;
+                    return Ok(());
+                }
+            }
             let (bound, server_task) = onethy_server::spawn_background(
                 engine,
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
@@ -595,8 +633,10 @@ fn stop_elected_service() {
     if let Some(rec) = onethy_core::daemon::read_service_record() {
         #[cfg(windows)]
         {
+            use std::os::windows::process::CommandExt;
             let _ = Command::new("taskkill")
                 .args(["/PID", &rec.pid.to_string(), "/T", "/F"])
+                .creation_flags(0x0800_0000)
                 .output();
         }
         #[cfg(not(windows))]
@@ -616,6 +656,11 @@ async fn start_detached_service(host: IpAddr, port: u16) -> Result<()> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
     let child = cmd.spawn()?;
     for _ in 0..25 {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;

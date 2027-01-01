@@ -373,6 +373,8 @@ impl McpManager {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
         let mut child = cmd.spawn().map_err(|e| EngineError::Mcp(e.to_string()))?;
         let mut stdin = child.stdin.take().ok_or_else(|| EngineError::Mcp("missing stdin".to_string()))?;
         let stdout = child.stdout.take().ok_or_else(|| EngineError::Mcp("missing stdout".to_string()))?;
@@ -625,6 +627,8 @@ impl TerminalHub {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
 
         let mut child = cmd.spawn().map_err(|e| EngineError::Mcp(format!("terminal spawn failed: {e}")))?;
         let stdin = child.stdin.take().ok_or_else(|| EngineError::Mcp("missing stdin".to_string()))?;
@@ -782,6 +786,8 @@ pub async fn run_hook_command(command: &str, cwd: &Path, payload: Value) -> Hook
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
 
     let Ok(mut child) = cmd.spawn() else {
         return HookTestResult {

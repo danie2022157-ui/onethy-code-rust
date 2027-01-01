@@ -3666,40 +3666,116 @@ impl OnethyEngine {
             .to_provider_config(&route, explicit_key);
         let provider = ConfiguredProvider::new(provider_cfg);
 
-        let mut messages = Vec::new();
+        let started = std::time::Instant::now();
+        let mut context_lines: Vec<String> = Vec::new();
         if let Some(sid) = session_id {
             if let Ok(history_v2) = self.store.list_messages_v2(sid) {
-                messages = convert_v2_to_completion_messages(sid, &history_v2);
+                let start_idx = history_v2.len().saturating_sub(18);
+                for msg in &history_v2[start_idx..] {
+                    match msg {
+                        PublicSessionMessage::User { text, .. } => {
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() {
+                                let clipped: String = trimmed.chars().take(1200).collect();
+                                context_lines.push(format!("User: {clipped}"));
+                            }
+                        }
+                        PublicSessionMessage::Assistant { content, .. } => {
+                            let mut chunks: Vec<String> = Vec::new();
+                            for part in content {
+                                match part {
+                                    AssistantContentPart::Text { text } => {
+                                        let t = text.trim();
+                                        if !t.is_empty() {
+                                            chunks.push(t.chars().take(1200).collect());
+                                        }
+                                    }
+                                    AssistantContentPart::Tool { name, state, .. } => {
+                                        let status = match state {
+                                            AssistantToolState::Streaming { .. } => "streaming",
+                                            AssistantToolState::Running { .. } => "running",
+                                            AssistantToolState::Completed { .. } => "completed",
+                                            AssistantToolState::Error { .. } => "error",
+                                        };
+                                        chunks.push(format!("[tool:{name} ({status})]"));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if !chunks.is_empty() {
+                                context_lines.push(format!("Assistant: {}", chunks.join(" ")));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
-        messages.push(Message {
+        // Cap total context to ~14KB so /btw stays fast and never hits tool-pairing errors.
+        let mut context_block = String::new();
+        for line in context_lines {
+            if context_block.len() + line.len() > 14_000 {
+                break;
+            }
+            if !context_block.is_empty() {
+                context_block.push('\n');
+            }
+            context_block.push_str(&line);
+        }
+        let user_text = if context_block.is_empty() {
+            prompt.to_string()
+        } else {
+            format!(
+                "<session_context>\n{context_block}\n</session_context>\n\n{prompt}"
+            )
+        };
+        let messages = vec![Message {
             id: format!("gen_{}", uuid::Uuid::new_v4().simple()),
             session_id: session_id.unwrap_or("stateless").to_string(),
             role: MessageRole::User,
-            parts: vec![ContentPart::Text {
-                text: prompt.to_string(),
-            }],
+            parts: vec![ContentPart::Text { text: user_text }],
             created_at: chrono::Utc::now(),
-        });
+        }];
 
         let req = CompletionRequest {
-            model: route.model_id,
-            system_prompt: "You are OnethyCode. Respond concisely.".to_string(),
+            model: route.model_id.clone(),
+            system_prompt: "You are OnethyCode answering a quick one-shot side question (/btw) using the provided session context. You have no tools in this mode: do not call tools; answer directly, clearly, and concisely in the user's language.".to_string(),
             messages,
             tools: Vec::new(),
-            reasoning_effort: route.supports_reasoning.then(|| "low".to_string()),
-            supports_reasoning: route.supports_reasoning,
+            reasoning_effort: None,
+            supports_reasoning: false,
         };
         let mut stream = provider.stream_completion(req).await?;
         let mut output = String::new();
+        let mut fallback_reasoning = String::new();
         while let Some(chunk) = stream.next().await {
             match chunk? {
                 StreamDelta::TextDelta(t) => output.push_str(&t),
+                StreamDelta::ReasoningDelta(r) => fallback_reasoning.push_str(&r),
                 StreamDelta::Done => break,
                 _ => {}
             }
         }
-        Ok(output)
+        let final_text = if !output.trim().is_empty() {
+            output
+        } else if !fallback_reasoning.trim().is_empty() {
+            fallback_reasoning
+        } else {
+            return Err(EngineError::Provider(
+                onethy_providers::ProviderError::Parse(
+                    "Model returned an empty response for /btw".to_string(),
+                ),
+            ));
+        };
+        tracing::info!(
+            "[btw] generate session={} provider={} model={} chars={} duration_ms={}",
+            session_id.unwrap_or("stateless"),
+            resolved_ref.provider_id,
+            route.model_id,
+            final_text.len(),
+            started.elapsed().as_millis()
+        );
+        Ok(final_text)
     }
 
     pub fn voice_models_v2(&self) -> Value {
@@ -5825,17 +5901,21 @@ if ($restart) {{
 "#
         );
         std::fs::write(&script_path, script).map_err(|e| e.to_string())?;
-        std::process::Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-WindowStyle",
-                "Hidden",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                &script_path.to_string_lossy(),
-            ])
-            .spawn()
+        let mut ps = std::process::Command::new("powershell.exe");
+        ps.args([
+            "-NoProfile",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &script_path.to_string_lossy(),
+        ]);
+        {
+            use std::os::windows::process::CommandExt;
+            ps.creation_flags(0x0800_0000);
+        }
+        ps.spawn()
             .map_err(|e| format!("Falha ao iniciar aplicador de atualização: {e}"))?;
 
         Ok(json!({
@@ -5874,10 +5954,13 @@ pub fn send_native_notification_v2(title: &str, body: &str) -> bool {
         let script = format!(
             "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $n = New-Object System.Windows.Forms.NotifyIcon; $n.Icon = [System.Drawing.SystemIcons]::Information; $n.BalloonTipTitle = '{t}'; $n.BalloonTipText = '{b}'; $n.Visible = $true; $n.ShowBalloonTip(4000); Start-Sleep -Milliseconds 1200; $n.Dispose()"
         );
-        std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
-            .spawn()
-            .is_ok()
+        let mut ps = std::process::Command::new("powershell.exe");
+        ps.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script]);
+        {
+            use std::os::windows::process::CommandExt;
+            ps.creation_flags(0x0800_0000);
+        }
+        ps.spawn().is_ok()
     }
     #[cfg(not(windows))]
     {
@@ -5897,40 +5980,39 @@ pub fn register_deep_link_v2(exe_path: Option<&str>) -> bool {
             return false;
         };
         let cmd_val = format!("\"{exe}\" \"%1\"");
-        let ok1 = std::process::Command::new("reg.exe")
-            .args([
-                "add",
-                "HKCU\\Software\\Classes\\onethycode",
-                "/ve",
-                "/d",
-                "URL:OnethyCode Protocol",
-                "/f",
-            ])
-            .status()
-            .is_ok_and(|s| s.success());
-        let ok2 = std::process::Command::new("reg.exe")
-            .args([
-                "add",
-                "HKCU\\Software\\Classes\\onethycode",
-                "/v",
-                "URL Protocol",
-                "/d",
-                "",
-                "/f",
-            ])
-            .status()
-            .is_ok_and(|s| s.success());
-        let ok3 = std::process::Command::new("reg.exe")
-            .args([
-                "add",
-                "HKCU\\Software\\Classes\\onethycode\\shell\\open\\command",
-                "/ve",
-                "/d",
-                &cmd_val,
-                "/f",
-            ])
-            .status()
-            .is_ok_and(|s| s.success());
+        let run_reg = |args: &[&str]| -> bool {
+            use std::os::windows::process::CommandExt;
+            std::process::Command::new("reg.exe")
+                .args(args)
+                .creation_flags(0x0800_0000)
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        let ok1 = run_reg(&[
+            "add",
+            "HKCU\\Software\\Classes\\onethycode",
+            "/ve",
+            "/d",
+            "URL:OnethyCode Protocol",
+            "/f",
+        ]);
+        let ok2 = run_reg(&[
+            "add",
+            "HKCU\\Software\\Classes\\onethycode",
+            "/v",
+            "URL Protocol",
+            "/d",
+            "",
+            "/f",
+        ]);
+        let ok3 = run_reg(&[
+            "add",
+            "HKCU\\Software\\Classes\\onethycode\\shell\\open\\command",
+            "/ve",
+            "/d",
+            &cmd_val,
+            "/f",
+        ]);
         ok1 && ok2 && ok3
     }
     #[cfg(not(windows))]

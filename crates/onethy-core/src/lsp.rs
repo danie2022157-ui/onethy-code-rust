@@ -92,14 +92,18 @@ impl LspManager {
     }
 
     fn binary_available(binary: &str) -> bool {
-        let cmd = if cfg!(windows) { "where.exe" } else { "which" };
-        std::process::Command::new(cmd)
-            .arg(binary)
+        let prog = if cfg!(windows) { "where.exe" } else { "which" };
+        let mut cmd = std::process::Command::new(prog);
+        cmd.arg(binary)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        cmd.status().is_ok_and(|s| s.success())
     }
 
     pub async fn status(&self) -> Value {
@@ -147,6 +151,8 @@ impl LspManager {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn `{}`: {e}", spec.binary))?;
