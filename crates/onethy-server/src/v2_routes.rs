@@ -82,7 +82,11 @@ pub fn v2_router() -> Router<AppState> {
         .route("/api/reference", get(reference_list))
         .route("/api/mcp", get(mcp_list).post(crate::add_mcp))
         .route("/api/mcp/resource", get(mcp_resources))
-        .route("/api/experimental/mcp/:server", put(mcp_upsert).delete(mcp_remove))
+        .route("/api/experimental/mcp", axum::routing::delete(mcp_remove_all))
+        .route(
+            "/api/experimental/mcp/:server",
+            get(mcp_get).put(mcp_upsert).delete(mcp_remove),
+        )
         .route("/api/experimental/mcp/:server/connect", post(mcp_connect))
         .route("/api/experimental/mcp/:server/disconnect", post(mcp_disconnect))
         .route("/api/experimental/client-mcp/token", post(mcp_client_token))
@@ -3107,6 +3111,25 @@ async fn server_pair(State(state): State<AppState>, headers: HeaderMap) -> impl 
     Json(state.engine.pairing.create(port, 300))
 }
 
+async fn mcp_get(
+    State(state): State<AppState>,
+    Path(server): Path<String>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+) -> Result<Json<Value>, ApiError> {
+    let dir = extract_directory(&headers, q.as_deref());
+    let Some(cfg) = state
+        .engine
+        .get_mcp_config_v2(&server, Some(FsPath::new(&dir)))
+    else {
+        return Err(ApiError::message(
+            StatusCode::NOT_FOUND,
+            format!("MCP server `{server}` not found"),
+        ));
+    };
+    Ok(Json(cfg))
+}
+
 async fn mcp_upsert(
     State(state): State<AppState>,
     Path(server): Path<String>,
@@ -3124,19 +3147,43 @@ async fn mcp_remove(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn mcp_remove_all(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+) -> Result<Json<Value>, ApiError> {
+    let dir = extract_directory(&headers, q.as_deref());
+    let removed = state
+        .engine
+        .remove_all_mcps_v2(Some(FsPath::new(&dir)))?;
+    Ok(Json(json!({ "removed": removed })))
+}
+
 async fn mcp_connect(
     State(state): State<AppState>,
     Path(server): Path<String>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
 ) -> Result<StatusCode, ApiError> {
-    let _ = state.engine.set_mcp_connected_v2(&server, true).await?;
+    let dir = extract_directory(&headers, q.as_deref());
+    let _ = state
+        .engine
+        .set_mcp_connected_v2(&server, true, Some(FsPath::new(&dir)))
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn mcp_disconnect(
     State(state): State<AppState>,
     Path(server): Path<String>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
 ) -> Result<StatusCode, ApiError> {
-    let _ = state.engine.set_mcp_connected_v2(&server, false).await?;
+    let dir = extract_directory(&headers, q.as_deref());
+    let _ = state
+        .engine
+        .set_mcp_connected_v2(&server, false, Some(FsPath::new(&dir)))
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -4322,6 +4369,31 @@ pub async fn serve_web_asset(Path(file): Path<String>) -> Response {
                     .replace(
                         "f(`hooks`,a),f(`logLines`,",
                         "f(`hooks`,[...a,...__gh.filter(x=>!a.some(y=>y.id===x.id))]),f(`logLines`,",
+                    )
+                    // Full MCP management: Edit existing MCPs, rename, Remove All, and remove OpenCode hint.
+                    .replace(
+                        "showAdd:!1,addMode:`remote`,addName:``,addCommand:``,addUrl:``,adding:!1}",
+                        "showAdd:!1,editOriginal:void 0,addMode:`remote`,addName:``,addCommand:``,addUrl:``,adding:!1}",
+                    )
+                    .replace(
+                        "E=async e=>{e.preventDefault();let t=r.activeServerCtx(),n=m();if(!t||!n||d.adding)return;let a=d.addName.trim();if(!a)return;let o=d.addMode===`remote`?{type:`remote`,url:d.addUrl.trim(),enabled:!0}:{type:`local`,command:d.addCommand.trim().split(/\\s+/).filter(Boolean),enabled:!0};f(`adding`,!0);let s=await t.sdk.api.experimental.mcp.add({location:n,server:a,config:o}).then(()=>!0).catch(e=>(p({variant:`error`,title:u(`Failed to add MCP server`,`Falha ao adicionar servidor MCP`),description:e instanceof Error?e.message:String(e)}),!1));f(`adding`,!1),s&&(i(()=>{f(`showAdd`,!1),f(`addName`,``),f(`addCommand`,``),f(`addUrl`,``)}),p({variant:`success`,title:u(`MCP server added`,`Servidor MCP adicionado`),description:a}),await b())},",
+                        r#"__editMcp=async srv=>{let n=m();if(!n||d.busyServer)return;f(`busyServer`,srv.name);try{const res=await fetch(`/api/experimental/mcp/${encodeURIComponent(srv.name)}?directory=${encodeURIComponent(n.directory||"")}`);const cfg=res.ok?await res.json():{};i(()=>{f(`editOriginal`,srv.name);f(`addName`,cfg.name||srv.name);f(`addMode`,cfg.type===`local`?`local`:`remote`);f(`addUrl`,cfg.url||``);f(`addCommand`,Array.isArray(cfg.command)?cfg.command.join(` `):(cfg.command||``));f(`showAdd`,!0)})}catch(e){p({variant:`error`,title:u(`Failed to load MCP config`,`Falha ao carregar configuração MCP`),description:e instanceof Error?e.message:String(e)})}finally{f(`busyServer`,void 0)}},__removeAllMcp=async()=>{let n=m();if(!n||d.busyServer)return;if(typeof window!==`undefined`&&!window.confirm(u(`Remove all MCP servers?`,`Remover todos os servidores MCP?`)))return;f(`busyServer`,`__all__`);try{const res=await fetch(`/api/experimental/mcp?directory=${encodeURIComponent(n.directory||"")}`,{method:`DELETE`});if(!res.ok)throw Error(`HTTP `+res.status);p({variant:`default`,title:u(`All MCP servers removed`,`Todos os servidores MCP removidos`)});await b()}catch(e){p({variant:`error`,title:u(`Failed to remove MCP servers`,`Falha ao remover servidores MCP`),description:e instanceof Error?e.message:String(e)})}finally{f(`busyServer`,void 0)}},E=async e=>{e.preventDefault();let t=r.activeServerCtx(),n=m();if(!t||!n||d.adding)return;let a=d.addName.trim();if(!a)return;let o=d.addMode===`remote`?{type:`remote`,url:d.addUrl.trim(),enabled:!0}:{type:`local`,command:d.addCommand.trim().split(/\s+/).filter(Boolean),enabled:!0},wasEdit=!!d.editOriginal,prev=d.editOriginal;f(`adding`,!0);let s=await(wasEdit?fetch(`/api/experimental/mcp/${encodeURIComponent(a)}?directory=${encodeURIComponent(n.directory||"")}`,{method:`PUT`,headers:{'Content-Type':`application/json`},body:JSON.stringify({config:o,enabled:!0,previousName:prev})}).then(r=>{if(!r.ok)throw Error(`HTTP `+r.status);return!0}):t.sdk.api.experimental.mcp.add({location:n,server:a,config:o}).then(()=>!0)).catch(e=>(p({variant:`error`,title:wasEdit?u(`Failed to update MCP server`,`Falha ao atualizar servidor MCP`):u(`Failed to add MCP server`,`Falha ao adicionar servidor MCP`),description:e instanceof Error?e.message:String(e)}),!1));f(`adding`,!1),s&&(i(()=>{f(`showAdd`,!1),f(`editOriginal`,void 0),f(`addName`,``),f(`addCommand`,``),f(`addUrl`,``)}),p({variant:`success`,title:wasEdit?u(`MCP server updated`,`Servidor MCP atualizado`):u(`MCP server added`,`Servidor MCP adicionado`),description:a}),await b())},"#,
+                    )
+                    .replace(
+                        "a(L,{variant:`contrast`,size:`normal`,onClick:()=>f(`showAdd`,!d.showAdd),get children(){return[a(S,{size:14}),(()=>{var e=Re();return j(e,()=>u(`Add MCP Server`,`Adicionar Servidor MCP`)),e})()]}})]}",
+                        "a(n,{get when(){return _().length>0},get children(){return a(L,{variant:`ghost-muted`,size:`normal`,class:`text-v2-state-fg-danger`,get disabled(){return!!d.busyServer},onClick:()=>void __removeAllMcp(),get children(){return u(`Remove All`,`Remover Todos`)}})}}),a(L,{variant:`contrast`,size:`normal`,onClick:()=>{i(()=>{f(`editOriginal`,void 0),f(`addName`,``),f(`addCommand`,``),f(`addUrl`,``),f(`showAdd`,!d.showAdd)})},get children(){return[a(S,{size:14}),(()=>{var e=Re();return j(e,()=>u(`Add MCP Server`,`Adicionar Servidor MCP`)),e})()]}})]}",
+                    )
+                    .replace(
+                        "j(i,()=>u(`Add Runtime MCP Server`,`Adicionar Servidor MCP em Tempo de Execução`)),j(o,()=>u(`For permanent config, also declare in opencode.json`,`Para persistir permanentemente, declare em opencode.json`))",
+                        "j(i,()=>d.editOriginal?u(`Edit MCP Server`,`Editar Servidor MCP`):u(`Add MCP Server`,`Adicionar Servidor MCP`)),j(o,()=>u(`Saved automatically in OnethyCode configuration`,`Salvo automaticamente na configuração do OnethyCode`))",
+                    )
+                    .replace(
+                        "onClick:()=>f(`showAdd`,!1),get children(){return u(`Cancel`,`Cancelar`)}}),null),j(v,a(L,{type:`submit`,variant:`contrast`,size:`normal`,get disabled(){return d.adding},get children(){return F(()=>!!d.adding)()?u(`Connecting...`,`Conectando...`):u(`Add & Connect`,`Adicionar e Conectar`)}})",
+                        "onClick:()=>{i(()=>{f(`showAdd`,!1),f(`editOriginal`,void 0)})},get children(){return u(`Cancel`,`Cancelar`)}}),null),j(v,a(L,{type:`submit`,variant:`contrast`,size:`normal`,get disabled(){return d.adding},get children(){return F(()=>!!d.adding)()?u(`Saving...`,`Salvando...`):d.editOriginal?u(`Save Changes`,`Salvar Alterações`):u(`Add & Connect`,`Adicionar e Conectar`)}})",
+                    )
+                    .replace(
+                        "j(p,a(L,{variant:`ghost-muted`,size:`small`,class:`text-v2-state-fg-danger`,get disabled(){return d.busyServer===r.name},onClick:()=>void T(r),get children(){return u(`Remove`,`Remover`)}}),null)",
+                        "j(p,a(L,{variant:`ghost-muted`,size:`small`,get disabled(){return d.busyServer===r.name},onClick:()=>void __editMcp(r),get children(){return u(`Edit`,`Editar`)}}),null),j(p,a(L,{variant:`ghost-muted`,size:`small`,class:`text-v2-state-fg-danger`,get disabled(){return d.busyServer===r.name},onClick:()=>void T(r),get children(){return u(`Remove`,`Remover`)}}),null)",
                     );
             }
             if patched.contains("pd.register({name:`edit`") {

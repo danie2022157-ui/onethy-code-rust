@@ -1,0 +1,14 @@
+{
+  "version": "158.0.7",
+  "publisher": "OnethyCode",
+  "artifacts": [
+    {
+      "os": "windows",
+      "arch": "x86_64",
+      "url": "https://github.com/danie2022157-ui/onethy-code-rust/releases/download/v0.2.0/browser-engine-windows-x86_64.zip",
+      "sha256": "ff0aa2f7ef41e72cb1e94d465ee2d0a407c6f2196ad7be918659da30a7ccde1b",
+      "executable_rel_path": "opencode-browser-engine.exe",
+      "size_bytes": 190434272
+    }
+  ]
+}

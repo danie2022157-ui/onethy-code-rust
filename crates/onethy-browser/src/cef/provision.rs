@@ -116,9 +116,10 @@ impl EngineProvisioner {
             .unwrap_or_default()
     }
 
-    /// Resolves an installed executable strictly via:
+    /// Resolves an installed executable via:
     /// 1. `ONETHY_BROWSER_ENGINE` env var
-    /// 2. OnethyCode's own cache directory (`<data_dir>/browser-engine`)
+    /// 2. Bundled next to the OnethyCode executable (`<exe_dir>/browser-engine`)
+    /// 3. OnethyCode's own cache directory (`<data_dir>/browser-engine`)
     pub fn resolve_installed(&self) -> Option<(PathBuf, String, Option<String>)> {
         if let Ok(explicit) = std::env::var("ONETHY_BROWSER_ENGINE") {
             let trimmed = explicit.trim();
@@ -126,6 +127,14 @@ impl EngineProvisioner {
                 let path = PathBuf::from(trimmed);
                 if path.is_file() {
                     return Some((path, "env:ONETHY_BROWSER_ENGINE".to_string(), None));
+                }
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let bundled = dir.join("browser-engine");
+                if let Some((path, version)) = scan_cache_for_executable(&bundled) {
+                    return Some((path, "onethycode-bundled".to_string(), version));
                 }
             }
         }

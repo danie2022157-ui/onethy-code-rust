@@ -822,13 +822,25 @@ impl OnethyEngine {
         }
     }
 
+    fn invalidate_mcp_discovery_cache(&self) {
+        if let Ok(mut guard) = self.v2.discovery_cache.write() {
+            guard.retain(|k, _| !k.starts_with("mcp::"));
+        }
+    }
+
     pub fn mcp_servers_v2(&self, workspace: Option<&Path>) -> Vec<McpServerV2> {
+        let cfg = self.config();
+        let hidden: std::collections::HashSet<&str> = cfg
+            .hidden_mcp_servers
+            .iter()
+            .map(String::as_str)
+            .collect();
         let key = self.discovery_key("mcp", workspace);
         let discovered = if let Some(cached) = self.read_discovery_cache::<Vec<McpServerV2>>(&key) {
             cached
         } else {
             let lock = self.discovery_lock_for(&key);
-        let _singleflight = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _singleflight = lock.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cached) = self.read_discovery_cache::<Vec<McpServerV2>>(&key) {
                 cached
             } else {
@@ -841,7 +853,15 @@ impl OnethyEngine {
         let live = self.mcp_statuses();
         let mut out: Vec<McpServerV2> = discovered
             .into_iter()
+            .filter(|info| !hidden.contains(info.name.as_str()))
             .map(|mut info| {
+                if let Some(saved) = cfg.mcp_servers.iter().find(|s| s.name == info.name) {
+                    info.status = if saved.enabled {
+                        onethy_protocol::v2::McpStatusV2::Standby
+                    } else {
+                        onethy_protocol::v2::McpStatusV2::Disabled
+                    };
+                }
                 if let Some(status) = live.iter().find(|s| s.name == info.name) {
                     info.status = match status.status {
                         onethy_protocol::McpConnectionStatus::Configured => {
@@ -863,7 +883,45 @@ impl OnethyEngine {
                 info
             })
             .collect();
+        for saved in &cfg.mcp_servers {
+            if hidden.contains(saved.name.as_str()) {
+                continue;
+            }
+            if !out.iter().any(|o| o.name == saved.name) {
+                let status = if let Some(s) = live.iter().find(|s| s.name == saved.name) {
+                    match s.status {
+                        onethy_protocol::McpConnectionStatus::Configured => {
+                            onethy_protocol::v2::McpStatusV2::Standby
+                        }
+                        onethy_protocol::McpConnectionStatus::Connected => {
+                            onethy_protocol::v2::McpStatusV2::Connected
+                        }
+                        onethy_protocol::McpConnectionStatus::Disabled => {
+                            onethy_protocol::v2::McpStatusV2::Disabled
+                        }
+                        onethy_protocol::McpConnectionStatus::Error => {
+                            onethy_protocol::v2::McpStatusV2::Failed {
+                                error: s.error.clone().unwrap_or_default(),
+                            }
+                        }
+                    }
+                } else if saved.enabled {
+                    onethy_protocol::v2::McpStatusV2::Standby
+                } else {
+                    onethy_protocol::v2::McpStatusV2::Disabled
+                };
+                out.push(McpServerV2 {
+                    name: saved.name.clone(),
+                    status,
+                    title: None,
+                    integration_id: None,
+                });
+            }
+        }
         for s in live {
+            if hidden.contains(s.name.as_str()) {
+                continue;
+            }
             if !out.iter().any(|o| o.name == s.name) {
                 out.push(McpServerV2 {
                     name: s.name,
@@ -3880,12 +3938,82 @@ impl OnethyEngine {
         }))
     }
 
+    pub fn get_mcp_config_v2(&self, name: &str, workspace: Option<&Path>) -> Option<Value> {
+        let cfg = self.config();
+        if let Some(srv) = cfg.mcp_servers.iter().find(|s| s.name == name) {
+            return Some(match &srv.transport {
+                onethy_protocol::McpTransportConfig::Http { url, headers } => json!({
+                    "name": srv.name,
+                    "type": "remote",
+                    "url": url,
+                    "headers": headers,
+                    "enabled": srv.enabled,
+                }),
+                onethy_protocol::McpTransportConfig::Stdio { command, args, env } => {
+                    let mut full = Vec::with_capacity(args.len() + 1);
+                    if !command.is_empty() {
+                        full.push(command.clone());
+                    }
+                    full.extend(args.iter().cloned());
+                    json!({
+                        "name": srv.name,
+                        "type": "local",
+                        "command": full,
+                        "args": args,
+                        "env": env,
+                        "enabled": srv.enabled,
+                    })
+                }
+            });
+        }
+        let discovered =
+            WindowsCustomizations::list_mcp_servers_v2(self.customizations.root(), workspace);
+        discovered
+            .into_iter()
+            .find(|d| d.info.name == name)
+            .map(|d| {
+                if let Some(url) = d.url {
+                    json!({
+                        "name": d.info.name,
+                        "type": "remote",
+                        "url": url,
+                        "headers": {},
+                        "enabled": d.enabled,
+                    })
+                } else {
+                    let mut full = Vec::new();
+                    if let Some(cmd) = d.command {
+                        if !cmd.is_empty() {
+                            full.push(cmd);
+                        }
+                    }
+                    full.extend(d.args.iter().cloned());
+                    json!({
+                        "name": d.info.name,
+                        "type": "local",
+                        "command": full,
+                        "args": d.args,
+                        "env": d.env,
+                        "enabled": d.enabled,
+                    })
+                }
+            })
+    }
+
     pub async fn upsert_mcp_v2(&self, name: &str, raw_cfg: &Value) -> Result<(), EngineError> {
+        let cfg_obj = raw_cfg.get("config").unwrap_or(raw_cfg);
         let enabled = raw_cfg
             .get("enabled")
+            .or_else(|| cfg_obj.get("enabled"))
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let cfg_obj = raw_cfg.get("config").unwrap_or(raw_cfg);
+        let previous_name = raw_cfg
+            .get("previousName")
+            .or_else(|| raw_cfg.get("previous_name"))
+            .or_else(|| cfg_obj.get("previousName"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != name);
         let transport = if cfg_obj.get("type").and_then(Value::as_str) == Some("remote")
             || cfg_obj.get("url").and_then(Value::as_str).is_some()
         {
@@ -3893,6 +4021,7 @@ impl OnethyEngine {
                 .get("url")
                 .and_then(Value::as_str)
                 .unwrap_or("")
+                .trim()
                 .to_string();
             let headers = cfg_obj
                 .get("headers")
@@ -3916,6 +4045,7 @@ impl OnethyEngine {
                     .get("command")
                     .and_then(Value::as_str)
                     .unwrap_or("")
+                    .trim()
                     .to_string();
                 let rest = cfg_obj
                     .get("args")
@@ -3947,9 +4077,19 @@ impl OnethyEngine {
             enabled,
         };
         let mut cfg = self.config();
+        if let Some(prev) = previous_name {
+            cfg.mcp_servers.retain(|s| s.name != prev);
+            if !cfg.hidden_mcp_servers.iter().any(|h| h == prev) {
+                cfg.hidden_mcp_servers.push(prev.to_string());
+            }
+            self.mcp.remove(prev);
+        }
+        cfg.hidden_mcp_servers.retain(|h| h != name);
         cfg.mcp_servers.retain(|s| s.name != name);
         cfg.mcp_servers.push(srv.clone());
         self.update_config(cfg)?;
+        self.invalidate_mcp_discovery_cache();
+        self.mcp.disconnect(name);
         if enabled {
             let _ = self.mcp.connect(&srv).await;
         }
@@ -3962,24 +4102,82 @@ impl OnethyEngine {
         let mut cfg = self.config();
         let before = cfg.mcp_servers.len();
         cfg.mcp_servers.retain(|s| s.name != name);
-        let removed = cfg.mcp_servers.len() != before;
-        if removed {
-            self.update_config(cfg)?;
-            self.emit_v2("mcp.updated", None, json!({ "server": name }));
+        let removed_cfg = cfg.mcp_servers.len() != before;
+        let already_hidden = cfg.hidden_mcp_servers.iter().any(|h| h == name);
+        if !already_hidden {
+            cfg.hidden_mcp_servers.push(name.to_string());
         }
-        Ok(removed)
+        self.update_config(cfg)?;
+        self.mcp.remove(name);
+        self.invalidate_mcp_discovery_cache();
+        self.emit_v2("mcp.updated", None, json!({ "server": name }));
+        tracing::info!("[mcp] Removed server={} from_cfg={}", name, removed_cfg);
+        Ok(true)
     }
 
-    pub async fn set_mcp_connected_v2(&self, name: &str, connect: bool) -> Result<bool, EngineError> {
+    pub fn remove_all_mcps_v2(&self, workspace: Option<&Path>) -> Result<usize, EngineError> {
+        let existing = self.mcp_servers_v2(workspace);
+        let count = existing.len();
         let mut cfg = self.config();
-        let Some(pos) = cfg.mcp_servers.iter().position(|s| s.name == name) else {
-            return Ok(false);
+        for srv in &cfg.mcp_servers {
+            self.mcp.remove(&srv.name);
+        }
+        cfg.mcp_servers.clear();
+        for srv in existing {
+            self.mcp.remove(&srv.name);
+            if !cfg.hidden_mcp_servers.iter().any(|h| h == &srv.name) {
+                cfg.hidden_mcp_servers.push(srv.name);
+            }
+        }
+        self.update_config(cfg)?;
+        self.invalidate_mcp_discovery_cache();
+        self.emit_v2("mcp.updated", None, json!({ "all": true }));
+        tracing::info!("[mcp] Removed all MCP servers (count={})", count);
+        Ok(count)
+    }
+
+    pub async fn set_mcp_connected_v2(
+        &self,
+        name: &str,
+        connect: bool,
+        workspace: Option<&Path>,
+    ) -> Result<bool, EngineError> {
+        let mut cfg = self.config();
+        let pos = if let Some(idx) = cfg.mcp_servers.iter().position(|s| s.name == name) {
+            idx
+        } else {
+            let discovered =
+                WindowsCustomizations::list_mcp_servers_v2(self.customizations.root(), workspace);
+            let Some(found) = discovered.into_iter().find(|d| d.info.name == name) else {
+                return Ok(false);
+            };
+            let transport = if let Some(url) = found.url {
+                onethy_protocol::McpTransportConfig::Http {
+                    url,
+                    headers: std::collections::BTreeMap::new(),
+                }
+            } else {
+                onethy_protocol::McpTransportConfig::Stdio {
+                    command: found.command.unwrap_or_default(),
+                    args: found.args,
+                    env: found.env,
+                }
+            };
+            cfg.mcp_servers.push(onethy_protocol::McpServerConfig {
+                name: name.to_string(),
+                transport,
+                enabled: connect,
+            });
+            cfg.mcp_servers.len() - 1
         };
         cfg.mcp_servers[pos].enabled = connect;
         let srv = cfg.mcp_servers[pos].clone();
         self.update_config(cfg)?;
+        self.invalidate_mcp_discovery_cache();
         if connect {
             let _ = self.mcp.connect(&srv).await;
+        } else {
+            self.mcp.disconnect(name);
         }
         self.emit_v2("mcp.updated", None, json!({ "server": name }));
         tracing::info!("[mcp] Server={} connected={}", name, connect);

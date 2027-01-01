@@ -233,6 +233,17 @@ impl McpManager {
         }
     }
 
+    pub fn remove(&self, name: &str) {
+        self.tools
+            .write()
+            .expect("mcp tools lock")
+            .retain(|_, v| v.server != name);
+        self.statuses
+            .write()
+            .expect("mcp status lock")
+            .remove(name);
+    }
+
     pub fn record_status(&self, status: McpServerStatus) {
         self.statuses
             .write()

@@ -869,7 +869,7 @@ impl TuiBackend {
     pub async fn toggle_mcp(&self, name: &str, connect: bool) -> Result<()> {
         match self {
             Self::Local(engine) => {
-                let _ = engine.set_mcp_connected_v2(name, connect).await?;
+                let _ = engine.set_mcp_connected_v2(name, connect, None).await?;
                 Ok(())
             }
             Self::Remote(remote) => {

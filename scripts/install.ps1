@@ -31,6 +31,7 @@ $desktopAsset = $release.assets | Where-Object { $_.name -in @("OnethyCode.exe",
 $webviewAsset = $release.assets | Where-Object { $_.name -eq "WebView2Loader.dll" } | Select-Object -First 1
 $cliAsset = $release.assets | Where-Object { $_.name -eq "onethy.exe" } | Select-Object -First 1
 $uiAsset = $release.assets | Where-Object { $_.name -eq "web-ui.zip" } | Select-Object -First 1
+$browserAsset = $release.assets | Where-Object { $_.name -eq "browser-engine-windows-x86_64.zip" } | Select-Object -First 1
 $sumAsset = $release.assets | Where-Object { $_.name -in @("SHA256SUMS.txt", "checksums.txt") } | Select-Object -First 1
 
 if (-not $desktopAsset -and -not $cliAsset) {
@@ -134,6 +135,21 @@ try {
             Move-Item -LiteralPath $extractDir -Destination $targetUi
         }
         Write-Host "  Instalado: web-ui\" -ForegroundColor Green
+    }
+    if ($browserAsset) {
+        $dstBrowserZip = Join-Path $tmpDir "browser-engine-windows-x86_64.zip"
+        $extractBrowser = Join-Path $tmpDir "browser-engine-extract"
+        Write-Host "  Baixando motor do navegador nativo (CEF)..." -ForegroundColor Cyan
+        Invoke-WebRequest -Uri $browserAsset.browser_download_url -Headers $headers -OutFile $dstBrowserZip -UseBasicParsing
+        Verify-DownloadHash $dstBrowserZip $browserAsset.name
+        Expand-Archive -LiteralPath $dstBrowserZip -DestinationPath $extractBrowser -Force
+        $targetBrowser = Join-Path $InstallDir "browser-engine\158.0.7"
+        if (Test-Path $targetBrowser) {
+            Remove-Item -LiteralPath $targetBrowser -Recurse -Force
+        }
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $targetBrowser) | Out-Null
+        Move-Item -LiteralPath $extractBrowser -Destination $targetBrowser
+        Write-Host "  Instalado: browser-engine\158.0.7\" -ForegroundColor Green
     }
     foreach ($b in $backups) {
         if (Test-Path -LiteralPath $b.bak) { Remove-Item -LiteralPath $b.bak -Force -ErrorAction SilentlyContinue }

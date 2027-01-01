@@ -303,6 +303,8 @@ pub struct OnethyConfig {
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
     #[serde(default)]
+    pub hidden_mcp_servers: Vec<String>,
+    #[serde(default)]
     pub hooks: Vec<HookConfig>,
     #[serde(default)]
     pub always_allowed_tools: Vec<String>,
@@ -401,6 +403,7 @@ impl Default for OnethyConfig {
                 },
             ],
             mcp_servers: Vec::new(),
+            hidden_mcp_servers: Vec::new(),
             hooks: Vec::new(),
             always_allowed_tools: Vec::new(),
             automode: AutoModeConfig::default(),
