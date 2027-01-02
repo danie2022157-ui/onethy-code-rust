@@ -174,6 +174,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/effort", "Set reasoning effort (default|none|low|medium|high|max)"),
     ("/variant", "Cycle or set reasoning effort variant (Ctrl+E)"),
     ("/goal", "Start persistent goal loop (/goal <objective>)"),
+    ("/grill-me", "Interactive step-by-step design & plan interview (/grill-me <topic>)"),
     ("/attach", "Attach a file to the next prompt (/attach <path>)"),
     ("/voice", "Create a realtime voice session"),
     ("/attachments", "Clear pending file attachments"),

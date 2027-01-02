@@ -454,12 +454,28 @@
     composing: false,
   };
 
+  function reloadOnceForFreshToken() {
+    try {
+      const now = Date.now();
+      const last = Number(sessionStorage.getItem("onethy_browser_token_reload") || "0");
+      if (now - last > 5000) {
+        sessionStorage.setItem("onethy_browser_token_reload", String(now));
+        location.reload();
+        return true;
+      }
+    } catch {}
+    return false;
+  }
+
   async function api(path, opts = {}) {
     const headers = Object.assign(
       { "Content-Type": "application/json", "X-Onethy-Browser-Token": TOKEN },
       opts.headers || {}
     );
     const res = await fetch(path, { ...opts, headers });
+    if (res.status === 401 && reloadOnceForFreshToken()) {
+      return new Promise(() => {});
+    }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.message || data.error || `HTTP ${res.status}`);
     return data;
@@ -477,11 +493,13 @@
 
   function connectWs() {
     const proto = location.protocol === "https:" ? "wss" : "ws";
+    let opened = false;
     const ws = new WebSocket(`${proto}://${location.host}/api/browser/ws?token=${encodeURIComponent(TOKEN)}`);
     ws.binaryType = "arraybuffer";
     state.ws = ws;
 
     ws.onopen = () => {
+      opened = true;
       state.retryMs = 500;
       statusLeft.textContent = "OnethyCode Browser Engine — Pronto";
       refreshBookmarksAndPorts();
@@ -499,6 +517,7 @@
     ws.onclose = () => {
       if (state.ws !== ws) return;
       state.ws = null;
+      if (!opened && reloadOnceForFreshToken()) return;
       statusLeft.textContent = "Reconectando ao Browser Gateway...";
       setTimeout(connectWs, state.retryMs);
       state.retryMs = Math.min(state.retryMs * 2, 5000);
@@ -598,6 +617,7 @@
     renderProfilesMenu();
     renderBookmarksBar();
     renderStatusRight();
+    scheduleGpuSync();
   }
 
   function renderTabs() {
@@ -669,7 +689,9 @@
       startIncBtn.style.display = "none";
     } else {
       emptyTitle.textContent = "Navegador Nativo OnethyCode";
-      emptyDesc.textContent = "Motor CEF pronto (inicializacao lazy). Abra uma aba para navegar ou deixe um agente de IA abrir e inspecionar paginas automaticamente.";
+      emptyDesc.textContent = isGpuNative()
+        ? "Motor GPU WebView2 (Chromium) pronto — 60/120 FPS nativo com controle por IA via CDP. Abra uma aba ou digite um endereco acima."
+        : "Motor nativo pronto (inicializacao lazy). Abra uma aba para navegar ou deixe um agente de IA abrir e inspecionar paginas automaticamente.";
       installBtn.style.display = "none";
       startTabBtn.style.display = "inline-flex";
       startIncBtn.style.display = "inline-flex";
@@ -1267,7 +1289,7 @@
 
   function getSettingsLang() {
     try { const m = (document.cookie || "").match(/(?:^|;\s*)oc_locale=([^;]+)/); if (m) return decodeURIComponent(m[1]).toLowerCase(); } catch (_) {}
-    try { const r = localStorage.getItem("opencode.global.dat:language"); if (r) { const p = JSON.parse(r); if (p && p.locale) return String(p.locale).toLowerCase(); } } catch (_) {}
+    try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k && k.endsWith(".global.dat:language")) { const r = localStorage.getItem(k); if (r) { const p = JSON.parse(r); if (p && p.locale) return String(p.locale).toLowerCase(); } } } } catch (_) {}
     try { const pl = window.parent && window.parent.document && window.parent.document.documentElement.lang; if (pl) return pl.toLowerCase(); } catch (_) {}
     return (document.documentElement.lang || navigator.language || "en").toLowerCase();
   }
@@ -1525,6 +1547,106 @@
   }
   applyBrowserLocale();
   setInterval(applyBrowserLocale, 1500);
+
+  // Native GPU WebView2 (Tauri Multi-Webview) viewport synchronization via direct WebSocket
+  function parentTauriInvoke() {
+    try {
+      return (window.parent && window.parent.__ONETHY_TAURI_INVOKE__) || window.__ONETHY_TAURI_INVOKE__ || null;
+    } catch (_) {
+      return null;
+    }
+  }
+  function isGpuNative() {
+    const caps = state.status && state.status.capabilities;
+    return !!(caps && caps.hardware_acceleration && !caps.software_frames);
+  }
+  function parentHasBlockingOverlay(bx, by, bw, bh) {
+    try {
+      const pdoc = window.parent && window.parent.document;
+      if (!pdoc) return false;
+      if (pdoc.documentElement && pdoc.documentElement.getAttribute("data-onethy-resizing") === "1") return true;
+      // Only hide GPU child webview when a REAL modal/dialog overlaps the browser stage rect
+      const nodes = pdoc.querySelectorAll(
+        '[role="dialog"],[role="alertdialog"],[data-slot="dialog-overlay"],[data-corvu-dialog-content]'
+      );
+      for (const el of nodes) {
+        const r = el.getBoundingClientRect();
+        if (r.width > 20 && r.height > 20) {
+          const st = window.parent.getComputedStyle(el);
+          if (st.display !== "none" && st.visibility !== "hidden" && parseFloat(st.opacity || "1") > 0.05) {
+            const overlaps = !(r.right <= bx || r.left >= bx + bw || r.bottom <= by || r.top >= by + bh);
+            if (overlaps) return true;
+          }
+        }
+      }
+    } catch (_) {}
+    return false;
+  }
+  let lastGpuBoundsKey = "";
+  let gpuSyncRaf = 0;
+  function sendGpuBounds(x, y, width, height, visible) {
+    wsSend({ type: "viewport_bounds", x, y, width, height, visible });
+    const inv = parentTauriInvoke();
+    if (inv) {
+      inv("browser_gpu_bounds", { x, y, width, height, visible }).catch(() => {});
+    }
+  }
+  function syncGpuBoundsNow(forceHide = false) {
+    gpuSyncRaf = 0;
+    if (!isGpuNative()) return;
+    canvas.style.display = "none";
+    const hasTab = state.tabs.length > 0 && state.activeTabId != null;
+    let visible = false, x = 0, y = 0, width = 0, height = 0;
+    if (!forceHide && hasTab && !document.hidden) {
+      const localOverlay =
+        document.getElementById("profiles-menu").classList.contains("open") ||
+        addrDrop.classList.contains("open") ||
+        document.getElementById("prompt-card").classList.contains("open") ||
+        document.getElementById("picker-card").classList.contains("open");
+      const fe = window.frameElement;
+      const fr = fe ? fe.getBoundingClientRect() : { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
+      const sr = stageWrap.getBoundingClientRect();
+      const frameShown = !fe || (fr.width >= 32 && fr.height >= 32 && fe.offsetParent !== null);
+      x = Math.max(0, Math.round(fr.left + sr.left));
+      y = Math.max(0, Math.round(fr.top + sr.top));
+      width = Math.max(0, Math.round(sr.width));
+      height = Math.max(0, Math.round(sr.height));
+      visible = frameShown && !localOverlay && !parentHasBlockingOverlay(x, y, width, height) && width >= 32 && height >= 32;
+    }
+    const key = `${visible ? 1 : 0}:${x}:${y}:${width}:${height}:${state.activeTabId ?? 0}`;
+    if (key === lastGpuBoundsKey) return;
+    lastGpuBoundsKey = key;
+    sendGpuBounds(x, y, width, height, visible);
+    if (visible && statusLeft) {
+      statusLeft.textContent = "OnethyCode GPU Browser (Chromium WebView2) — Nativo GPU";
+    }
+  }
+  function scheduleGpuSync() {
+    if (!isGpuNative()) return;
+    if (!gpuSyncRaf) gpuSyncRaf = requestAnimationFrame(() => syncGpuBoundsNow(false));
+  }
+  new ResizeObserver(() => scheduleGpuSync()).observe(stageWrap);
+  window.addEventListener("resize", scheduleGpuSync);
+  document.addEventListener("visibilitychange", () => syncGpuBoundsNow(document.hidden));
+  window.addEventListener("pagehide", () => syncGpuBoundsNow(true));
+  window.addEventListener("beforeunload", () => syncGpuBoundsNow(true));
+  try {
+    if (window.parent && window.parent !== window) {
+      window.parent.addEventListener("resize", scheduleGpuSync);
+      new MutationObserver(() => scheduleGpuSync()).observe(window.parent.document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["class", "style", "data-state", "data-onethy-resizing", "hidden"],
+      });
+    }
+  } catch (_) {}
+  setInterval(() => { if (isGpuNative()) syncGpuBoundsNow(false); }, 140);
+
+  // Double-click DevTools icon in GPU mode to pop out full native Chromium DevTools
+  document.getElementById("btn-devtools").addEventListener("dblclick", () => {
+    if (isGpuNative()) wsSend({ type: "open_devtools" });
+  });
 
   connectWs();
 })();

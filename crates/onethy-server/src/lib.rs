@@ -310,7 +310,8 @@ async fn log_http_requests(
         || path.ends_with(".js.map")
         || path == "/.well-known/appspecific/com.chrome.devtools.json"
         || path == "/sw.js"
-        || path == "/favicon.ico";
+        || path == "/favicon.ico"
+        || (status == 404 && (path.starts_with("/api/fs/read/") || (path.starts_with("/api/session/") && path.contains("/message/"))));
 
     // Polling frequente da UI/executor (status do navegador a cada 1s,
     // heartbeat, long-poll, info, breakdown, event): sucesso fica em debug

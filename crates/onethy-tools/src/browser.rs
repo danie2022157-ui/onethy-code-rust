@@ -41,44 +41,155 @@ fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolError> {
         .ok_or_else(|| ToolError::InvalidArgs(format!("missing required string parameter `{key}`")))
 }
 
-/// Registers all 31 native OnethyCode Browser Agent API tools operating directly
-/// on the shared `BrowserRuntime` (same tabs and sessions the user sees).
+/// Registers the compact `browser` super-tool (covering all 31 native browser actions
+/// in a single schema to minimize fixed LLM prompt token overhead) and keeps all 31
+/// legacy `browser_*` names registered as hidden aliases for 100% backwards compatibility.
 pub fn register_browser_tools(registry: &mut ToolRegistry) {
+    registry.register(Arc::new(BrowserSuperTool));
+
+    // Legacy granular aliases (hidden from definitions(), still callable via call())
     // Tabs & Navigation (9)
-    registry.register(Arc::new(BrowserTabsTool));
-    registry.register(Arc::new(BrowserOpenTool));
-    registry.register(Arc::new(BrowserCloseTool));
-    registry.register(Arc::new(BrowserSelectTabTool));
-    registry.register(Arc::new(BrowserNavigateTool));
-    registry.register(Arc::new(BrowserBackTool));
-    registry.register(Arc::new(BrowserForwardTool));
-    registry.register(Arc::new(BrowserReloadTool));
-    registry.register(Arc::new(BrowserWaitTool));
+    registry.register_hidden(Arc::new(BrowserTabsTool));
+    registry.register_hidden(Arc::new(BrowserOpenTool));
+    registry.register_hidden(Arc::new(BrowserCloseTool));
+    registry.register_hidden(Arc::new(BrowserSelectTabTool));
+    registry.register_hidden(Arc::new(BrowserNavigateTool));
+    registry.register_hidden(Arc::new(BrowserBackTool));
+    registry.register_hidden(Arc::new(BrowserForwardTool));
+    registry.register_hidden(Arc::new(BrowserReloadTool));
+    registry.register_hidden(Arc::new(BrowserWaitTool));
     // Inspection (6)
-    registry.register(Arc::new(BrowserSnapshotTool));
-    registry.register(Arc::new(BrowserScreenshotTool));
-    registry.register(Arc::new(BrowserEvalTool));
-    registry.register(Arc::new(BrowserConsoleTool));
-    registry.register(Arc::new(BrowserNetworkTool));
-    registry.register(Arc::new(BrowserCookiesTool));
+    registry.register_hidden(Arc::new(BrowserSnapshotTool));
+    registry.register_hidden(Arc::new(BrowserScreenshotTool));
+    registry.register_hidden(Arc::new(BrowserEvalTool));
+    registry.register_hidden(Arc::new(BrowserConsoleTool));
+    registry.register_hidden(Arc::new(BrowserNetworkTool));
+    registry.register_hidden(Arc::new(BrowserCookiesTool));
     // Interaction (11)
-    registry.register(Arc::new(BrowserClickTool));
-    registry.register(Arc::new(BrowserHoverTool));
-    registry.register(Arc::new(BrowserFillTool));
-    registry.register(Arc::new(BrowserFillFormTool));
-    registry.register(Arc::new(BrowserSelectTool));
-    registry.register(Arc::new(BrowserCheckTool));
-    registry.register(Arc::new(BrowserPressTool));
-    registry.register(Arc::new(BrowserScrollTool));
-    registry.register(Arc::new(BrowserDragTool));
-    registry.register(Arc::new(BrowserUploadTool));
-    registry.register(Arc::new(BrowserDropFilesTool));
+    registry.register_hidden(Arc::new(BrowserClickTool));
+    registry.register_hidden(Arc::new(BrowserHoverTool));
+    registry.register_hidden(Arc::new(BrowserFillTool));
+    registry.register_hidden(Arc::new(BrowserFillFormTool));
+    registry.register_hidden(Arc::new(BrowserSelectTool));
+    registry.register_hidden(Arc::new(BrowserCheckTool));
+    registry.register_hidden(Arc::new(BrowserPressTool));
+    registry.register_hidden(Arc::new(BrowserScrollTool));
+    registry.register_hidden(Arc::new(BrowserDragTool));
+    registry.register_hidden(Arc::new(BrowserUploadTool));
+    registry.register_hidden(Arc::new(BrowserDropFilesTool));
     // Control (5)
-    registry.register(Arc::new(BrowserPauseTool));
-    registry.register(Arc::new(BrowserResumeTool));
-    registry.register(Arc::new(BrowserHandoffTool));
-    registry.register(Arc::new(BrowserSetViewportTool));
-    registry.register(Arc::new(BrowserFindTool));
+    registry.register_hidden(Arc::new(BrowserPauseTool));
+    registry.register_hidden(Arc::new(BrowserResumeTool));
+    registry.register_hidden(Arc::new(BrowserHandoffTool));
+    registry.register_hidden(Arc::new(BrowserSetViewportTool));
+    registry.register_hidden(Arc::new(BrowserFindTool));
+}
+
+struct BrowserSuperTool;
+#[async_trait]
+impl Tool for BrowserSuperTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "browser".into(),
+            description: "Control OnethyCode's native embedded GPU browser (shared tabs with live visual cursor). Workflow: open/navigate -> snapshot (returns @eN element refs) -> click/fill/press/scroll -> screenshot (auto-attached for vision) / eval / console / network. Use `handoff` to pause for user login/CAPTCHA.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "tabs", "open", "close", "select_tab", "navigate", "back", "forward", "reload", "wait",
+                            "snapshot", "screenshot", "eval", "console", "network", "cookies",
+                            "click", "hover", "fill", "fill_form", "select", "check", "press", "scroll", "drag", "upload", "drop_files",
+                            "pause", "resume", "handoff", "set_viewport", "find"
+                        ]
+                    },
+                    "tab_id": { "type": "integer", "description": "Optional tab ID (defaults to active tab)." },
+                    "url": { "type": "string", "description": "URL for open/navigate." },
+                    "target": { "type": "string", "description": "@eN ref from snapshot or CSS selector (click/hover/fill/select/check/upload/drop_files)." },
+                    "ref": { "type": "string", "description": "Alias for target." },
+                    "value": { "type": "string", "description": "Text/option value (fill/select)." },
+                    "fields": { "type": "array", "items": { "type": "object" }, "description": "Array of {target/ref, value} for fill_form." },
+                    "checked": { "type": "boolean", "description": "Checkbox state (check)." },
+                    "key": { "type": "string", "description": "Key name e.g. Enter, Tab, Escape (press)." },
+                    "mods": { "type": "integer", "description": "Modifier bitmask for press." },
+                    "button": { "type": "string", "enum": ["primary", "secondary", "middle"] },
+                    "clicks": { "type": "integer" },
+                    "dx": { "type": "number" },
+                    "dy": { "type": "number" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "from": { "type": "string", "description": "Drag source @eN/selector." },
+                    "to": { "type": "string", "description": "Drag target @eN/selector." },
+                    "files": { "type": "array", "items": { "type": "string" }, "description": "Workspace file paths (upload/drop_files)." },
+                    "selector": { "type": "string", "description": "CSS selector (wait)." },
+                    "text": { "type": "string", "description": "Text substring to wait for (wait)." },
+                    "timeout_ms": { "type": "integer", "description": "Wait timeout in ms (default 10000)." },
+                    "expression": { "type": "string", "description": "JS expression (eval)." },
+                    "full_page": { "type": "boolean", "description": "Full-page capture (screenshot)." },
+                    "path": { "type": "string", "description": "Optional save path (screenshot)." },
+                    "level": { "type": "string", "description": "Console level filter: log|info|warning|error." },
+                    "request_id": { "type": "string", "description": "Request ID to fetch response body (network)." },
+                    "limit": { "type": "integer" },
+                    "clear": { "type": "boolean" },
+                    "ignore_cache": { "type": "boolean", "description": "Hard reload (reload)." },
+                    "reason": { "type": "string", "description": "Human-readable reason (handoff)." },
+                    "preset": { "type": "string", "description": "desktop|tablet|mobile|custom (set_viewport)." },
+                    "width": { "type": "integer" },
+                    "height": { "type": "integer" },
+                    "scale": { "type": "number" },
+                    "mobile": { "type": "boolean" },
+                    "profile": { "type": "string" },
+                    "incognito": { "type": "boolean" },
+                    "query": { "type": "string", "description": "Search query (find)." },
+                    "forward": { "type": "boolean" },
+                    "match_case": { "type": "boolean" },
+                    "find_next": { "type": "boolean" },
+                    "stop": { "type": "boolean" }
+                },
+                "required": ["action"]
+            }),
+            requires_approval: false,
+        }
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+        let action = str_arg(&args, "action")?;
+        match action {
+            "tabs" | "list_tabs" => BrowserTabsTool.execute(args, ctx).await,
+            "open" | "open_tab" => BrowserOpenTool.execute(args, ctx).await,
+            "close" | "close_tab" => BrowserCloseTool.execute(args, ctx).await,
+            "select_tab" | "switch_tab" => BrowserSelectTabTool.execute(args, ctx).await,
+            "navigate" | "goto" => BrowserNavigateTool.execute(args, ctx).await,
+            "back" => BrowserBackTool.execute(args, ctx).await,
+            "forward" => BrowserForwardTool.execute(args, ctx).await,
+            "reload" => BrowserReloadTool.execute(args, ctx).await,
+            "wait" => BrowserWaitTool.execute(args, ctx).await,
+            "snapshot" => BrowserSnapshotTool.execute(args, ctx).await,
+            "screenshot" | "take_screenshot" => BrowserScreenshotTool.execute(args, ctx).await,
+            "eval" | "evaluate" => BrowserEvalTool.execute(args, ctx).await,
+            "console" => BrowserConsoleTool.execute(args, ctx).await,
+            "network" => BrowserNetworkTool.execute(args, ctx).await,
+            "cookies" => BrowserCookiesTool.execute(args, ctx).await,
+            "click" => BrowserClickTool.execute(args, ctx).await,
+            "hover" => BrowserHoverTool.execute(args, ctx).await,
+            "fill" | "type" => BrowserFillTool.execute(args, ctx).await,
+            "fill_form" => BrowserFillFormTool.execute(args, ctx).await,
+            "select" => BrowserSelectTool.execute(args, ctx).await,
+            "check" => BrowserCheckTool.execute(args, ctx).await,
+            "press" => BrowserPressTool.execute(args, ctx).await,
+            "scroll" => BrowserScrollTool.execute(args, ctx).await,
+            "drag" => BrowserDragTool.execute(args, ctx).await,
+            "upload" => BrowserUploadTool.execute(args, ctx).await,
+            "drop_files" => BrowserDropFilesTool.execute(args, ctx).await,
+            "pause" => BrowserPauseTool.execute(args, ctx).await,
+            "resume" => BrowserResumeTool.execute(args, ctx).await,
+            "handoff" => BrowserHandoffTool.execute(args, ctx).await,
+            "set_viewport" => BrowserSetViewportTool.execute(args, ctx).await,
+            "find" => BrowserFindTool.execute(args, ctx).await,
+            other => Err(ToolError::InvalidArgs(format!("unknown browser action `{other}`"))),
+        }
+    }
 }
 
 // ────────────────────────── Tabs & Navigation ──────────────────────────
@@ -506,7 +617,12 @@ impl Tool for BrowserNetworkTool {
             rt.clear_network(id);
             return Ok(ok_json(json!({ "tab_id": id, "cleared": true })));
         }
-        if let Some(req_id) = args.get("request_id").and_then(Value::as_str) {
+        if let Some(req_id) = args
+            .get("request_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let body = rt.network_body(id, req_id).await.map_err(map_err)?;
             return Ok(ok_json(json!({ "tab_id": id, "request_id": req_id, "body": body })));
         }

@@ -6,6 +6,7 @@ use futures_util::StreamExt;
 use onethy_protocol::{ContentPart, Message, MessageRole, ProviderConfig, ProviderKind, ToolDefinition};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -63,16 +64,28 @@ pub struct ConfiguredProvider {
     client: reqwest::Client,
 }
 
+fn shared_http_client() -> reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .tcp_keepalive(std::time::Duration::from_secs(30))
+                .tcp_nodelay(true)
+                .pool_idle_timeout(std::time::Duration::from_secs(90))
+                .pool_max_idle_per_host(8)
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone()
+}
+
 impl ConfiguredProvider {
     pub fn new(config: ProviderConfig) -> Self {
-        let client = reqwest::Client::builder()
-            .http1_only()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .tcp_keepalive(std::time::Duration::from_secs(30))
-            .pool_idle_timeout(std::time::Duration::from_secs(30))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self { config, client }
+        Self {
+            config,
+            client: shared_http_client(),
+        }
     }
 
     fn resolve_api_key(&self) -> Result<Option<String>, ProviderError> {
@@ -234,6 +247,16 @@ pub fn build_openai_payload_for(
     {
         payload["stream_options"] = json!({ "include_usage": true });
     }
+    if provider_id.eq_ignore_ascii_case("openai") && !is_copilot_request(provider_id, base_url) {
+        if let Some(sid) = request
+            .messages
+            .first()
+            .map(|m| m.session_id.as_str())
+            .filter(|s| !s.is_empty() && *s != "stateless")
+        {
+            payload["prompt_cache_key"] = json!(format!("onethy:{sid}"));
+        }
+    }
     if effort == Some("none") {
         // Explicitly disabled
     } else if let Some(eff) = effort {
@@ -305,7 +328,7 @@ pub fn build_anthropic_payload(request: &CompletionRequest) -> Value {
         }
     }
 
-    let tools: Vec<Value> = request
+    let mut tools: Vec<Value> = request
         .tools
         .iter()
         .map(|tool| {
@@ -317,10 +340,33 @@ pub fn build_anthropic_payload(request: &CompletionRequest) -> Value {
         })
         .collect();
 
+    // Anthropic prompt caching (zero quality impact): mark static prefix boundaries
+    // (system prompt, last tool schema, and latest conversation turn) as ephemeral cache breakpoints.
+    if let Some(last_tool) = tools.last_mut() {
+        last_tool["cache_control"] = json!({ "type": "ephemeral" });
+    }
+    if let Some(last_msg) = api_messages.last_mut() {
+        if let Some(blocks) = last_msg.get_mut("content").and_then(Value::as_array_mut) {
+            if let Some(last_block) = blocks.last_mut() {
+                last_block["cache_control"] = json!({ "type": "ephemeral" });
+            }
+        }
+    }
+
+    let system_val = if request.system_prompt.trim().is_empty() {
+        json!(request.system_prompt)
+    } else {
+        json!([{
+            "type": "text",
+            "text": request.system_prompt,
+            "cache_control": { "type": "ephemeral" }
+        }])
+    };
+
     let mut payload = json!({
         "model": request.model,
-        "max_tokens": 8192,
-        "system": request.system_prompt,
+        "max_tokens": 16384,
+        "system": system_val,
         "messages": api_messages,
         "stream": true
     });
@@ -339,7 +385,7 @@ pub fn build_anthropic_payload(request: &CompletionRequest) -> Value {
             Some("xhigh" | "max") => 24_576,
             _ => 8192,
         };
-        payload["max_tokens"] = json!((budget + 4096).max(8192));
+        payload["max_tokens"] = json!((budget + 8192).max(16384));
         payload["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
     }
     payload
@@ -529,6 +575,13 @@ pub fn build_openai_responses_payload_for(request: &CompletionRequest, is_codex:
     });
     if is_codex {
         payload["store"] = json!(false);
+    } else if let Some(sid) = request
+        .messages
+        .first()
+        .map(|m| m.session_id.as_str())
+        .filter(|s| !s.is_empty() && *s != "stateless")
+    {
+        payload["prompt_cache_key"] = json!(format!("onethy:{sid}"));
     }
     if !tools.is_empty() {
         payload["tools"] = Value::Array(tools);
@@ -694,7 +747,7 @@ fn handle_openai_responses_event(
                 }
             }
         }
-        Some("response.completed") => {
+        Some("response.completed") | Some("response.done") | Some("response.incomplete") => {
             for acc in pending_tools.values() {
                 let parsed = serde_json::from_str(&acc.args_json).unwrap_or_else(|_| json!({}));
                 emitted.push(Ok(StreamDelta::ToolCall {
@@ -704,7 +757,11 @@ fn handle_openai_responses_event(
                 }));
             }
             pending_tools.clear();
-            if let Some(usage) = val.pointer("/response/usage").and_then(extract_responses_usage) {
+            if let Some(usage) = val
+                .pointer("/response/usage")
+                .or_else(|| val.get("usage"))
+                .and_then(extract_responses_usage)
+            {
                 emitted.push(Ok(usage));
             }
             emitted.push(Ok(StreamDelta::Done));
@@ -1470,12 +1527,24 @@ impl LlmProvider for ConfiguredProvider {
                                             }
                                         }
                                     }
-                                    if choice.get("finish_reason").and_then(Value::as_str) == Some("tool_calls") {
+                                    let finish_str = choice.get("finish_reason").and_then(Value::as_str);
+                                    if matches!(finish_str, Some("tool_calls" | "function_call"))
+                                        || (finish_str.is_some() && !oai_tools.is_empty())
+                                    {
                                         emitted.extend(think.flush().into_iter().map(Ok));
                                         for acc in oai_tools.values() {
+                                            if acc.name.is_empty() {
+                                                continue;
+                                            }
                                             let args = serde_json::from_str(&acc.args_json).unwrap_or_else(|_| json!({}));
+                                            let cid = if acc.id.is_empty() {
+                                                static OAI_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                                                format!("call_{}", OAI_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                                            } else {
+                                                acc.id.clone()
+                                            };
                                             emitted.push(Ok(StreamDelta::ToolCall {
-                                                call_id: acc.id.clone(),
+                                                call_id: cid,
                                                 name: acc.name.clone(),
                                                 arguments: args,
                                             }));
@@ -1570,10 +1639,12 @@ impl LlmProvider for ConfiguredProvider {
                                             }
                                         }
                                         if let Some(fc) = part.get("functionCall") {
+                                            static GEM_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                                            let seq = GEM_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                             let name = fc.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
                                             let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
                                             emitted.push(Ok(StreamDelta::ToolCall {
-                                                call_id: format!("gem_{name}"),
+                                                call_id: format!("gem_{name}_{seq}"),
                                                 name,
                                                 arguments: args,
                                             }));
@@ -1603,8 +1674,50 @@ impl LlmProvider for ConfiguredProvider {
                             ));
                         }
                         None => {
-                            let flushed: Vec<Result<StreamDelta, ProviderError>> =
+                            let mut flushed: Vec<Result<StreamDelta, ProviderError>> =
                                 think.flush().into_iter().map(Ok).collect();
+                            for acc in oai_tools.values() {
+                                if acc.name.is_empty() {
+                                    continue;
+                                }
+                                let args = serde_json::from_str(&acc.args_json).unwrap_or_else(|_| json!({}));
+                                let cid = if acc.id.is_empty() {
+                                    static EOF_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                                    format!("call_eof_{}", EOF_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                                } else {
+                                    acc.id.clone()
+                                };
+                                flushed.push(Ok(StreamDelta::ToolCall {
+                                    call_id: cid,
+                                    name: acc.name.clone(),
+                                    arguments: args,
+                                }));
+                            }
+                            oai_tools.clear();
+                            for acc in resp_tools.values() {
+                                if acc.name.is_empty() {
+                                    continue;
+                                }
+                                let args = serde_json::from_str(&acc.args_json).unwrap_or_else(|_| json!({}));
+                                flushed.push(Ok(StreamDelta::ToolCall {
+                                    call_id: acc.id.clone(),
+                                    name: acc.name.clone(),
+                                    arguments: args,
+                                }));
+                            }
+                            resp_tools.clear();
+                            for acc in ant_tools.values() {
+                                if acc.name.is_empty() {
+                                    continue;
+                                }
+                                let args = serde_json::from_str(&acc.args_json).unwrap_or_else(|_| json!({}));
+                                flushed.push(Ok(StreamDelta::ToolCall {
+                                    call_id: acc.id.clone(),
+                                    name: acc.name.clone(),
+                                    arguments: args,
+                                }));
+                            }
+                            ant_tools.clear();
                             if !flushed.is_empty() {
                                 return Some((
                                     stream::iter(flushed),
@@ -1680,8 +1793,10 @@ mod tests {
         assert_eq!(openai["tools"][0]["function"]["name"], "read_file");
 
         let anthropic = build_anthropic_payload(&req);
-        assert_eq!(anthropic["system"], "You are OnethyCode.");
+        assert_eq!(anthropic["system"][0]["text"], "You are OnethyCode.");
+        assert_eq!(anthropic["system"][0]["cache_control"]["type"], "ephemeral");
         assert_eq!(anthropic["tools"][0]["name"], "read_file");
+        assert_eq!(anthropic["tools"][0]["cache_control"]["type"], "ephemeral");
 
         let gemini = build_gemini_payload(&req);
         assert_eq!(gemini["systemInstruction"]["parts"][0]["text"], "You are OnethyCode.");
@@ -1950,6 +2065,7 @@ mod tests {
         let ant_payload = build_anthropic_payload(&req);
         assert_eq!(ant_payload["thinking"]["type"], "enabled");
         assert_eq!(ant_payload["thinking"]["budget_tokens"], 16_384);
+        assert_eq!(ant_payload["system"][0]["cache_control"]["type"], "ephemeral");
 
         let gem_payload = build_gemini_payload(&req);
         assert_eq!(gem_payload["generationConfig"]["thinkingConfig"]["includeThoughts"], true);

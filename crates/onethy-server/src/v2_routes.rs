@@ -259,6 +259,8 @@ pub fn v2_router() -> Router<AppState> {
         .route("/api/experimental/desktop/apply-update", post(desktop_apply_update))
         .route("/api/experimental/desktop/notify", post(desktop_notify))
         .route("/api/experimental/desktop/register-deeplink", post(desktop_register_deeplink))
+        .route("/api/experimental/desktop/control/status", get(desktop_control_status))
+        .route("/api/experimental/desktop/control/action", post(desktop_control_action))
 }
 
 fn tagged_error(
@@ -1442,11 +1444,14 @@ async fn session_command(
     let workspace = state.engine.get_session_v2(&id)?
         .map(|session| session.location.directory)
         .unwrap_or_else(default_workspace_dir);
-    if let Some(command) = state.engine.commands_v2(Some(FsPath::new(&workspace)))
-        .into_iter().find(|command| command.name == cmd)
-    {
-        if let Some(template) = command.template.filter(|template| !template.trim().is_empty()) {
-            text = expand_command_template(&template, args);
+    // Keep /grill-me concise in the chat bubble; v2_engine injects GRILL_ME_SYSTEM_DIRECTIVE.
+    if !cmd.eq_ignore_ascii_case("grill-me") {
+        if let Some(command) = state.engine.commands_v2(Some(FsPath::new(&workspace)))
+            .into_iter().find(|command| command.name == cmd)
+        {
+            if let Some(template) = command.template.filter(|template| !template.trim().is_empty()) {
+                text = expand_command_template(&template, args);
+            }
         }
     }
     let item = state.engine.prompt_v2(
@@ -2401,16 +2406,8 @@ async fn pty_update(
 }
 
 async fn pty_delete(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    if state.engine.pty().delete(&id).await {
-        StatusCode::NO_CONTENT.into_response()
-    } else {
-        tagged_error(
-            StatusCode::NOT_FOUND,
-            "PtyNotFoundError",
-            &[("ptyID", &id)],
-            format!("PTY not found: {id}"),
-        )
-    }
+    let _ = state.engine.pty().delete(&id).await;
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn pty_connect_token(
@@ -4222,6 +4219,14 @@ pub async fn serve_web_asset(Path(file): Path<String>) -> Response {
                 .replace(
                     "routeForPrompt(e,t,n){let r=ui({promptText:e,candidates:t,selectedKeys:KA.selectedModels,tier:KA.tier,thinkingRouting:KA.thinkingRouting,activeProviderID:n?.activeProviderID,favorites:n?.favorites,recents:n?.recents});return r&&qA(`lastDecision`,r),r}",
                     "routeForPrompt(e,t,n){if(!KA.enabled)return;let r=ui({promptText:e,candidates:t,selectedKeys:KA.selectedModels,tier:KA.tier,thinkingRouting:KA.thinkingRouting,activeProviderID:n?.activeProviderID,favorites:n?.favorites,recents:n?.recents});return r&&qA(`lastDecision`,r),r}",
+                )
+                .replace(
+                    "l=K(()=>{let t=oa(o(),c()?.revert?.messageID);if(!t)return;let n=PI(e.session,t.model)?.model,r=t.tokens.input+t.tokens.output+t.tokens.reasoning+t.tokens.cache.read+t.tokens.cache.write;return{total:r,usage:n?.limit.context?Math.round(r/n.limit.context*100):null}}),u=K(()=>new Intl.NumberFormat(i.locale(),{notation:`compact`,maximumFractionDigits:0}).format(l()?.total??0).toLocaleLowerCase(i.locale()))",
+                    r#"l=K(()=>{let t=oa(o(),c()?.revert?.messageID),st=c()?.tokens,sum=x=>x?Number(x.input||0)+Number(x.output||0)+Number(x.reasoning||0)+Number(x.cache?.read||0)+Number(x.cache?.write||0):0,r=sum(t?.tokens);if(r<=0)r=sum(st);if(r<=0&&!t)return;let mdl=t?.model??c()?.model,n=mdl?PI(e.session,mdl)?.model:void 0,lim=n?.limit?.context||2e5,pct=r>0?Math.max(1,Math.min(100,Math.round(r/lim*100))):0;return{total:r,usage:pct}}),u=K(()=>{let v=l()?.total??0;if(v>=1e6)return(v/1e6).toFixed(1).replace(/\.0$/,"")+"m";if(v>=1e4)return Math.round(v/1e3)+"k";if(v>=1e3)return(v/1e3).toFixed(1).replace(/\.0$/,"")+"k";return String(v)})"#,
+                )
+                .replace(
+                    "get value(){return p(()=>a()===`indicator`)()?v():t.t(`usage.toggle`)}",
+                    "get value(){return l()?v():t.t(`usage.toggle`)}",
                 );
 
             if patched.len() != text.len() {
@@ -4370,7 +4375,15 @@ pub async fn serve_web_asset(Path(file): Path<String>) -> Response {
                         "f(`hooks`,a),f(`logLines`,",
                         "f(`hooks`,[...a,...__gh.filter(x=>!a.some(y=>y.id===x.id))]),f(`logLines`,",
                     )
-                    // Full MCP management: Edit existing MCPs, rename, Remove All, and remove OpenCode hint.
+                    // Full MCP management: Edit existing MCPs, rename, Remove All, hide fake onethy-playwright card, and remove OpenCode hint.
+                    .replace(
+                        "y=c(()=>{if(!h())return!1;let e=d.query.trim().toLowerCase();return!e||[q,`playwright`,`browser`,`navegador`,`nativo`,`native`,`sempre ativo`,`always active`,`connected`].some(t=>t.includes(e))})",
+                        "y=c(()=>!1)",
+                    )
+                    .replace(
+                        "`${_().filter(e=>e.status.status===`connected`).length+ +!!h()}/${_().length+ +!!h()}`",
+                        "`${_().filter(e=>e.status.status===`connected`).length}/${_().length}`",
+                    )
                     .replace(
                         "showAdd:!1,addMode:`remote`,addName:``,addCommand:``,addUrl:``,adding:!1}",
                         "showAdd:!1,editOriginal:void 0,addMode:`remote`,addName:``,addCommand:``,addUrl:``,adding:!1}",
@@ -4460,7 +4473,7 @@ pub async fn serve_web_asset(Path(file): Path<String>) -> Response {
                     )
                     .replace(
                         "pd.register({name:`generate_image`,render(e){return M(O,{get when(){return!(e.status===`completed`&&(e.images?.length??0)>0)},get children(){return M(no,h(e,{icon:`glasses`,get trigger(){return{title:`Image generation`,subtitle:Fu(e.input).prompt}},hideDetails:!0}))}})}})",
-                        r#"pd.register({name:`generate_image`,render(e){return M(O,{get when(){return!(e.status===`completed`&&(e.images?.length??0)>0)},get children(){return M(no,h(e,{icon:`glasses`,get trigger(){return{title:`Image generation`,subtitle:Fu(e.input).prompt}},hideDetails:!0}))}})}}),pd.register({name:`subagent`,render(e){let m=()=>e.metadata||e.state?.metadata||{},i=()=>Fu(e.input)||{};return M(no,h(e,{icon:`status`,get trigger(){let l=__onethyLang(),pt=l==="br"||l.startsWith("pt"),es=l.startsWith("es"),fr=l.startsWith("fr"),de=l.startsWith("de"),defLbl=pt?"Subagente":es?"Subagente":fr?"Sous-agent":de?"Subagent":"Subagent",stLbl=e.status==="running"?(pt?"rodando…":es?"ejecutando…":fr?"en cours…":de?"läuft…":"running…"):e.status==="error"?(pt?"falhou":es?"falló":fr?"échoué":de?"fehlgeschlagen":"failed"):e.status==="completed"?(pt?"concluído":es?"completado":fr?"terminé":de?"abgeschlossen":"completed"):"",t=m().title||i().description||String(i().prompt||"").split(/\s+/).slice(0,8).join(" ")||defLbl,a=m().agentName||i().agent||"",md=m().modelName||m().modelID||"",vr=m().variant?__onethyFmtEffort(m().variant):"",subParts=[md,vr,stLbl].filter(Boolean);return{title:a?`${a} · ${t}`:t,subtitle:subParts.join(" · ")||a}},hideDetails:!1}))}}),[`edit_file`,`write_file`,`delete_file`,`apply_patch`].forEach(n=>{let fn=pd.render(`patch`);fn&&pd.register({name:n,render:fn})})"#,
+                        r#"pd.register({name:`generate_image`,render(e){return M(O,{get when(){return!(e.status===`completed`&&(e.images?.length??0)>0)},get children(){return M(no,h(e,{icon:`glasses`,get trigger(){return{title:`Image generation`,subtitle:Fu(e.input).prompt}},hideDetails:!0}))}})}}),pd.register({name:`desktop_control`,render(e){let i=()=>Fu(e.input)||{};return M(no,h(e,{icon:`window-cursor`,get trigger(){let l=__onethyLang(),pt=l==="br"||l.startsWith("pt"),act=String(i().action||"status"),detail=i().ref||i().title||i().app||i().keys||i().text||(typeof i().x==="number"&&typeof i().y==="number"?`${i().x},${i().y}`:"");return{title:pt?`Controle Desktop · ${act}`:`Desktop Control · ${act}`,subtitle:detail?String(detail).slice(0,64):""}},hideDetails:!1}))}}),pd.register({name:`browser`,render(e){let i=()=>Fu(e.input)||{};return M(no,h(e,{icon:`globe`,get trigger(){let l=__onethyLang(),pt=l==="br"||l.startsWith("pt"),act=String(i().action||"tabs"),detail=i().url||i().target||i().ref||i().query||i().text||i().selector||i().key||"";return{title:pt?`Navegador · ${act}`:`Browser · ${act}`,subtitle:detail?String(detail).slice(0,64):""}},hideDetails:!1}))}}),pd.register({name:`background_task`,render(e){let i=()=>Fu(e.input)||{};return M(no,h(e,{icon:`console`,get trigger(){let l=__onethyLang(),pt=l==="br"||l.startsWith("pt"),act=String(i().action||"list"),detail=i().command||i().id||"";return{title:pt?`Processo · ${act}`:`Background · ${act}`,subtitle:detail?String(detail).slice(0,64):""}},hideDetails:!1}))}}),pd.register({name:`read_media`,render(e){let i=()=>Fu(e.input)||{};return M(no,h(e,{icon:`glasses`,get trigger(){let l=__onethyLang(),pt=l==="br"||l.startsWith("pt");return{title:pt?`Ler Mídia`:`Read Media`,subtitle:String(i().path||"").slice(0,64)}},hideDetails:!1}))}}),pd.register({name:`lsp`,render(e){let i=()=>Fu(e.input)||{};return M(no,h(e,{icon:`code-lines`,get trigger(){let act=String(i().action||"status"),detail=i().path?(i().line?`${i().path}:${i().line}`:i().path):"";return{title:`LSP · ${act}`,subtitle:detail?String(detail).slice(0,64):""}},hideDetails:!1}))}}),pd.register({name:`git`,render(e){let i=()=>Fu(e.input)||{};return M(no,h(e,{icon:`branch`,get trigger(){let act=String(i().action||"status"),detail=i().message||i().branch||i().name||i().directory||"";return{title:`Git · ${act}`,subtitle:detail?String(detail).slice(0,64):""}},hideDetails:!1}))}}),pd.register({name:`subagent`,render(e){let m=()=>e.metadata||e.state?.metadata||{},i=()=>Fu(e.input)||{};return M(no,h(e,{icon:`status`,get trigger(){let l=__onethyLang(),pt=l==="br"||l.startsWith("pt"),es=l.startsWith("es"),fr=l.startsWith("fr"),de=l.startsWith("de"),defLbl=pt?"Subagente":es?"Subagente":fr?"Sous-agent":de?"Subagent":"Subagent",stLbl=e.status==="running"?(pt?"rodando…":es?"ejecutando…":fr?"en cours…":de?"läuft…":"running…"):e.status==="error"?(pt?"falhou":es?"falló":fr?"échoué":de?"fehlgeschlagen":"failed"):e.status==="completed"?(pt?"concluído":es?"completado":fr?"terminé":de?"abgeschlossen":"completed"):"",t=m().title||i().description||String(i().prompt||"").split(/\s+/).slice(0,8).join(" ")||defLbl,a=m().agentName||i().agent||"",md=m().modelName||m().modelID||"",vr=m().variant?__onethyFmtEffort(m().variant):"",subParts=[md,vr,stLbl].filter(Boolean);return{title:a?`${a} · ${t}`:t,subtitle:subParts.join(" · ")||a}},hideDetails:!1}))}}),[`edit_file`,`write_file`,`delete_file`,`apply_patch`].forEach(n=>{let fn=pd.render(`patch`);fn&&pd.register({name:n,render:fn})})"#,
                     );
             }
             if patched.len() != text.len() {
@@ -4692,6 +4705,27 @@ html[data-onethy-resizing="1"],html[data-onethy-resizing="1"] *{user-select:none
                         (header::PRAGMA, "no-cache"),
                     ],
                     Body::from(patched),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    if file.starts_with("desktop-control-dialog-") && file.ends_with(".js") {
+        if let Ok(text) = String::from_utf8(bytes.clone()) {
+            if let Some(split_at) = text.find("var k=") {
+                let imports_prefix = &text[..split_at];
+                let native_dialog = format!(
+                    "{imports_prefix}{}",
+                    r#"var DialogDesktopControl=props=>{const{tr}=ce(),ctx=te(),draft=de();const[status,setStatus]=c(null);const[loading,setLoading]=c("");const[lastRes,setLastRes]=c(null);const[previewUrl,setPreviewUrl]=c(null);const runNative=async(key,payload)=>{if(loading())return;setLoading(key);try{const res=await fetch("/api/experimental/desktop/control/action",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});const data=await res.json().catch(()=>({error:"HTTP "+res.status}));if(!res.ok)throw new Error(data.message||data.error||("HTTP "+res.status));if(key==="status")setStatus(data);if(data&&data.dataUrl)setPreviewUrl(data.dataUrl);else if(key!=="screenshot")setPreviewUrl(null);setLastRes({key,ok:!0,data,ranAt:new Date().toLocaleTimeString()});O({variant:"success",title:tr("Desktop Control executed","Controle Desktop executado"),description:key})}catch(err){const msg=String(err&&err.message?err.message:err);setLastRes({key,ok:!1,error:msg,ranAt:new Date().toLocaleTimeString()});O({variant:"error",title:tr("Desktop Control error","Erro no Controle Desktop"),description:msg})}finally{setLoading("")}};const loadInitial=async()=>{try{const r=await fetch("/api/experimental/desktop/control/status");if(r.ok)setStatus(await r.json())}catch(_){}};loadInitial();const insertPrompt=async()=>{const prompt=tr("@omni Use the native desktop_control tool to inspect the active Windows desktop (status/list_windows/snapshot or screenshot) and present a clear plan before clicking or typing.","@omni Use a ferramenta nativa desktop_control para inspecionar a area de trabalho do Windows (status/list_windows/snapshot ou screenshot) e apresentar um plano antes de clicar ou digitar.");if(ctx.bridge()){ctx.setAgent("omni");ctx.insertComposerText(prompt);O({variant:"success",title:tr("@omni prompt inserted","Prompt @omni inserido"),description:tr("Review and send when ready.","Revise e envie quando estiver pronto.")});props.onClose();return}const srv=ctx.activeServer(),dir=ctx.activeDirectory()??ctx.activeServerCtx()?.data.location.default().directory;if(!srv||!dir){O({variant:"error",title:tr("No active workspace","Nenhum workspace ativo"),description:tr("Open a project or session first.","Abra um projeto ou sessao primeiro.")});return}await draft.newDraft({server:ue.key(srv),directory:dir},prompt);O({variant:"success",title:tr("New session prepared","Nova sessao preparada"),description:tr("Desktop control prompt filled into composer.","Prompt de controle desktop preenchido no composer.")});props.onClose()};const mkHeader=()=>{const wrap=document.createElement("div");wrap.className="flex min-w-0 flex-1 items-start justify-between gap-3 pe-2";const left=document.createElement("div");left.className="flex min-w-0 items-start gap-2.5";const ic=document.createElement("div");ic.className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg border border-v2-border-border-base bg-v2-background-bg-layer-01 text-v2-text-text-accent";ic.innerHTML='<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><rect x="1.75" y="2.5" width="12.5" height="8.5" rx="1.6" stroke="currentColor" stroke-width="1.35"/><path d="M5.5 13.5h5M8 11v2.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><path d="m6.2 5.7 1.4 1.3-1.4 1.3M8.5 8.3h1.8" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';left.appendChild(ic);n(left,p(ae,{get title(){return tr("Native Desktop Control & Computer Use","Controle Desktop Nativo & Computer Use")},get description(){return tr("100% native Win32 + UI Automation engine built directly into OnethyCode — zero MCP or external packages required.","Motor 100% nativo Win32 + UI Automation embutido direto no OnethyCode — sem MCP nem pacotes externos.")}}),null);wrap.appendChild(left);n(wrap,p(w,{variant:"accent",class:"mt-1 shrink-0",get children(){return tr("Native · Active","Nativo · Ativo")}}),null);return wrap};const mkBody=()=>{const root=document.createElement("div");root.className="flex flex-col gap-3";const card1=document.createElement("section");card1.className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-3.5";const c1Head=document.createElement("div");c1Head.className="flex flex-wrap items-center justify-between gap-2 mb-2";const c1Title=document.createElement("div");c1Title.className="flex items-center gap-2 text-[12.5px] font-semibold text-v2-text-text-base";c1Title.innerHTML='<span class="size-2 rounded-full bg-emerald-500"></span><span></span>';c1Title.lastChild.textContent=tr("OnethyCode Native Engine (Win32 + UIA · No MCP)","Motor Nativo OnethyCode (Win32 + UIA · Sem MCP)");c1Head.appendChild(c1Title);const badge=document.createElement("span");badge.className="rounded bg-emerald-500/15 px-2 py-0.5 font-mono text-[11px] font-medium text-emerald-400";badge.textContent="desktop_control";c1Head.appendChild(badge);card1.appendChild(c1Head);const statsGrid=document.createElement("div");statsGrid.className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 text-[11.5px]";card1.appendChild(statsGrid);const capsLine=document.createElement("p");capsLine.className="mt-2.5 text-[11.5px] leading-4 text-v2-text-text-muted";capsLine.textContent=tr("Full Windows control: screen capture with automatic LLM vision, mouse (move/click/double/right/drag/scroll), Unicode typing & hotkeys, windows/apps/processes, UI Automation @eN refs, clipboard, wait and atomic batch.","Controle total do Windows: captura de tela com visao automatica para IA, mouse (mover/clicar/duplo/direito/arrastar/rolar), digitacao Unicode e atalhos, janelas/apps/processos, elementos UI Automation (@eN), clipboard, espera e lote atomico.");card1.appendChild(capsLine);root.appendChild(card1);const card2=document.createElement("section");card2.className="rounded-lg border border-v2-border-border-muted bg-v2-background-bg-layer-01 p-3.5";const c2Title=document.createElement("div");c2Title.className="mb-2.5 text-[12.5px] font-semibold text-v2-text-text-base";c2Title.textContent=tr("Live Native Diagnostics & Test","Diagnostico e Teste Nativo em Tempo Real");card2.appendChild(c2Title);const btnRow=document.createElement("div");btnRow.className="flex flex-wrap items-center gap-2";const actions=[["status",tr("Native Status","Status Nativo"),{action:"status"}],["list_windows",tr("List Windows","Listar Janelas"),{action:"list_windows"}],["screenshot",tr("Capture Screen","Capturar Tela"),{action:"screenshot",includeDataUrl:!0,maxWidth:1280,cursor:!0}],["snapshot",tr("UIA Snapshot (@eN)","Snapshot UIA (@eN)"),{action:"snapshot",maxDepth:5,maxElements:80}],["clipboard",tr("Read Clipboard","Ler Clipboard"),{action:"clipboard_get"}]];const btnEls=[];for(const[k,lbl,payload]of actions){const b=document.createElement("button");b.type="button";b.className="inline-flex h-7 items-center gap-1.5 rounded-md border border-v2-border-border-base bg-v2-background-bg-base px-2.5 text-[11.5px] font-medium text-v2-text-text-base transition-colors hover:bg-v2-overlay-simple-overlay-hover disabled:opacity-50";b.textContent=lbl;b.onclick=()=>runNative(k,payload);btnRow.appendChild(b);btnEls.push([k,lbl,b])}card2.appendChild(btnRow);const outBox=document.createElement("div");outBox.className="mt-3 hidden flex-col gap-2 rounded-md border border-v2-border-border-muted bg-v2-background-bg-base p-2.5";const outHead=document.createElement("div");outHead.className="flex items-center justify-between gap-2 border-b border-v2-border-border-muted pb-1.5 text-[11.5px]";outBox.appendChild(outHead);const previewWrap=document.createElement("div");previewWrap.className="hidden overflow-hidden rounded border border-v2-border-border-muted bg-black/40";const previewImg=document.createElement("img");previewImg.className="block max-h-64 w-full object-contain";previewWrap.appendChild(previewImg);outBox.appendChild(previewWrap);const outPre=document.createElement("pre");outPre.className="max-h-48 overflow-auto rounded bg-v2-background-bg-deep p-2 font-mono text-[11px] leading-4 text-v2-text-text-muted whitespace-pre-wrap break-words [scrollbar-width:thin]";outBox.appendChild(outPre);card2.appendChild(outBox);root.appendChild(card2);const card3=document.createElement("section");card3.className="rounded-lg border border-v2-border-border-muted bg-v2-background-bg-layer-01 p-3.5 text-[11.5px] text-v2-text-text-muted";card3.innerHTML='<div class="mb-1.5 text-[12px] font-semibold text-v2-text-text-base"></div><ul class="flex flex-col gap-1 list-disc ps-4"></ul>';card3.firstChild.textContent=tr("Windows Native Notes","Notas do Motor Nativo Windows");const ul=card3.lastChild;for(const line of[tr("Zero external dependencies: runs directly through Win32 user32/gdi32/kernel32/shell32 and UI Automation.","Zero dependencias externas: executa direto via Win32 user32/gdi32/kernel32/shell32 e UI Automation."),tr("No extra permissions needed for standard user apps. Run OnethyCode as Administrator only when controlling elevated windows.","Nenhuma permissao extra para apps normais. Execute o OnethyCode como Administrador apenas para controlar janelas elevadas."),tr("Recommended agent flow: status -> list_windows / snapshot / screenshot -> click / type_text / hotkey / batch -> verify.","Fluxo recomendado para agentes: status -> list_windows / snapshot / screenshot -> click / type_text / hotkey / batch -> verificar.")]){const li=document.createElement("li");li.textContent=line;ul.appendChild(li)}root.appendChild(card3);u(()=>{const st=status();statsGrid.innerHTML="";const addRow=(k,v)=>{const d=document.createElement("div");d.className="flex items-center justify-between gap-2 rounded bg-v2-background-bg-base/80 px-2.5 py-1.5";const s1=document.createElement("span");s1.className="text-v2-text-text-muted";s1.textContent=k;const s2=document.createElement("span");s2.className="truncate font-mono font-medium text-v2-text-text-base";s2.textContent=String(v);s2.title=String(v);d.appendChild(s1);d.appendChild(s2);statsGrid.appendChild(d)};if(!st){addRow(tr("Backend","Motor"),tr("Loading...","Carregando..."));return}const vs=st.virtualScreen||{};addRow(tr("Backend","Motor"),st.backend||"native-win32-uia");addRow(tr("Screen","Tela"),vs.width&&vs.height?`${vs.width}x${vs.height} (${(st.monitors||[]).length} mon.)`:"Windows");addRow(tr("Cursor","Cursor"),st.cursor?`${st.cursor.x}, ${st.cursor.y}`:"—");addRow(tr("Active Window","Janela Ativa"),(st.foregroundWindow&&st.foregroundWindow.title)||"—");addRow(tr("Privilege","Privilegio"),st.elevated?tr("Administrator","Administrador"):tr("Standard User","Usuario Padrao"));addRow(tr("MCP Required","MCP Necessario"),tr("No (100% built-in)","Nao (100% nativo)"))});u(()=>{const cur=loading();for(const[k,lbl,b]of btnEls){b.disabled=!!cur;b.textContent=cur===k?tr("Running...","Executando..."):lbl}});u(()=>{const res=lastRes();const img=previewUrl();if(!res){outBox.classList.add("hidden");return}outBox.classList.remove("hidden");outBox.classList.add("flex");outHead.innerHTML="";const l=document.createElement("div");l.className="flex items-center gap-2 font-semibold text-v2-text-text-base";const dot=document.createElement("span");dot.className="size-2 rounded-full "+(res.ok?"bg-emerald-500":"bg-red-500");l.appendChild(dot);const sp=document.createElement("span");sp.textContent=res.key;l.appendChild(sp);const r=document.createElement("span");r.className="font-mono text-[10.5px] text-v2-text-text-faint";r.textContent=res.ranAt;outHead.appendChild(l);outHead.appendChild(r);if(img){previewImg.src=img;previewWrap.classList.remove("hidden")}else{previewWrap.classList.add("hidden")}if(res.error){outPre.textContent=res.error}else{const copy=Object.assign({},res.data);if(copy.dataUrl)copy.dataUrl="[image/png attached — preview above]";outPre.textContent=JSON.stringify(copy,null,2).slice(0,8000)}});return root};const mkFooter=()=>{const wrap=document.createElement("div");wrap.className="flex w-full flex-wrap items-center justify-between gap-2";const left=document.createElement("div");left.className="flex items-center gap-2";n(left,p(T,{size:"small",variant:"neutral",onClick:()=>void insertPrompt(),get children(){return tr("Insert @omni Prompt","Inserir Prompt @omni")}}),null);wrap.appendChild(left);n(wrap,p(T,{size:"small",variant:"submit",get onClick(){return props.onClose},get children(){return tr("Close","Fechar")}}),null);return wrap};return p(se,{size:"large",fit:!0,containerClass:"!w-[min(calc(100vw_-_32px),780px)] !max-h-[min(calc(100vh_-_48px),740px)] !rounded-[12px] !bg-v2-background-bg-base",class:"[font-family:var(--v2-font-family-sans)]",get children(){return[p(re,{get closeLabel(){return tr("Close","Fechar")},get children(){return mkHeader()}}),p(ie,{class:"flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-5 py-1 [scrollbar-width:thin]",get children(){return mkBody()}}),p(oe,{get children(){return mkFooter()}})]}})};export{DialogDesktopControl};"#
+                );
+                return (
+                    [
+                        (header::CONTENT_TYPE, mime),
+                        (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
+                        (header::PRAGMA, "no-cache"),
+                    ],
+                    Body::from(native_dialog),
                 )
                     .into_response();
             }
@@ -4986,6 +5020,32 @@ async fn desktop_notify(Json(body): Json<Value>) -> impl IntoResponse {
 async fn desktop_register_deeplink() -> impl IntoResponse {
     let ok = onethy_core::v2_engine::register_deep_link_v2(None);
     Json(json!({ "ok": ok }))
+}
+
+async fn desktop_control_status(
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+) -> Result<impl IntoResponse, ApiError> {
+    let dir = extract_directory(&headers, q.as_deref());
+    let data = onethy_tools::desktop_control::execute_action(
+        &json!({ "action": "status" }),
+        FsPath::new(&dir),
+    )
+    .await
+    .map_err(|e| ApiError::message(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(data))
+}
+
+async fn desktop_control_action(
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let dir = extract_directory(&headers, q.as_deref());
+    let data = onethy_tools::desktop_control::execute_action(&body, FsPath::new(&dir))
+        .await
+        .map_err(|e| ApiError::message(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(data))
 }
 
 fn pick_directory_native(title: &str, multiple: bool) -> Value {

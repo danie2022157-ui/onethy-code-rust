@@ -1,5 +1,6 @@
 use crate::backend::{
     BackendCapabilities, BackendEvent, BrowserBackend, InputEvent, NavigationAction,
+    SwappableBackend,
 };
 use crate::bookmarks::{scan_local_dev_ports, Bookmark, BookmarksStore, LocalPort};
 use crate::cdp::{CdpMultiplexer, SnapshotResult};
@@ -83,6 +84,7 @@ type PendingHandoffMap = BTreeMap<String, (HandoffRequest, Option<oneshot::Sende
 /// user opens the browser panel or when an AI agent calls a browser tool.
 pub struct BrowserRuntime {
     data_dir: PathBuf,
+    swappable: Arc<SwappableBackend>,
     backend: Arc<dyn BrowserBackend>,
     frame_buffer: Option<Arc<FrameBuffer>>,
     provisioner: Arc<EngineProvisioner>,
@@ -129,9 +131,12 @@ impl BrowserRuntime {
         provisioner: Arc<EngineProvisioner>,
         events: broadcast::Sender<BrowserEvent>,
     ) -> Arc<Self> {
+        let swappable = Arc::new(SwappableBackend::new(backend));
+        let backend_dyn: Arc<dyn BrowserBackend> = swappable.clone();
         Arc::new(Self {
             data_dir: data_dir.clone(),
-            backend,
+            swappable,
+            backend: backend_dyn,
             frame_buffer,
             provisioner,
             tabs: Arc::new(TabStore::new()),
@@ -153,6 +158,11 @@ impl BrowserRuntime {
             last_nav_ms: AtomicU64::new(0),
             last_input_us: AtomicU64::new(0),
         })
+    }
+
+    pub fn set_backend(&self, backend: Arc<dyn BrowserBackend>) {
+        self.swappable.swap(backend);
+        self.pump_started.store(false, Ordering::SeqCst);
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -202,6 +212,12 @@ impl BrowserRuntime {
         let first_frame = self.first_frame_ms.load(Ordering::Relaxed);
         let last_nav = self.last_nav_ms.load(Ordering::Relaxed);
         let last_input = self.last_input_us.load(Ordering::Relaxed);
+        let mut provision = self.provisioner.status();
+        if caps.hardware_acceleration && !caps.software_frames {
+            provision.installed = true;
+            provision.source = "native-gpu-webview2".to_string();
+            provision.version = Some("WebView2 GPU".to_string());
+        }
         BrowserStatus {
             engine: caps.backend_name.clone(),
             initialized: self.backend.is_initialized(),
@@ -209,7 +225,7 @@ impl BrowserRuntime {
             active_tab_id: self.tabs.active_id(),
             tab_count: self.tabs.count(),
             capabilities: caps,
-            provision: self.provisioner.status(),
+            provision,
             metrics: BrowserMetrics {
                 startup_ms: (startup > 0).then_some(startup),
                 first_frame_ms: (first_frame > 0).then_some(first_frame),
@@ -470,7 +486,7 @@ impl BrowserRuntime {
             .or_else(|| self.tabs.list().first().map(|t| t.id))
             .ok_or_else(|| {
                 BrowserError::InvalidInput(
-                    "No open browser tabs. Call browser_open first.".into(),
+                    "No open browser tabs. Call `browser` with action=\"open\" first.".into(),
                 )
             })
     }
@@ -706,6 +722,23 @@ impl BrowserRuntime {
         self.backend.stop_find(tab_id).await
     }
 
+    pub async fn set_native_viewport(
+        &self,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        visible: bool,
+    ) -> BrowserResult<()> {
+        self.backend
+            .set_native_viewport(x, y, width, height, visible)
+            .await
+    }
+
+    pub async fn open_native_devtools(&self) -> BrowserResult<()> {
+        self.backend.open_native_devtools().await
+    }
+
     pub async fn latest_frame(&self, tab_id: u64) -> BrowserResult<Option<BrowserFrame>> {
         let frame = self.backend.capture_frame(tab_id).await?;
         if frame.is_some() && self.first_frame_ms.load(Ordering::Relaxed) == 0 {
@@ -741,6 +774,13 @@ impl BrowserRuntime {
             .tabs
             .update(tab_id, |t| t.control_mode = mode)
             .ok_or(BrowserError::TabNotFound(tab_id))?;
+        let backend = Arc::clone(&self.backend);
+        let cdp = Arc::clone(&self.cdp);
+        let show_overlay = mode == ControlMode::Agent;
+        tokio::spawn(async move {
+            cdp.set_agent_overlay(backend.as_ref(), tab_id, show_overlay)
+                .await;
+        });
         let _ = self.events.send(BrowserEvent::TabUpdated {
             tab_id: updated.id,
             url: updated.url.clone(),
@@ -1179,13 +1219,13 @@ impl BrowserRuntime {
                     return Ok(json!({ "ready": true, "matched": sel }));
                 }
             } else if let Some(needle) = text {
-                let needle_json = serde_json::to_string(needle).unwrap();
+                let needle_json = serde_json::to_string(&needle.to_lowercase()).unwrap();
                 let found = self
                     .cdp
                     .eval_js(
                         self.backend.as_ref(),
                         tab_id,
-                        &format!("(document.body && document.body.innerText || '').includes({needle_json})"),
+                        &format!("(((document.title || '') + ' ' + (document.body && document.body.innerText || '')).toLowerCase()).includes({needle_json})"),
                     )
                     .await
                     .ok()
@@ -1196,6 +1236,21 @@ impl BrowserRuntime {
                 }
             } else if !tab.loading {
                 return Ok(json!({ "ready": true, "url": tab.url }));
+            } else {
+                let ready = self
+                    .cdp
+                    .eval_js(
+                        self.backend.as_ref(),
+                        tab_id,
+                        "document.readyState === 'complete' || document.readyState === 'interactive'",
+                    )
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if ready {
+                    return Ok(json!({ "ready": true, "url": tab.url }));
+                }
             }
 
             if Instant::now() >= deadline {

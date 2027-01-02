@@ -510,6 +510,17 @@ async fn handle_ws_command(
             )
             .await?;
         }
+        "viewport_bounds" => {
+            let x = cmd["x"].as_f64().unwrap_or(0.0);
+            let y = cmd["y"].as_f64().unwrap_or(0.0);
+            let w = cmd["width"].as_f64().unwrap_or(0.0);
+            let h = cmd["height"].as_f64().unwrap_or(0.0);
+            let visible = cmd["visible"].as_bool().unwrap_or(false);
+            rt.set_native_viewport(x, y, w, h, visible).await?;
+        }
+        "open_devtools" => {
+            rt.open_native_devtools().await?;
+        }
         _ => {}
     }
     Ok(())

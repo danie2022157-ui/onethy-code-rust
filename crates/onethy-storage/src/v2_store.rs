@@ -85,15 +85,12 @@ impl OnethyStore {
             found
         };
         if existed {
-            let prefix = format!("{session_id}\0");
+            let start = format!("{session_id}\0");
+            let end = format!("{session_id}\u{1}");
             let mut msg_table = txn.open_table(V2_MESSAGES_TABLE)?;
             let keys: Vec<String> = msg_table
-                .iter()?
-                .filter_map(|e| {
-                    let (k, _) = e.ok()?;
-                    let s = k.value();
-                    s.starts_with(&prefix).then(|| s.to_string())
-                })
+                .range(start.as_str()..end.as_str())?
+                .filter_map(|e| e.ok().map(|(k, _)| k.value().to_string()))
                 .collect();
             for key in keys {
                 msg_table.remove(key.as_str())?;
@@ -136,21 +133,17 @@ impl OnethyStore {
         message: &PublicSessionMessage,
     ) -> Result<()> {
         let target_id = message_id(message);
-        let prefix = format!("{session_id}\0");
+        let start = format!("{session_id}\0");
+        let end = format!("{session_id}\u{1}");
         let txn = self.db.begin_write()?;
         let mut old_key: Option<String> = None;
         {
             let table = txn.open_table(V2_MESSAGES_TABLE)?;
-            for entry in table.iter()? {
-                let (k, val) = entry?;
-                if !k.value().starts_with(&prefix) {
-                    continue;
-                }
-                if let Ok(existing) = serde_json::from_slice::<PublicSessionMessage>(val.value()) {
-                    if message_id(&existing) == target_id {
-                        old_key = Some(k.value().to_string());
-                        break;
-                    }
+            for entry in table.range(start.as_str()..end.as_str())? {
+                let (k, _val) = entry?;
+                if k.value().rsplit('\0').next() == Some(target_id) {
+                    old_key = Some(k.value().to_string());
+                    break;
                 }
             }
         }
@@ -398,23 +391,17 @@ impl OnethyStore {
         session_id: &str,
         from_message_id: &str,
     ) -> Result<usize> {
-        let prefix = format!("{session_id}\0");
+        let start = format!("{session_id}\0");
+        let end = format!("{session_id}\u{1}");
         let keys_to_remove: Vec<String> = {
             let txn = self.db.begin_read()?;
             let table = txn.open_table(V2_MESSAGES_TABLE)?;
             let mut found = false;
             let mut out = Vec::new();
-            for entry in table.iter()? {
-                let (k, val) = entry?;
-                if !k.value().starts_with(&prefix) {
-                    continue;
-                }
-                if !found {
-                    if let Ok(msg) = serde_json::from_slice::<PublicSessionMessage>(val.value()) {
-                        if message_id(&msg) == from_message_id {
-                            found = true;
-                        }
-                    }
+            for entry in table.range(start.as_str()..end.as_str())? {
+                let (k, _val) = entry?;
+                if !found && k.value().rsplit('\0').next() == Some(from_message_id) {
+                    found = true;
                 }
                 if found {
                     out.push(k.value().to_string());
@@ -1097,23 +1084,28 @@ impl WindowsCustomizations {
             }
         }
         let mut map: BTreeMap<String, CommandInfoV2> = BTreeMap::new();
-        for (name, desc) in [
-            ("help", "Mostrar atalhos e comandos disponiveis"),
-            ("new", "Criar nova sessao"),
-            ("compact", "Compactar historico da sessao"),
-            ("clear", "Limpar conversa"),
-            ("review", "Revisar alteracoes git atuais"),
-            ("commit", "Gerar commit convencional"),
-            ("browser", "Status do navegador nativo embutido (tools browser_*)"),
-            ("terminal", "Abrir terminal integrado"),
-            ("goal", "Objetivo persistente: start <objetivo>, status/list, pause <id>, resume <id>, cancel <id>"),
+        for (name, desc, template) in [
+            ("help", "Mostrar atalhos e comandos disponiveis", None),
+            ("new", "Criar nova sessao", None),
+            ("compact", "Compactar historico da sessao", None),
+            ("clear", "Limpar conversa", None),
+            ("review", "Revisar alteracoes git atuais", None),
+            ("commit", "Gerar commit convencional", None),
+            ("browser", "Status do navegador nativo embutido (tools browser_*)", None),
+            ("terminal", "Abrir terminal integrado", None),
+            ("goal", "Objetivo persistente: start <objetivo>, status/list, pause <id>, resume <id>, cancel <id>", None),
+            (
+                "grill-me",
+                "Entrevista rigorosa passo a passo para alinhar plano, requisitos e decisoes antes de implementar",
+                Some(GRILL_ME_SYSTEM_DIRECTIVE),
+            ),
         ] {
             map.insert(
                 name.to_string(),
                 CommandInfoV2 {
                     name: name.to_string(),
                     description: Some(desc.to_string()),
-                    template: None,
+                    template: template.map(ToString::to_string),
                 },
             );
         }
@@ -1255,6 +1247,17 @@ impl WindowsCustomizations {
     }
 }
 
+pub const GRILL_ME_SYSTEM_DIRECTIVE: &str = "\
+## /grill-me — Interactive Design & Plan Interview Mode\n\
+The user activated `/grill-me` to stress-test and align on a plan, feature, or architecture before implementation.\n\
+Follow these strict rules:\n\
+1. **Language**: Conduct the entire interview in the same language as the user's message.\n\
+2. **Explore the codebase first**: If a question can be answered by reading existing files, configs, or git state in the workspace, inspect the workspace with read/grep/glob tools FIRST instead of asking the user.\n\
+3. **Relentless, structured interview**: Walk down each branch of the design decision tree, resolving upstream dependencies before downstream ones (goals, non-goals, UX/API contract, edge cases, data/state, error handling, trade-offs, verification).\n\
+4. **One focused question at a time**: Ask ONE crisp question per turn (or a tight set of directly coupled choices). Whenever concrete choices exist, call the `question` tool with clear options (putting your recommended option first marked `(Recomendado)` / `(Recommended)`), AND always explain your recommended answer briefly.\n\
+5. **No premature edits**: Do NOT modify workspace files or run mutating commands while interviewing. Only start implementing after every major branch is resolved AND the user explicitly approves the final plan.\n\
+6. **Completion**: When all branches are resolved (or the user asks to wrap up), present a concise **Aligned Plan** (Objective, Scope & Non-Goals, Resolved Decisions, Architecture/Impacted Files, Verification Plan) and ask whether to proceed with implementation.";
+
 fn default_v2_agents() -> Vec<AgentInfoV2> {
     vec![
         AgentInfoV2 {
@@ -1267,11 +1270,13 @@ fn default_v2_agents() -> Vec<AgentInfoV2> {
                  Rules:\n\
                  - Reply in the same language as the user's latest message.\n\
                  - For greetings, casual chat, or direct conceptual questions (such as \"ola\", \"oi\", \"o que voce faz?\"), answer directly and concisely in plain text WITHOUT calling any tools and WITHOUT resuming unfinished file edits from earlier turns unless the user explicitly asks to continue.\n\
-                 - Only invoke file, patch, terminal, browser, or diagnostic tools when the user's current request requires inspecting, modifying, or executing something.\n\
+                 - Only invoke file, patch, terminal, browser, desktop_control, or diagnostic tools when the user's current request requires inspecting, modifying, or executing something.\n\
+                 - When performing a multi-step engineering, debugging, browser, or desktop task, keep working autonomously across tool steps until the ENTIRE request is implemented and verified. Never stop midway just to announce what you are going to do next — call the next tool directly and only return a final response once the job is truly finished or you genuinely need user input.\n\
+                 - `desktop_control` is natively built into OnethyCode (direct Win32 + Windows UI Automation, zero MCP required) for full Windows desktop control: screenshots (with automatic vision), mouse/drag/scroll, Unicode typing & hotkeys, windows/apps management, UIA `@eN` snapshots, clipboard, and atomic batch actions.\n\
                  - Do not use emojis unless explicitly requested by the user."
                     .to_string(),
             ),
-            description: Some("Agente principal completo para codigo, terminal, navegador e memoria.".to_string()),
+            description: Some("Agente principal completo para codigo, terminal, navegador, controle desktop e memoria.".to_string()),
             mode: "primary".to_string(),
             hidden: false,
             color: Some("#22c55e".to_string()),
@@ -1284,7 +1289,7 @@ fn default_v2_agents() -> Vec<AgentInfoV2> {
             model: None,
             request: AgentRequestConfig { settings: json!({}) },
             system: Some(
-                "You are Build inside OnethyCode. Implement requested changes cleanly and verify them. For simple greetings or direct questions that do not require workspace inspection, reply directly without calling tools. Do not use emojis unless requested."
+                "You are Build inside OnethyCode. Implement requested changes end-to-end and verify them autonomously across tool steps without stopping prematurely to announce next steps. Only return your final response once the work is complete or user input is needed. For simple greetings or direct questions that do not require workspace inspection, reply directly without calling tools. Do not use emojis unless requested."
                     .to_string(),
             ),
             description: Some("Agente padrao de construcao e implementacao de codigo.".to_string()),
@@ -1329,7 +1334,7 @@ fn default_v2_agents() -> Vec<AgentInfoV2> {
             name: "Browser".to_string(),
             model: None,
             request: AgentRequestConfig { settings: json!({}) },
-            system: Some("You are Browser inside OnethyCode using the native browser_* tools.".to_string()),
+            system: Some("You are Browser inside OnethyCode using the native `browser` super-tool (with `action`: open, navigate, snapshot, click, fill, screenshot, wait, console, network, etc.).".to_string()),
             description: Some("Automacao e inspecao do navegador nativo embutido.".to_string()),
             mode: "all".to_string(),
             hidden: false,

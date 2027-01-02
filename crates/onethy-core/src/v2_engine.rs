@@ -18,7 +18,7 @@ use onethy_protocol::{ContentPart, Message, MessageRole, PermissionMode};
 use onethy_providers::catalog::{probe_local_providers, ModelsCatalog};
 use onethy_providers::{CompletionRequest, ConfiguredProvider, LlmProvider, StreamDelta};
 use onethy_storage::v2_store::{new_project_info, now_ms, WindowsCustomizations};
-use onethy_tools::{EngineToolBridge, ToolContext, ToolRegistry};
+use onethy_tools::{EngineToolBridge, ToolContext};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -750,24 +750,28 @@ impl OnethyEngine {
     }
 
     pub fn tool_definitions_v2(&self) -> Vec<Value> {
-        let registry = ToolRegistry::new();
-        registry
+        self.tools
             .definitions()
             .into_iter()
             .map(|d| {
-                let category = if d.name.starts_with("browser_") {
+                let category = if d.name == "browser" || d.name.starts_with("browser_") {
                     "Browser"
-                } else if matches!(d.name.as_str(), "read_file" | "write_file" | "edit_file" | "apply_patch" | "list_dir" | "delete_file" | "move_file") {
+                } else if d.name == "desktop_control" {
+                    "Desktop"
+                } else if matches!(
+                    d.name.as_str(),
+                    "read_file" | "write_file" | "edit_file" | "patch" | "apply_patch" | "list_dir" | "delete_file" | "move_file" | "read_media"
+                ) {
                     "Filesystem"
-                } else if matches!(d.name.as_str(), "glob" | "grep" | "code_search") {
+                } else if matches!(d.name.as_str(), "glob" | "grep" | "code_search" | "lsp" | "semantic_search") {
                     "Search"
-                } else if matches!(d.name.as_str(), "shell" | "terminal" | "bash") {
+                } else if matches!(d.name.as_str(), "shell" | "terminal" | "bash" | "background_task" | "codemode_exec") {
                     "Execution"
-                } else if d.name.starts_with("git_") {
+                } else if d.name == "git" || d.name.starts_with("git_") {
                     "Git"
                 } else if d.name.starts_with("web") {
                     "Network"
-                } else if d.name.starts_with("mcp_") {
+                } else if d.name == "mcp" || d.name.starts_with("mcp_") {
                     "MCP"
                 } else {
                     "Agents & Tools"
@@ -1709,20 +1713,42 @@ impl OnethyEngine {
         // Skill auto-load: content of skills matching the latest user
         // prompt enters this turn's context (same engine path as TUI).
         let mut latest_user_prompt = String::new();
+        let mut grill_me_active = false;
         if let Ok(history) = self.store.list_messages_v2(session_id) {
-            if let Some(prompt) = history.iter().rev().find_map(|m| match m {
-                PublicSessionMessage::User { text, .. } => {
-                    Some(text.clone())
-                }
-                _ => None,
-            }) {
-                latest_user_prompt = prompt.clone();
-                let matched = self.matched_skills_section(ws_path, &prompt);
+            let mut recent_users: Vec<&str> = history
+                .iter()
+                .filter_map(|m| match m {
+                    PublicSessionMessage::User { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if let Some(prompt) = recent_users.last().copied() {
+                latest_user_prompt = prompt.to_string();
+                let matched = self.matched_skills_section(ws_path, prompt);
                 if !matched.is_empty() {
                     system_prompt.push_str("\n\n");
                     system_prompt.push_str(&matched);
                 }
             }
+            if recent_users.len() > 16 {
+                recent_users = recent_users.split_off(recent_users.len() - 16);
+            }
+            grill_me_active = recent_users.iter().any(|txt| {
+                let t = txt.trim_start();
+                t.eq_ignore_ascii_case("/grill-me")
+                    || t.get(..10)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("/grill-me ") || p.eq_ignore_ascii_case("/grill-me\n"))
+            });
+        }
+        if grill_me_active {
+            system_prompt.push_str("\n\n");
+            system_prompt.push_str(onethy_storage::v2_store::GRILL_ME_SYSTEM_DIRECTIVE);
+        }
+        #[cfg(windows)]
+        {
+            system_prompt.push_str(
+                "\n\nNative Windows Desktop Control: `desktop_control` is built directly into OnethyCode (Win32 + UI Automation, no MCP or external packages required). Use it whenever the user asks to view/control Windows apps, click, type, press hotkeys, inspect UIA `@eN` elements, manage windows/processes, read/write clipboard, or take desktop screenshots (screenshots automatically attach for vision).",
+            );
         }
         // Fire before_prompt hooks (non-blocking) when enabled hooks match
         let turn_hooks = self.hooks_v2(Some(ws_path));
@@ -1767,13 +1793,15 @@ impl OnethyEngine {
         };
 
         let cfg = self.config();
-        let max_steps = cfg.max_steps.max(1);
+        // Upgrade legacy low 16-step cap so multi-step coding/browser tasks never stop mid-work.
+        let max_steps = if cfg.max_steps <= 16 { 120 } else { cfg.max_steps };
         let always_allowed = Arc::new(RwLock::new(
             cfg.always_allowed_tools.iter().cloned().collect::<BTreeSet<String>>(),
         ));
-        let registry = ToolRegistry::new();
+        let registry = &self.tools;
 
         let mut step = 0usize;
+        let mut empty_retries = 0usize;
         while step < max_steps {
             step += 1;
             let history_v2 = self
@@ -1801,6 +1829,30 @@ impl OnethyEngine {
                 step_tools.clone()
             };
             let history = convert_v2_to_completion_messages(session_id, &history_v2);
+            let estimated_input_tokens: u64 = {
+                let mut chars = system_prompt.chars().count();
+                for msg in &history {
+                    for part in &msg.parts {
+                        chars += match part {
+                            ContentPart::Text { text } => text.chars().count(),
+                            ContentPart::Reasoning { text } => text.chars().count(),
+                            ContentPart::ToolUse { name, input, .. } => {
+                                name.len() + input.to_string().chars().count()
+                            }
+                            ContentPart::ToolResult { name, output, .. } => {
+                                name.len() + output.chars().count()
+                            }
+                            ContentPart::Image { .. } => 3_000,
+                        };
+                    }
+                }
+                for tool in &effective_tools {
+                    chars += tool.name.len()
+                        + tool.description.chars().count()
+                        + tool.input_schema.to_string().chars().count();
+                }
+                (chars as u64).div_ceil(4).max(1)
+            };
 
             let assistant_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
             let started = now_ms();
@@ -2301,13 +2353,13 @@ impl OnethyEngine {
                         ))))),
                         browser: Some(Arc::clone(&self.browser)),
                     };
-                    let registry = ToolRegistry::new();
+                    let engine_clone = Arc::clone(self);
                     let call_id = call_id.clone();
                     let name = name.clone();
                     let arguments = arguments.clone();
                     let meta_slot = Arc::clone(&subagent_session);
                     join_set.spawn(async move {
-                        let result = registry.call(&name, arguments.clone(), &tool_ctx).await;
+                        let result = engine_clone.tools.call(&name, arguments.clone(), &tool_ctx).await;
                         let meta = meta_slot.lock().ok().and_then(|g| g.clone());
                         (idx, call_id, name, arguments, result, meta)
                     });
@@ -2401,177 +2453,268 @@ impl OnethyEngine {
                     }
                 }
             }
-            for (call_id, name, arguments) in &pending_calls {
-                if name == "__subagent_done__" {
-                    continue;
+            // Group consecutive read-only tool calls into parallel waves (zero quality/ordering change:
+            // read-only calls run concurrently via join_all, while mutating/shell/browser/desktop/MCP
+            // calls remain strictly sequential in exact LLM order).
+            let current_mode_wave = self.config().permission_mode;
+            let has_pre_hooks = !turn_hooks.is_empty();
+            let can_parallelize_call = |name: &str, arguments: &Value| -> bool {
+                if has_pre_hooks || self.mcp.has_tool(name) || !is_parallel_readonly_tool(name, arguments) {
+                    return false;
                 }
-                // Re-read permission_mode dynamically so toggling Autopilot <-> Interactive
-                // takes effect immediately without restarting the run.
-                let current_mode = self.config().permission_mode;
-                let needs_prompt = current_mode == PermissionMode::Interactive
+                !(current_mode_wave == PermissionMode::Interactive
                     && !always_allowed.read().expect("allowed").contains(name)
-                    && registry
-                        .definitions()
-                        .iter()
-                        .any(|d| d.name == *name && d.requires_approval);
-                if needs_prompt {
-                    let ok = self
-                        .request_permission_v2(
-                            session_id,
-                            &dir,
+                    && registry.requires_approval(name))
+            };
+            let mut call_waves: Vec<Vec<usize>> = Vec::new();
+            let mut idx = 0usize;
+            while idx < pending_calls.len() {
+                let (_, name, arguments) = &pending_calls[idx];
+                if name != "__subagent_done__" && can_parallelize_call(name, arguments) {
+                    let mut wave = vec![idx];
+                    idx += 1;
+                    while idx < pending_calls.len() {
+                        let (_, next_name, next_args) = &pending_calls[idx];
+                        if next_name != "__subagent_done__" && can_parallelize_call(next_name, next_args) {
+                            wave.push(idx);
+                            idx += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    call_waves.push(wave);
+                } else {
+                    call_waves.push(vec![idx]);
+                    idx += 1;
+                }
+            }
+
+            for wave in call_waves {
+                // Fast parallel path when 2+ consecutive read-only tools appear in one LLM step
+                let mut precomputed: Vec<Option<(String, bool, u64)>> = vec![None; wave.len()];
+                if wave.len() > 1 {
+                    let mut futs = Vec::with_capacity(wave.len());
+                    for &call_idx in &wave {
+                        let (call_id, name, arguments) = &pending_calls[call_idx];
+                        self.emit_v2(
+                            "session.tool.called",
+                            Some(&dir),
+                            json!({
+                                "sessionID": session_id,
+                                "assistantMessageID": assistant_id,
+                                "id": call_id,
+                                "input": arguments,
+                                "executed": true
+                            }),
+                        );
+                        tracing::info!(
+                            "[tool] start(parallel) name={} call_id={} session={}",
                             name,
                             call_id,
-                            &assistant_id,
-                            arguments,
-                        )
-                        .await;
-                    if !ok {
-                        let err = StructuredError {
-                            error_type: "PermissionDenied".to_string(),
-                            message: format!("Permission rejected for tool `{name}`"),
-                            status: None,
-                            retry_after_ms: None,
-                        };
-                        self.emit_v2(
-                            "session.tool.failed",
-                            Some(&dir),
-                            json!({
-                                "sessionID": session_id,
-                                "assistantMessageID": assistant_id,
-                                "id": call_id,
-                                "error": err,
-                                "executed": false
-                            }),
+                            session_id
                         );
-                        parts.push(AssistantContentPart::Tool {
-                            id: call_id.clone(),
-                            name: name.clone(),
-                            executed: Some(false),
-                            time: ToolTimeV2 {
-                                created: started,
-                                ran: None,
-                                completed: Some(now_ms()),
-                            },
-                            state: AssistantToolState::Error {
-                                input: arguments.clone(),
-                                error: err,
-                                content: None,
-                                metadata: None,
-                            },
-                        });
-                        continue;
-                    }
-                }
-                let pre_hooks = self.hooks_v2(Some(ws_path));
-                if !pre_hooks.is_empty() {
-                    let pre_payload = json!({
-                        "event": "before_tool",
-                        "sessionID": session_id,
-                        "tool": name,
-                        "input": arguments,
-                    });
-                    let pre_results = crate::hooks_runtime::run_matching_hooks(
-                        &pre_hooks,
-                        "before_tool",
-                        &pre_payload,
-                        ws_path,
-                    )
-                    .await;
-                    if let Some(blocker) = pre_results
-                        .iter()
-                        .find(|r| r["blocked"].as_bool() == Some(true))
-                    {
-                        let hook_id = blocker["id"].as_str().unwrap_or("hook");
-                        let detail = blocker["output"].as_str().unwrap_or("").trim();
-                        let err = if detail.is_empty() {
-                            format!("Blocked by before_tool hook `{hook_id}`")
-                        } else {
-                            format!("Blocked by before_tool hook `{hook_id}`: {detail}")
+                        let tool_ctx = ToolContext {
+                            workspace_dir: ws_path.to_path_buf(),
+                            permission_mode: current_mode_wave,
+                            memory_bank: Arc::clone(&self.memory_bank),
+                            always_allowed: Arc::clone(&always_allowed),
+                            approval: None,
+                            session_id: Some(session_id.to_string()),
+                            active_model: Some(model_ref.clone()),
+                            bridge: Some(Arc::new(EngineBridge(Arc::clone(self), None))),
+                            browser: Some(Arc::clone(&self.browser)),
                         };
-                        self.emit_v2(
-                            "session.tool.error",
-                            Some(&dir),
-                            json!({
-                                "sessionID": session_id,
-                                "assistantMessageID": assistant_id,
-                                "id": call_id,
-                                "error": err,
-                                "executed": false
-                            }),
-                        );
-                        parts.push(AssistantContentPart::Tool {
-                            id: call_id.clone(),
-                            name: name.clone(),
-                            executed: Some(false),
-                            time: ToolTimeV2 {
-                                created: started,
-                                ran: None,
-                                completed: Some(now_ms()),
-                            },
-                            state: AssistantToolState::Error {
-                                input: arguments.clone(),
-                                error: StructuredError {
-                                    error_type: "HookBlocked".to_string(),
-                                    message: err,
-                                    status: None,
-                                    retry_after_ms: None,
-                                },
-                                content: None,
-                                metadata: None,
-                            },
+                        let name_owned = name.clone();
+                        let args_owned = arguments.clone();
+                        futs.push(async move {
+                            let started_at = std::time::Instant::now();
+                            let res = match registry.call(&name_owned, args_owned, &tool_ctx).await {
+                                Ok(r) => (r.output, r.is_error),
+                                Err(e) => (e.to_string(), true),
+                            };
+                            (res.0, res.1, started_at.elapsed().as_millis() as u64)
                         });
-                        continue;
                     }
-                }
-                self.emit_v2(
-                    "session.tool.called",
-                    Some(&dir),
-                    json!({
-                        "sessionID": session_id,
-                        "assistantMessageID": assistant_id,
-                        "id": call_id,
-                        "input": arguments,
-                        "executed": true
-                    }),
-                );
-                let subagent_session = Arc::new(std::sync::Mutex::new(None::<Value>));
-                let tool_ctx = ToolContext {
-                    workspace_dir: ws_path.to_path_buf(),
-                    permission_mode: current_mode,
-                    memory_bank: Arc::clone(&self.memory_bank),
-                    always_allowed: Arc::clone(&always_allowed),
-                    approval: None,
-                    session_id: Some(session_id.to_string()),
-                    active_model: Some(model_ref.clone()),
-                    bridge: Some(Arc::new(EngineBridge(Arc::clone(self), Some((
-                        assistant_id.clone(), call_id.clone(), Arc::clone(&subagent_session),
-                    ))))),
-                    browser: Some(Arc::clone(&self.browser)),
-                };
-                let pre_edit_files = collect_mutated_files(name, arguments, ws_path);
-                for (_, full_path, _) in &pre_edit_files {
-                    self.v2
-                        .snapshots
-                        .record_file_before_edit(session_id, &assistant_id, full_path);
+                    let results = futures_util::future::join_all(futs).await;
+                    for (slot, res) in precomputed.iter_mut().zip(results) {
+                        *slot = Some(res);
+                    }
                 }
 
-                let tool_started = std::time::Instant::now();
-                tracing::info!("[tool] start name={} call_id={} session={}", name, call_id, session_id);
-                let (mut output, is_error) = if self.mcp.has_tool(name) {
-                    match self
-                        .mcp
-                        .call_tool(name, arguments.clone(), &self.config().mcp_servers)
-                        .await
-                    {
-                        Ok(res) => res,
-                        Err(e) => (e.to_string(), true),
+                for (pos, call_idx) in wave.into_iter().enumerate() {
+                    let (call_id, name, arguments) = &pending_calls[call_idx];
+                    if name == "__subagent_done__" {
+                        continue;
                     }
-                } else {
-                    match registry.call(name, arguments.clone(), &tool_ctx).await {
-                        Ok(res) => (res.output, res.is_error),
-                        Err(e) => (e.to_string(), true),
-                    }
-                };
+                    let subagent_session = Arc::new(std::sync::Mutex::new(None::<Value>));
+                    let mut pre_edit_files = Vec::new();
+                    let (mut output, is_error, elapsed_ms) = if let Some(done) = precomputed[pos].take() {
+                        done
+                    } else {
+                        // Re-read permission_mode dynamically so toggling Autopilot <-> Interactive
+                        // takes effect immediately without restarting the run.
+                        let current_mode = self.config().permission_mode;
+                        let needs_prompt = current_mode == PermissionMode::Interactive
+                            && !always_allowed.read().expect("allowed").contains(name)
+                            && registry.requires_approval(name);
+                        if needs_prompt {
+                            let ok = self
+                                .request_permission_v2(
+                                    session_id,
+                                    &dir,
+                                    name,
+                                    call_id,
+                                    &assistant_id,
+                                    arguments,
+                                )
+                                .await;
+                            if !ok {
+                                let err = StructuredError {
+                                    error_type: "PermissionDenied".to_string(),
+                                    message: format!("Permission rejected for tool `{name}`"),
+                                    status: None,
+                                    retry_after_ms: None,
+                                };
+                                self.emit_v2(
+                                    "session.tool.failed",
+                                    Some(&dir),
+                                    json!({
+                                        "sessionID": session_id,
+                                        "assistantMessageID": assistant_id,
+                                        "id": call_id,
+                                        "error": err,
+                                        "executed": false
+                                    }),
+                                );
+                                parts.push(AssistantContentPart::Tool {
+                                    id: call_id.clone(),
+                                    name: name.clone(),
+                                    executed: Some(false),
+                                    time: ToolTimeV2 {
+                                        created: started,
+                                        ran: None,
+                                        completed: Some(now_ms()),
+                                    },
+                                    state: AssistantToolState::Error {
+                                        input: arguments.clone(),
+                                        error: err,
+                                        content: None,
+                                        metadata: None,
+                                    },
+                                });
+                                continue;
+                            }
+                        }
+                        if !turn_hooks.is_empty() {
+                            let pre_payload = json!({
+                                "event": "before_tool",
+                                "sessionID": session_id,
+                                "tool": name,
+                                "input": arguments,
+                            });
+                            let pre_results = crate::hooks_runtime::run_matching_hooks(
+                                &turn_hooks,
+                                "before_tool",
+                                &pre_payload,
+                                ws_path,
+                            )
+                            .await;
+                            if let Some(blocker) = pre_results
+                                .iter()
+                                .find(|r| r["blocked"].as_bool() == Some(true))
+                            {
+                                let hook_id = blocker["id"].as_str().unwrap_or("hook");
+                                let detail = blocker["output"].as_str().unwrap_or("").trim();
+                                let err = if detail.is_empty() {
+                                    format!("Blocked by before_tool hook `{hook_id}`")
+                                } else {
+                                    format!("Blocked by before_tool hook `{hook_id}`: {detail}")
+                                };
+                                self.emit_v2(
+                                    "session.tool.error",
+                                    Some(&dir),
+                                    json!({
+                                        "sessionID": session_id,
+                                        "assistantMessageID": assistant_id,
+                                        "id": call_id,
+                                        "error": err,
+                                        "executed": false
+                                    }),
+                                );
+                                parts.push(AssistantContentPart::Tool {
+                                    id: call_id.clone(),
+                                    name: name.clone(),
+                                    executed: Some(false),
+                                    time: ToolTimeV2 {
+                                        created: started,
+                                        ran: None,
+                                        completed: Some(now_ms()),
+                                    },
+                                    state: AssistantToolState::Error {
+                                        input: arguments.clone(),
+                                        error: StructuredError {
+                                            error_type: "HookBlocked".to_string(),
+                                            message: err,
+                                            status: None,
+                                            retry_after_ms: None,
+                                        },
+                                        content: None,
+                                        metadata: None,
+                                    },
+                                });
+                                continue;
+                            }
+                        }
+                        self.emit_v2(
+                            "session.tool.called",
+                            Some(&dir),
+                            json!({
+                                "sessionID": session_id,
+                                "assistantMessageID": assistant_id,
+                                "id": call_id,
+                                "input": arguments,
+                                "executed": true
+                            }),
+                        );
+                        let tool_ctx = ToolContext {
+                            workspace_dir: ws_path.to_path_buf(),
+                            permission_mode: current_mode,
+                            memory_bank: Arc::clone(&self.memory_bank),
+                            always_allowed: Arc::clone(&always_allowed),
+                            approval: None,
+                            session_id: Some(session_id.to_string()),
+                            active_model: Some(model_ref.clone()),
+                            bridge: Some(Arc::new(EngineBridge(Arc::clone(self), Some((
+                                assistant_id.clone(), call_id.clone(), Arc::clone(&subagent_session),
+                            ))))),
+                            browser: Some(Arc::clone(&self.browser)),
+                        };
+                        pre_edit_files = collect_mutated_files(name, arguments, ws_path);
+                        for (_, full_path, _) in &pre_edit_files {
+                            self.v2
+                                .snapshots
+                                .record_file_before_edit(session_id, &assistant_id, full_path);
+                        }
+
+                        let tool_started = std::time::Instant::now();
+                        tracing::info!("[tool] start name={} call_id={} session={}", name, call_id, session_id);
+                        let (out, err_flag) = if self.mcp.has_tool(name) {
+                            match self
+                                .mcp
+                                .call_tool(name, arguments.clone(), &self.config().mcp_servers)
+                                .await
+                            {
+                                Ok(res) => res,
+                                Err(e) => (e.to_string(), true),
+                            }
+                        } else {
+                            match registry.call(name, arguments.clone(), &tool_ctx).await {
+                                Ok(res) => (res.output, res.is_error),
+                                Err(e) => (e.to_string(), true),
+                            }
+                        };
+                        (out, err_flag, tool_started.elapsed().as_millis() as u64)
+                    };
                 let mut tool_meta = serde_json::Map::new();
                 if let Ok(child) = subagent_session.lock() {
                     if let Some(Value::Object(meta)) = child.as_ref() {
@@ -2644,8 +2787,8 @@ impl OnethyEngine {
                         tool_meta.insert("diagnostics".to_string(), Value::Object(diag_map));
                     }
                 }
-                let hooks_snapshot = self.hooks_v2(Some(ws_path));
-                if !hooks_snapshot.is_empty() {
+                if !turn_hooks.is_empty() {
+                    let hooks_snapshot = turn_hooks.clone();
                     let hook_payload = json!({
                         "event": "after_tool",
                         "sessionID": session_id,
@@ -2663,7 +2806,6 @@ impl OnethyEngine {
                         .await;
                     });
                 }
-                let elapsed_ms = tool_started.elapsed().as_millis() as u64;
                 if let Ok(mut st) = self.v2.tool_stats.write() {
                     let entry = st.entry(name.to_string()).or_insert((0, 0, 0, 0));
                     entry.0 += 1;
@@ -2733,28 +2875,91 @@ impl OnethyEngine {
                     }
                 }
                 if !is_error
-                    && matches!(name.as_str(), "browser_take_screenshot" | "browser_screenshot")
-                    && arguments
+                    && (matches!(name.as_str(), "browser_take_screenshot" | "browser_screenshot")
+                        || (name == "browser"
+                            && matches!(
+                                arguments.get("action").and_then(Value::as_str),
+                                Some("screenshot" | "take_screenshot")
+                            )))
+                {
+                    let explicit_opt_out = arguments
                         .get("includeImage")
                         .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                {
-                    if let Some(path_str) = output.strip_prefix("Screenshot saved to ") {
-                        let shot_path = PathBuf::from(path_str.trim());
-                        if let Ok(bytes) = std::fs::read(&shot_path) {
-                            if bytes.len() <= 2_000_000 {
-                                let uri = match save_media_blob(&bytes) {
-                                    Ok(hash) => format!("media:{hash}"),
-                                    Err(_) => {
-                                        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                                        format!("data:image/png;base64,{b64}")
+                        .is_some_and(|v| !v);
+                    if !explicit_opt_out {
+                        let shot_path = output
+                            .strip_prefix("Screenshot saved to ")
+                            .map(|s| PathBuf::from(s.trim()))
+                            .or_else(|| {
+                                serde_json::from_str::<Value>(&output)
+                                    .ok()
+                                    .and_then(|v| v.get("path").and_then(Value::as_str).map(PathBuf::from))
+                            });
+                        if let Some(shot_path) = shot_path {
+                            if let Ok(bytes) = std::fs::read(&shot_path) {
+                                if bytes.len() <= 4_000_000 {
+                                    let uri = match save_media_blob(&bytes) {
+                                        Ok(hash) => format!("media:{hash}"),
+                                        Err(_) => {
+                                            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                                            format!("data:image/png;base64,{b64}")
+                                        }
+                                    };
+                                    content.push(ToolContentV2::File {
+                                        uri,
+                                        mime: "image/png".to_string(),
+                                        name: Some("browser-screenshot.png".to_string()),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                if !is_error && matches!(name.as_str(), "desktop_control" | "read_media") {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(&output) {
+                        if let Some(path_str) = parsed.get("path").and_then(Value::as_str) {
+                            let lower = path_str.to_ascii_lowercase();
+                            let img_mime = parsed
+                                .get("mime")
+                                .and_then(Value::as_str)
+                                .filter(|m| m.starts_with("image/"))
+                                .map(ToString::to_string)
+                                .or_else(|| {
+                                    if lower.ends_with(".png") {
+                                        Some("image/png".to_string())
+                                    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+                                        Some("image/jpeg".to_string())
+                                    } else if lower.ends_with(".webp") {
+                                        Some("image/webp".to_string())
+                                    } else if lower.ends_with(".gif") {
+                                        Some("image/gif".to_string())
+                                    } else {
+                                        None
                                     }
-                                };
-                                content.push(ToolContentV2::File {
-                                    uri,
-                                    mime: "image/png".to_string(),
-                                    name: Some("screenshot.png".to_string()),
                                 });
+                            if let Some(mime) = img_mime {
+                                let shot_path = PathBuf::from(path_str.trim());
+                                if let Ok(bytes) = std::fs::read(&shot_path) {
+                                    if bytes.len() <= 6_000_000 {
+                                        let uri = match save_media_blob(&bytes) {
+                                            Ok(hash) => format!("media:{hash}"),
+                                            Err(_) => {
+                                                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                                                format!("data:{mime};base64,{b64}")
+                                            }
+                                        };
+                                        let fname = shot_path
+                                            .file_name()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or("image.png")
+                                            .to_string();
+                                        content.push(ToolContentV2::File {
+                                            uri,
+                                            mime,
+                                            name: Some(fname),
+                                        });
+                                    }
+                                }
                             }
                         }
                     }
@@ -2825,6 +3030,7 @@ impl OnethyEngine {
                         },
                     });
                 }
+                }
             }
 
             let finish = if pending_calls.is_empty() {
@@ -2841,22 +3047,58 @@ impl OnethyEngine {
                 pending_calls.len(),
                 step_started.elapsed().as_millis()
             );
+            let tool_args_chars: usize = pending_calls
+                .iter()
+                .map(|(_, n, a)| n.len() + a.to_string().chars().count())
+                .sum();
+            let resolved_input = if usage_input > 0 {
+                usage_input
+            } else if usage_cache_read > 0 {
+                usage_cache_read
+            } else {
+                estimated_input_tokens
+            };
+            let resolved_output = if usage_output > 0 {
+                usage_output
+            } else {
+                ((total_text_chars + tool_args_chars) as u64).div_ceil(4).max(1)
+            };
+            let resolved_reasoning = if usage_reasoning > 0 {
+                usage_reasoning
+            } else {
+                (total_reasoning_chars as u64).div_ceil(4)
+            };
             let tokens = TokenUsageInfo {
-                input: usage_input,
-                output: if usage_output > 0 {
-                    usage_output
-                } else {
-                    (total_text_chars / 4) as u64
-                },
-                reasoning: if usage_reasoning > 0 {
-                    usage_reasoning
-                } else {
-                    (total_reasoning_chars / 4) as u64
-                },
+                input: resolved_input,
+                output: resolved_output,
+                reasoning: resolved_reasoning,
                 cache: TokenCacheInfo {
                     read: usage_cache_read,
                     write: usage_cache_write,
                 },
+            };
+            let step_cost = {
+                let tier = self
+                    .v2
+                    .catalog
+                    .read()
+                    .ok()
+                    .and_then(|cat| {
+                        cat.providers
+                            .get(&step_model_ref.provider_id)
+                            .and_then(|rec| rec.models.iter().find(|m| m.id == step_model_ref.id))
+                            .and_then(|m| m.cost.first().cloned())
+                    });
+                if let Some(t) = tier {
+                    let non_cached_in = tokens.input.saturating_sub(tokens.cache.read) as f64;
+                    (non_cached_in * t.input
+                        + (tokens.output + tokens.reasoning) as f64 * t.output
+                        + tokens.cache.read as f64 * t.cache.read
+                        + tokens.cache.write as f64 * t.cache.write)
+                        / 1_000_000.0
+                } else {
+                    0.0
+                }
             };
             let done_ms = now_ms();
             let snapshot = (!step_touched_files.is_empty()).then(|| AssistantSnapshotV2 {
@@ -2868,7 +3110,7 @@ impl OnethyEngine {
                 model: step_model_ref.clone(),
                 content: parts,
                 finish: Some(finish.to_string()),
-                cost: Some(0.0),
+                cost: Some(step_cost),
                 tokens: Some(tokens.clone()),
                 error: None,
                 snapshot: snapshot.clone(),
@@ -2882,11 +3124,22 @@ impl OnethyEngine {
             self.store
                 .upsert_message_v2(session_id, &assistant_msg)
                 .map_err(|e| e.to_string())?;
+            if let Ok(Some(mut sess)) = self.store.get_session_v2(session_id) {
+                sess.tokens = tokens.clone();
+                sess.cost += step_cost;
+                sess.time.updated = done_ms;
+                let _ = self.store.put_session_v2(&sess);
+                self.emit_v2(
+                    "session.updated",
+                    Some(&dir),
+                    serde_json::to_value(&sess).unwrap_or_default(),
+                );
+            }
             let mut ended_payload = json!({
                 "sessionID": session_id,
                 "assistantMessageID": assistant_id,
                 "finish": finish,
-                "cost": 0.0,
+                "cost": step_cost,
                 "tokens": tokens
             });
             if let Some(ref snap) = snapshot {
@@ -2895,7 +3148,78 @@ impl OnethyEngine {
             self.emit_v2("session.step.ended", Some(&dir), ended_payload);
 
             if pending_calls.is_empty() {
+                // If a model returned an empty/reasoning-only step right after tool execution
+                // (or dropped the stream before writing its answer), auto-continue up to 2 times
+                // instead of stopping silently mid-task.
+                if total_text_chars == 0 && step > 1 && empty_retries < 2 {
+                    empty_retries += 1;
+                    tracing::info!(
+                        "[llm] Empty assistant step {} after tools (retry {}/2); continuing automatically",
+                        step,
+                        empty_retries
+                    );
+                    continue;
+                }
                 break;
+            }
+            empty_retries = 0;
+            if step >= max_steps {
+                let notice_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
+                let notice_ms = now_ms();
+                let notice_text = format!(
+                    "Limite de {max_steps} passos atingido nesta execução contínua. Envie \"continua\" se quiser prosseguir com os passos restantes."
+                );
+                let notice_msg = PublicSessionMessage::Assistant {
+                    id: notice_id.clone(),
+                    agent: agent_id.to_string(),
+                    model: step_model_ref.clone(),
+                    content: vec![AssistantContentPart::Text {
+                        text: notice_text.clone(),
+                    }],
+                    finish: Some("length".to_string()),
+                    cost: Some(0.0),
+                    tokens: None,
+                    error: None,
+                    snapshot: None,
+                    metadata: None,
+                    time: MessageTimeV2 {
+                        created: notice_ms,
+                        streamed: Some(notice_ms),
+                        completed: Some(notice_ms),
+                    },
+                };
+                let _ = self.store.append_message_v2(session_id, &notice_msg);
+                self.emit_v2(
+                    "session.step.started",
+                    Some(&dir),
+                    json!({
+                        "sessionID": session_id,
+                        "assistantMessageID": notice_id,
+                        "agent": agent_id,
+                        "model": step_model_ref,
+                        "started": notice_ms
+                    }),
+                );
+                self.emit_v2(
+                    "session.text.started",
+                    Some(&dir),
+                    json!({ "sessionID": session_id, "assistantMessageID": notice_id, "ordinal": 0 }),
+                );
+                self.emit_v2(
+                    "session.text.delta",
+                    Some(&dir),
+                    json!({ "sessionID": session_id, "assistantMessageID": notice_id, "ordinal": 0, "delta": notice_text }),
+                );
+                self.emit_v2(
+                    "session.text.ended",
+                    Some(&dir),
+                    json!({ "sessionID": session_id, "assistantMessageID": notice_id, "ordinal": 0, "text": notice_text }),
+                );
+                self.emit_v2(
+                    "session.step.ended",
+                    Some(&dir),
+                    json!({ "sessionID": session_id, "assistantMessageID": notice_id, "finish": "length", "cost": 0.0, "tokens": tokens }),
+                );
             }
         }
         let after_hooks = self.hooks_v2(Some(ws_path));
@@ -3220,6 +3544,7 @@ impl OnethyEngine {
         let mut total_reasoning_reported: u64 = 0;
         let mut total_cache_read: u64 = 0;
         let mut total_cache_write: u64 = 0;
+        let mut latest_step_context: u64 = 0;
 
         let mut timeline: Vec<Value> = Vec::new();
         let mut cumulative: u64 = 0;
@@ -3260,6 +3585,12 @@ impl OnethyEngine {
                             total_reasoning_reported.saturating_add(t.reasoning);
                         total_cache_read = total_cache_read.saturating_add(t.cache.read);
                         total_cache_write = total_cache_write.saturating_add(t.cache.write);
+                        latest_step_context = t
+                            .input
+                            .saturating_add(t.output)
+                            .saturating_add(t.reasoning)
+                            .saturating_add(t.cache.read)
+                            .saturating_add(t.cache.write);
                         m_cache_read = t.cache.read;
                         m_cache_write = t.cache.write;
                     }
@@ -3436,8 +3767,8 @@ impl OnethyEngine {
         let session_total =
             files_tok + shell_tok + checkpoint_tok + reasoning_tok + warnings_tok + messages_tok;
         let config_total = tools_catalog_tok + system_tok + skills_tok + mcp_instructions_tok;
-        let used_tokens = if total_input > 0 && total_input > session_total + config_total {
-            total_input
+        let used_tokens = if latest_step_context > 0 {
+            latest_step_context
         } else {
             session_total + config_total
         };
@@ -4413,7 +4744,6 @@ impl OnethyEngine {
                 .await
                 .map_err(|e| e.to_string())?
         } else {
-            let registry = ToolRegistry::new();
             let cfg = self.config();
             let always_allowed = Arc::new(RwLock::new(
                 cfg.always_allowed_tools
@@ -4432,7 +4762,8 @@ impl OnethyEngine {
                 bridge: Some(Arc::new(EngineBridge(Arc::clone(self), None))),
                 browser: Some(Arc::clone(&self.browser)),
             };
-            let res = registry
+            let res = self
+                .tools
                 .call(name, arguments, &ctx)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -5193,6 +5524,32 @@ impl EngineToolBridge for EngineBridge {
                 };
                 self.0.lsp.hover(cwd, &target, line, ch).await
             }
+            "lsp.definition" => {
+                let p = args.get("path").and_then(Value::as_str).unwrap_or("");
+                let line = args.get("line").and_then(Value::as_u64).unwrap_or(1) as u32;
+                let ch = args.get("character").and_then(Value::as_u64).unwrap_or(1) as u32;
+                let target = if Path::new(p).is_absolute() {
+                    PathBuf::from(p)
+                } else {
+                    cwd.join(p)
+                };
+                self.0.lsp.definition(cwd, &target, line, ch).await
+            }
+            "lsp.references" => {
+                let p = args.get("path").and_then(Value::as_str).unwrap_or("");
+                let line = args.get("line").and_then(Value::as_u64).unwrap_or(1) as u32;
+                let ch = args.get("character").and_then(Value::as_u64).unwrap_or(1) as u32;
+                let include_decl = args
+                    .get("includeDeclaration")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let target = if Path::new(p).is_absolute() {
+                    PathBuf::from(p)
+                } else {
+                    cwd.join(p)
+                };
+                self.0.lsp.references(cwd, &target, line, ch, include_decl).await
+            }
             "semantic.index" => {
                 let mems: Vec<(String, String)> = self
                     .0
@@ -5492,6 +5849,19 @@ fn convert_v2_to_completion_messages(
                                                         data_base64: b64.to_string(),
                                                     });
                                                     continue;
+                                                }
+                                                if let Some(hash) = uri.strip_prefix("media:") {
+                                                    if let Some(bytes) = load_media_blob(hash) {
+                                                        if bytes.len() <= 4_000_000 {
+                                                            let b64 = base64::engine::general_purpose::STANDARD
+                                                                .encode(&bytes);
+                                                            tool_results.push(ContentPart::Image {
+                                                                mime_type: mime.clone(),
+                                                                data_base64: b64,
+                                                            });
+                                                            continue;
+                                                        }
+                                                    }
                                                 }
                                             }
                                             text_parts.push(uri.as_str());
@@ -6652,6 +7022,61 @@ fn normalize_rel_path(ws_path: &Path, raw: &str) -> Option<(String, PathBuf)> {
     Some((rel, full))
 }
 
+fn is_parallel_readonly_tool(name: &str, args: &Value) -> bool {
+    match name {
+        "read_file"
+        | "read"
+        | "list_dir"
+        | "glob"
+        | "grep"
+        | "read_media"
+        | "webfetch"
+        | "websearch"
+        | "lsp"
+        | "lsp_status"
+        | "lsp_diagnostics"
+        | "lsp_hover"
+        | "lsp_definition"
+        | "lsp_references"
+        | "git_status"
+        | "git_diff"
+        | "worktree_list"
+        | "memory_list"
+        | "memory_read"
+        | "models"
+        | "mcp"
+        | "list_mcp_resources"
+        | "read_mcp_resource"
+        | "omni_mcp"
+        | "omni_intelligence"
+        | "goal_status"
+        | "schedule_list" => true,
+        "git" => matches!(
+            args.get("action").and_then(Value::as_str),
+            Some("status" | "diff" | "worktree_list")
+        ),
+        "memory" => matches!(
+            args.get("action").and_then(Value::as_str),
+            Some("list" | "read")
+        ),
+        "semantic_search" => matches!(
+            args.get("action").and_then(Value::as_str),
+            None | Some("search")
+        ),
+        "schedule" => matches!(args.get("action").and_then(Value::as_str), Some("list")),
+        "goal" => matches!(args.get("action").and_then(Value::as_str), Some("status")),
+        "background_task" => matches!(
+            args.get("action").and_then(Value::as_str),
+            Some("list" | "logs")
+        ),
+        "omni" => matches!(
+            args.get("module").and_then(Value::as_str),
+            Some("search" | "models")
+        ),
+        _ => false,
+    }
+}
+
 fn collect_mutated_files(
     tool_name: &str,
     arguments: &Value,
@@ -6774,6 +7199,14 @@ pub fn save_media_blob(bytes: &[u8]) -> Result<String, String> {
         std::fs::write(&dest, bytes).map_err(|e| e.to_string())?;
     }
     Ok(hash)
+}
+
+pub fn load_media_blob(hash: &str) -> Option<Vec<u8>> {
+    let clean = hash.trim();
+    if clean.len() < 16 || clean.len() > 128 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    std::fs::read(media_dir_path().join(clean)).ok()
 }
 
 /// Pure-Rust SHA-256 (FIPS 180-4) returning a 64-char lowercase hex digest.

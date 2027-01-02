@@ -674,6 +674,75 @@ impl CdpMultiplexer {
             .unwrap_or(Value::Null))
     }
 
+    pub async fn show_agent_cursor(
+        &self,
+        backend: &dyn BrowserBackend,
+        tab_id: u64,
+        x: f64,
+        y: f64,
+        label: &str,
+    ) {
+        let lbl = serde_json::to_string(label).unwrap_or_else(|_| "\"\"".to_string());
+        let script = format!(
+            r#"(() => {{
+                let host = document.getElementById('__onethy_ai_overlay__');
+                if (!host) {{
+                    host = document.createElement('div');
+                    host.id = '__onethy_ai_overlay__';
+                    host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;box-shadow:inset 0 0 0 2px rgba(56,189,248,0.82),inset 0 0 22px rgba(56,189,248,0.18);transition:opacity .2s ease;';
+                    const pill = document.createElement('div');
+                    pill.id = '__onethy_ai_pill__';
+                    pill.textContent = 'OnethyCode AI';
+                    pill.style.cssText = 'position:fixed;top:8px;right:10px;padding:3px 9px;border-radius:999px;background:rgba(12,18,28,0.88);border:1px solid rgba(56,189,248,0.6);color:#7dd3fc;font:600 11px/1.2 -apple-system,Segoe UI,sans-serif;letter-spacing:.02em;box-shadow:0 4px 14px rgba(0,0,0,.35);backdrop-filter:blur(6px);';
+                    const cur = document.createElement('div');
+                    cur.id = '__onethy_ai_cursor__';
+                    cur.style.cssText = 'position:fixed;top:0;left:0;width:14px;height:14px;margin:-7px 0 0 -7px;border-radius:50%;background:rgba(56,189,248,0.95);border:2px solid #fff;box-shadow:0 0 14px rgba(56,189,248,0.9);transition:transform 180ms cubic-bezier(.22,1,.36,1);';
+                    host.appendChild(pill);
+                    host.appendChild(cur);
+                    (document.documentElement || document.body).appendChild(host);
+                }}
+                host.style.opacity = '1';
+                const cur = document.getElementById('__onethy_ai_cursor__');
+                if (cur) cur.style.transform = `translate3d(${{Math.round({x})}}px,${{Math.round({y})}}px,0)`;
+                const pill = document.getElementById('__onethy_ai_pill__');
+                if (pill) pill.textContent = {lbl} ? ('OnethyCode AI · ' + {lbl}) : 'OnethyCode AI';
+                const rip = document.createElement('div');
+                rip.style.cssText = `position:fixed;left:${{Math.round({x})}}px;top:${{Math.round({y})}}px;width:12px;height:12px;margin:-6px 0 0 -6px;border-radius:50%;border:2px solid rgba(56,189,248,0.95);pointer-events:none;transition:transform 420ms ease-out,opacity 420ms ease-out;transform:scale(1);opacity:1;`;
+                host.appendChild(rip);
+                requestAnimationFrame(() => {{ rip.style.transform = 'scale(3.4)'; rip.style.opacity = '0'; }});
+                setTimeout(() => rip.remove(), 460);
+            }})()"#
+        );
+        let _ = backend
+            .execute_cdp(tab_id, "Runtime.evaluate", json!({ "expression": script }), None)
+            .await;
+    }
+
+    pub async fn set_agent_overlay(&self, backend: &dyn BrowserBackend, tab_id: u64, active: bool) {
+        let script = if active {
+            r#"(() => {
+                let host = document.getElementById('__onethy_ai_overlay__');
+                if (!host) {
+                    host = document.createElement('div');
+                    host.id = '__onethy_ai_overlay__';
+                    host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;box-shadow:inset 0 0 0 2px rgba(56,189,248,0.82),inset 0 0 22px rgba(56,189,248,0.18);transition:opacity .2s ease;';
+                    const pill = document.createElement('div');
+                    pill.id = '__onethy_ai_pill__';
+                    pill.textContent = 'OnethyCode AI';
+                    pill.style.cssText = 'position:fixed;top:8px;right:10px;padding:3px 9px;border-radius:999px;background:rgba(12,18,28,0.88);border:1px solid rgba(56,189,248,0.6);color:#7dd3fc;font:600 11px/1.2 -apple-system,Segoe UI,sans-serif;letter-spacing:.02em;box-shadow:0 4px 14px rgba(0,0,0,.35);backdrop-filter:blur(6px);';
+                    host.appendChild(pill);
+                    (document.documentElement || document.body).appendChild(host);
+                }
+                host.style.opacity = '1';
+            })()"#
+        } else {
+            r#"(() => { const host = document.getElementById('__onethy_ai_overlay__'); if (host) host.remove(); })()"#
+        };
+        let _ = backend
+            .execute_cdp(tab_id, "Runtime.evaluate", json!({ "expression": script }), None)
+            .await;
+    }
+
     pub async fn click_target(
         &self,
         backend: &dyn BrowserBackend,
@@ -686,6 +755,7 @@ impl CdpMultiplexer {
         let (x, y, _, _) = self
             .resolve_target_point(backend, tab_id, target, generation)
             .await?;
+        self.show_agent_cursor(backend, tab_id, x, y, "click").await;
         backend
             .send_input(
                 tab_id,
@@ -736,6 +806,7 @@ impl CdpMultiplexer {
         let (x, y, _, _) = self
             .resolve_target_point(backend, tab_id, target, generation)
             .await?;
+        self.show_agent_cursor(backend, tab_id, x, y, "hover").await;
         backend
             .send_input(
                 tab_id,
@@ -761,6 +832,7 @@ impl CdpMultiplexer {
         let (x, y, backend_id, selector) = self
             .resolve_target_point(backend, tab_id, target, generation)
             .await?;
+        self.show_agent_cursor(backend, tab_id, x, y, "fill").await;
 
         // Try DOM.resolveNode + direct React/DOM-compatible value setter first so inputs update reliably
         if let Some(bid) = backend_id {
@@ -955,18 +1027,30 @@ impl CdpMultiplexer {
         tab_id: u64,
         full_page: bool,
     ) -> BrowserResult<Vec<u8>> {
-        let params = if full_page {
-            json!({ "format": "png", "captureBeyondViewport": true })
-        } else {
-            json!({ "format": "png" })
-        };
-        if let Ok(resp) = backend
-            .execute_cdp(tab_id, "Page.captureScreenshot", params, None)
-            .await
-        {
-            if let Some(b64) = resp["data"].as_str() {
-                if let Ok(bytes) = STANDARD.decode(b64) {
-                    return Ok(bytes);
+        let attempts = [
+            if full_page {
+                json!({ "format": "png", "fromSurface": true, "captureBeyondViewport": true })
+            } else {
+                json!({ "format": "png", "fromSurface": true })
+            },
+            json!({ "format": "png" }),
+        ];
+        for (idx, params) in attempts.iter().enumerate() {
+            if idx > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+            }
+            if let Ok(resp) = backend
+                .execute_cdp(tab_id, "Page.captureScreenshot", params.clone(), None)
+                .await
+            {
+                if let Some(b64) = resp["data"].as_str() {
+                    if !b64.is_empty() {
+                        if let Ok(bytes) = STANDARD.decode(b64) {
+                            if !bytes.is_empty() {
+                                return Ok(bytes);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -984,15 +1068,23 @@ impl CdpMultiplexer {
         tab_id: u64,
         request_id: &str,
     ) -> BrowserResult<Value> {
-        let resp = backend
+        match backend
             .execute_cdp(
                 tab_id,
                 "Network.getResponseBody",
                 json!({ "requestId": request_id }),
                 None,
             )
-            .await?;
-        Ok(resp)
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(err) => Ok(json!({
+                "available": false,
+                "request_id": request_id,
+                "error": err.to_string(),
+                "hint": "Use browser_network without request_id first to list valid captured request IDs."
+            })),
+        }
     }
 
     pub async fn get_storage(&self, backend: &dyn BrowserBackend, tab_id: u64) -> BrowserResult<Value> {

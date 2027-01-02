@@ -359,6 +359,64 @@ impl LspManager {
         Ok(res.get("result").cloned().unwrap_or(Value::Null))
     }
 
+    pub async fn definition(
+        &self,
+        workspace: &Path,
+        file: &Path,
+        line_1based: u32,
+        character_1based: u32,
+    ) -> Result<Value, String> {
+        let spec = Self::spec_for_path(file)
+            .ok_or_else(|| format!("no LSP configured for `{}`", file.display()))?;
+        let _ = self.notify_file_changed(workspace, file).await?;
+        let srv = self.get_or_start(spec, workspace).await?;
+        let uri = path_to_uri(file);
+        let res = srv
+            .request(
+                "textDocument/definition",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "position": {
+                        "line": line_1based.saturating_sub(1),
+                        "character": character_1based.saturating_sub(1),
+                    }
+                }),
+                Duration::from_secs(10),
+            )
+            .await?;
+        Ok(res.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    pub async fn references(
+        &self,
+        workspace: &Path,
+        file: &Path,
+        line_1based: u32,
+        character_1based: u32,
+        include_declaration: bool,
+    ) -> Result<Value, String> {
+        let spec = Self::spec_for_path(file)
+            .ok_or_else(|| format!("no LSP configured for `{}`", file.display()))?;
+        let _ = self.notify_file_changed(workspace, file).await?;
+        let srv = self.get_or_start(spec, workspace).await?;
+        let uri = path_to_uri(file);
+        let res = srv
+            .request(
+                "textDocument/references",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "position": {
+                        "line": line_1based.saturating_sub(1),
+                        "character": character_1based.saturating_sub(1),
+                    },
+                    "context": { "includeDeclaration": include_declaration }
+                }),
+                Duration::from_secs(12),
+            )
+            .await?;
+        Ok(res.get("result").cloned().unwrap_or(Value::Null))
+    }
+
     pub async fn all_diagnostics(&self) -> Vec<LspDiagnostic> {
         let srvs: Vec<Arc<RunningLsp>> = self.servers.lock().await.values().cloned().collect();
         let mut out = Vec::new();

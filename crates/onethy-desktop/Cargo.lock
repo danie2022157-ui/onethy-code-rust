@@ -2721,6 +2721,8 @@ dependencies = [
 name = "onethy-desktop"
 version = "0.2.0"
 dependencies = [
+ "async-trait",
+ "onethy-browser",
  "onethy-core",
  "onethy-server",
  "onethy-tools",
@@ -2729,6 +2731,9 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tokio",
+ "url",
+ "webview2-com",
+ "windows-core",
 ]
 
 [[package]]

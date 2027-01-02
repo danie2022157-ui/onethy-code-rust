@@ -1,5 +1,8 @@
+#![recursion_limit = "256"]
+
 pub mod advanced_tools;
 pub mod browser;
+pub mod desktop_control;
 pub mod extended;
 
 use async_trait::async_trait;
@@ -115,6 +118,7 @@ pub trait Tool: Send + Sync {
 
 pub struct ToolRegistry {
     tools: BTreeMap<String, Arc<dyn Tool>>,
+    hidden_tools: BTreeMap<String, Arc<dyn Tool>>,
 }
 
 impl Default for ToolRegistry {
@@ -123,10 +127,72 @@ impl Default for ToolRegistry {
     }
 }
 
+fn canonical_super_tool(name: &str) -> &str {
+    if name.starts_with("browser_") {
+        return "browser";
+    }
+    if name.starts_with("lsp_") {
+        return "lsp";
+    }
+    if name.starts_with("schedule_") {
+        return "schedule";
+    }
+    if name.starts_with("goal_") {
+        return "goal";
+    }
+    match name {
+        "read" => "read_file",
+        "write" => "write_file",
+        "edit" => "edit_file",
+        "terminal" | "wsl_exec" => "shell",
+        "git_status" | "git_diff" | "worktree_create" | "worktree_list" | "worktree_remove"
+        | "omni_commit" | "omni_checkpoint" => "git",
+        "memory_list" | "memory_read" | "memory_write" | "omni_memory" => "memory",
+        "semantic_index" => "semantic_search",
+        "list_mcp_resources" | "read_mcp_resource" | "omni_mcp" => "mcp",
+        "session_rename" | "session_move" | "models" | "omni_mission" | "omni_bus"
+        | "omni_intelligence" | "omni_heal" => "omni",
+        other => other,
+    }
+}
+
+pub(crate) async fn ensure_approval(
+    ctx: &ToolContext,
+    tool_label: &str,
+    args: &Value,
+) -> Result<(), ToolError> {
+    if ctx.permission_mode != PermissionMode::Interactive {
+        return Ok(());
+    }
+    let is_always_allowed = ctx
+        .always_allowed
+        .read()
+        .map(|set| set.contains(tool_label))
+        .unwrap_or(false);
+    if is_always_allowed {
+        return Ok(());
+    }
+    let decision = match &ctx.approval {
+        Some(cb) => cb(tool_label.to_string(), args.clone()).await,
+        None => PermissionDecision::Deny,
+    };
+    match decision {
+        PermissionDecision::AllowOnce => Ok(()),
+        PermissionDecision::AllowAlways => {
+            if let Ok(mut set) = ctx.always_allowed.write() {
+                set.insert(tool_label.to_string());
+            }
+            Ok(())
+        }
+        PermissionDecision::Deny => Err(ToolError::PermissionDenied(tool_label.to_string())),
+    }
+}
+
 impl ToolRegistry {
     pub fn new() -> Self {
         let mut registry = Self {
             tools: BTreeMap::new(),
+            hidden_tools: BTreeMap::new(),
         };
         registry.register(Arc::new(ReadFileTool));
         registry.register(Arc::new(WriteFileTool));
@@ -136,11 +202,14 @@ impl ToolRegistry {
         registry.register(Arc::new(GlobTool));
         registry.register(Arc::new(GrepTool));
         registry.register(Arc::new(ShellTool));
-        registry.register(Arc::new(GitStatusTool));
-        registry.register(Arc::new(GitDiffTool));
-        registry.register(Arc::new(MemoryListTool));
-        registry.register(Arc::new(MemoryReadTool));
-        registry.register(Arc::new(MemoryWriteTool));
+        registry.register(Arc::new(MemorySuperTool));
+        // Legacy granular tools remain callable via hidden_tools for 100% backwards compatibility
+        // without bloating the LLM tool-schema prompt budget.
+        registry.register_hidden(Arc::new(GitStatusTool));
+        registry.register_hidden(Arc::new(GitDiffTool));
+        registry.register_hidden(Arc::new(MemoryListTool));
+        registry.register_hidden(Arc::new(MemoryReadTool));
+        registry.register_hidden(Arc::new(MemoryWriteTool));
         extended::register_extended_tools(&mut registry);
         browser::register_browser_tools(&mut registry);
         advanced_tools::register_advanced_tools(&mut registry);
@@ -152,8 +221,28 @@ impl ToolRegistry {
         self.tools.insert(def.name.clone(), tool);
     }
 
+    /// Registers a backwards-compatible alias/granular tool that is callable via `call()`
+    /// without being emitted in `definitions()` (keeps LLM prompt token overhead low).
+    pub fn register_hidden(&mut self, tool: Arc<dyn Tool>) {
+        let def = tool.definition();
+        self.hidden_tools.insert(def.name.clone(), tool);
+    }
+
     pub fn definitions(&self) -> Vec<ToolDefinition> {
         self.tools.values().map(|t| t.definition()).collect()
+    }
+
+    pub fn requires_approval(&self, name: &str) -> bool {
+        let mapped = match name {
+            "read" => "read_file",
+            "write" => "write_file",
+            "edit" => "edit_file",
+            other => other,
+        };
+        self.tools
+            .get(mapped)
+            .or_else(|| self.hidden_tools.get(mapped))
+            .is_some_and(|t| t.definition().requires_approval)
     }
 
     pub fn definitions_filtered(&self, allowed: Option<&[String]>) -> Vec<ToolDefinition> {
@@ -163,7 +252,11 @@ impl ToolRegistry {
         self.tools
             .values()
             .map(|t| t.definition())
-            .filter(|def| allowed_list.iter().any(|name| name == &def.name))
+            .filter(|def| {
+                allowed_list
+                    .iter()
+                    .any(|name| name == &def.name || canonical_super_tool(name) == def.name)
+            })
             .collect()
     }
 
@@ -177,31 +270,12 @@ impl ToolRegistry {
         let tool = self
             .tools
             .get(mapped)
+            .or_else(|| self.hidden_tools.get(mapped))
             .ok_or_else(|| ToolError::UnknownTool(name.to_string()))?;
         let def = tool.definition();
 
-        let is_always_allowed = ctx
-            .always_allowed
-            .read()
-            .map(|set| set.contains(name))
-            .unwrap_or(false);
-
-        if def.requires_approval && ctx.permission_mode == PermissionMode::Interactive && !is_always_allowed {
-            let decision = match &ctx.approval {
-                Some(cb) => cb(name.to_string(), args.clone()).await,
-                None => PermissionDecision::Deny,
-            };
-            match decision {
-                PermissionDecision::AllowOnce => {}
-                PermissionDecision::AllowAlways => {
-                    if let Ok(mut set) = ctx.always_allowed.write() {
-                        set.insert(name.to_string());
-                    }
-                }
-                PermissionDecision::Deny => {
-                    return Err(ToolError::PermissionDenied(name.to_string()));
-                }
-            }
+        if def.requires_approval {
+            ensure_approval(ctx, name, &args).await?;
         }
 
         tool.execute(args, ctx).await
@@ -661,14 +735,15 @@ impl Tool for ShellTool {
         ToolDefinition {
             name: "shell".to_string(),
             description: if cfg!(windows) {
-                "Execute a Windows PowerShell 5.1 command in the workspace directory. Use ';' (not '&&') to chain commands, and verify '.git' exists before running git commands.".to_string()
+                "Execute a Windows PowerShell command (or WSL command when `wsl_distro` is set) in the workspace directory. Prefer ';' over '&&' to chain PowerShell commands.".to_string()
             } else {
                 "Execute a shell command in the workspace directory.".to_string()
             },
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "command": { "type": "string" }
+                    "command": { "type": "string" },
+                    "wsl_distro": { "type": "string", "description": "Optional WSL distribution name (or 'default') to execute inside WSL on Windows." }
                 },
                 "required": ["command"]
             }),
@@ -678,12 +753,89 @@ impl Tool for ShellTool {
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
         let command = require_str(&args, "command")?;
+        if let Some(distro) = args
+            .get("wsl_distro")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let bridge = ctx
+                .bridge
+                .as_ref()
+                .ok_or_else(|| ToolError::Execution("engine bridge unavailable for `wsl.exec`".into()))?;
+            let mut wsl_args = json!({ "command": command });
+            if !distro.eq_ignore_ascii_case("default") {
+                wsl_args["distro"] = json!(distro);
+            }
+            let res = bridge
+                .platform_op("wsl.exec", ctx.session_id.as_deref(), &ctx.workspace_dir, wsl_args)
+                .await
+                .map_err(ToolError::Execution)?;
+            return Ok(ToolExecutionResult {
+                output: truncate_output(serde_json::to_string_pretty(&res).unwrap_or_else(|_| res.to_string())),
+                is_error: false,
+            });
+        }
         if cfg!(windows) {
-            run_process("powershell.exe", &["-NoProfile", "-Command", command], &ctx.workspace_dir).await
+            static HAS_PWSH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let use_pwsh = *HAS_PWSH.get_or_init(|| {
+                let mut probe = std::process::Command::new("pwsh.exe");
+                probe
+                    .arg("-Version")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    probe.creation_flags(0x0800_0000);
+                }
+                probe.status().is_ok_and(|s| s.success())
+            });
+            let wrapped = format!(
+                "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding; {command}"
+            );
+            if use_pwsh {
+                return run_process("pwsh.exe", &["-NoProfile", "-Command", &wrapped], &ctx.workspace_dir).await;
+            }
+            let res = run_process("powershell.exe", &["-NoProfile", "-Command", &wrapped], &ctx.workspace_dir).await?;
+            if res.is_error
+                && command.contains("&&")
+                && (res.output.contains("'&&'") || res.output.contains("InvalidEndOfLine"))
+            {
+                let rewritten = rewrite_unquoted_and_chain(command);
+                let retry_wrapped = format!(
+                    "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding; {rewritten}"
+                );
+                return run_process("powershell.exe", &["-NoProfile", "-Command", &retry_wrapped], &ctx.workspace_dir).await;
+            }
+            Ok(res)
         } else {
             run_process("sh", &["-lc", command], &ctx.workspace_dir).await
         }
     }
+}
+
+fn rewrite_unquoted_and_chain(cmd: &str) -> String {
+    let mut out = String::with_capacity(cmd.len() + 32);
+    let mut chars = cmd.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    while let Some(c) = chars.next() {
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+            out.push(c);
+        } else if c == '"' && !in_single {
+            in_double = !in_double;
+            out.push(c);
+        } else if c == '&' && !in_single && !in_double && chars.peek() == Some(&'&') {
+            chars.next();
+            out.push_str("; if (-not $?) { exit 1 }; ");
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 struct GitStatusTool;
@@ -784,6 +936,40 @@ impl Tool for MemoryReadTool {
     }
 }
 
+struct MemorySuperTool;
+
+#[async_trait]
+impl Tool for MemorySuperTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "memory".to_string(),
+            description: "List, read, or write persistent global OnethyCode memory markdown documents.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "read", "write"] },
+                    "name": { "type": "string", "description": "Memory document name (for read/write)." },
+                    "content": { "type": "string", "description": "Markdown content (for write)." }
+                },
+                "required": ["action"]
+            }),
+            requires_approval: false,
+        }
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+        match first_str(&args, &["action"])? {
+            "list" => MemoryListTool.execute(args, ctx).await,
+            "read" => MemoryReadTool.execute(args, ctx).await,
+            "write" => {
+                ensure_approval(ctx, "memory_write", &args).await?;
+                MemoryWriteTool.execute(args, ctx).await
+            }
+            other => Err(ToolError::InvalidArgs(format!("unknown memory action `{other}`"))),
+        }
+    }
+}
+
 struct MemoryWriteTool;
 
 #[async_trait]
@@ -845,7 +1031,23 @@ mod tests {
     async fn file_glob_grep_and_permissions_work() {
         let (root, ctx) = test_ctx(PermissionMode::Autopilot);
         let registry = ToolRegistry::new();
-        assert!(registry.definitions().len() >= 30);
+        let defs = registry.definitions();
+        assert!(
+            defs.len() >= 25 && defs.len() <= 32,
+            "expected compact super-tool surface (25..=32), got {}",
+            defs.len()
+        );
+        // Verify super-tools and backwards-compatible legacy aliases both resolve cleanly.
+        let mem_write = registry
+            .call("memory", json!({ "action": "write", "name": "notes", "content": "ok" }), &ctx)
+            .await
+            .expect("memory super-tool write");
+        assert!(!mem_write.is_error);
+        let legacy_mem = registry
+            .call("memory_read", json!({ "name": "notes" }), &ctx)
+            .await
+            .expect("legacy memory_read");
+        assert_eq!(legacy_mem.output, "ok");
 
         let write_res = registry
             .call(

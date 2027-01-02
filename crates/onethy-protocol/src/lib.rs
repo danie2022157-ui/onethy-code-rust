@@ -350,7 +350,7 @@ impl Default for AutoModeConfig {
 }
 
 fn default_max_steps() -> usize {
-    16
+    120
 }
 
 impl Default for OnethyConfig {

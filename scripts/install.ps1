@@ -136,12 +136,30 @@ try {
         }
         Write-Host "  Instalado: web-ui\" -ForegroundColor Green
     }
-    if ($browserAsset) {
+    $browserUrl = if ($browserAsset) { $browserAsset.browser_download_url } else { $null }
+    $browserHash = $null
+    if (-not $browserUrl) {
+        try {
+            $bManifest = Invoke-RestMethod -Uri "https://raw.githubusercontent.com/$Repo/main/browser-engine/manifest.json" -Headers $headers -TimeoutSec 20
+            $winArt = $bManifest.artifacts | Where-Object { $_.os -eq "windows" -and $_.arch -eq "x86_64" } | Select-Object -First 1
+            if ($winArt) {
+                $browserUrl = $winArt.url
+                $browserHash = $winArt.sha256.ToLowerInvariant()
+            }
+        } catch {}
+    }
+    if ($browserUrl) {
         $dstBrowserZip = Join-Path $tmpDir "browser-engine-windows-x86_64.zip"
         $extractBrowser = Join-Path $tmpDir "browser-engine-extract"
         Write-Host "  Baixando motor do navegador nativo (CEF)..." -ForegroundColor Cyan
-        Invoke-WebRequest -Uri $browserAsset.browser_download_url -Headers $headers -OutFile $dstBrowserZip -UseBasicParsing
-        Verify-DownloadHash $dstBrowserZip $browserAsset.name
+        Invoke-WebRequest -Uri $browserUrl -Headers $headers -OutFile $dstBrowserZip -UseBasicParsing
+        if ($browserAsset) {
+            Verify-DownloadHash $dstBrowserZip $browserAsset.name
+        } elseif ($browserHash) {
+            $actualB = (Get-FileHash -LiteralPath $dstBrowserZip -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualB -ne $browserHash) { throw "Falha de integridade SHA-256 para motor CEF." }
+            Write-Host "  SHA-256 verificado: browser-engine-windows-x86_64.zip" -ForegroundColor DarkGreen
+        }
         Expand-Archive -LiteralPath $dstBrowserZip -DestinationPath $extractBrowser -Force
         $targetBrowser = Join-Path $InstallDir "browser-engine\158.0.7"
         if (Test-Path $targetBrowser) {

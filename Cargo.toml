@@ -50,6 +50,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2.5"
 uuid = { version = "1.11", features = ["v4", "serde"] }
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.dev.package.onethy-browser]
 opt-level = 3
 
@@ -66,7 +72,12 @@ opt-level = 3
 opt-level = 3
 
 [profile.release]
-lto = true
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
 strip = true
 opt-level = 3
+
+[profile.release-dist]
+inherits = "release"
+lto = true
+codegen-units = 1

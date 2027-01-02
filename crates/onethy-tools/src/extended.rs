@@ -1,19 +1,17 @@
 use crate::{
-    first_str, resolve_workspace_path, run_process, truncate_output, EngineToolBridge, Tool,
-    ToolContext, ToolError, ToolExecutionResult,
+    ensure_approval, first_str, resolve_workspace_path, run_process, truncate_output,
+    EngineToolBridge, Tool, ToolContext, ToolError, ToolExecutionResult,
 };
 use async_trait::async_trait;
 use onethy_protocol::ToolDefinition;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
-use std::process::Stdio;
 use std::sync::Arc;
-use tokio::process::Command;
 
 pub fn register_extended_tools(reg: &mut crate::ToolRegistry) {
+    // Exposed compact super-tools
     reg.register(BoxedTool::new(PatchTool));
-    reg.register(BoxedTool::new(TerminalTool));
     reg.register(BoxedTool::new(WebFetchTool));
     reg.register(BoxedTool::new(WebSearchTool));
     reg.register(BoxedTool::new(QuestionTool));
@@ -21,28 +19,210 @@ pub fn register_extended_tools(reg: &mut crate::ToolRegistry) {
     reg.register(BoxedTool::new(SubagentTool));
     reg.register(BoxedTool::new(TodoWriteTool));
     reg.register(BoxedTool::new(GenerateImageTool));
-    reg.register(BoxedTool::new(SessionRenameTool));
-    reg.register(BoxedTool::new(SessionMoveTool));
-    reg.register(BoxedTool::new(WorktreeCreateTool));
-    reg.register(BoxedTool::new(WorktreeListTool));
-    reg.register(BoxedTool::new(WorktreeRemoveTool));
-    reg.register(BoxedTool::new(ModelsTool));
-    reg.register(BoxedTool::new(ListMcpResourcesTool));
-    reg.register(BoxedTool::new(ReadMcpResourceTool));
-    reg.register(BoxedTool::new(ScheduleCreateTool));
-    reg.register(BoxedTool::new(ScheduleListTool));
-    reg.register(BoxedTool::new(SchedulePauseTool));
-    reg.register(BoxedTool::new(ScheduleResumeTool));
-    reg.register(BoxedTool::new(ScheduleDeleteTool));
-    reg.register(BoxedTool::new(OmniMemoryTool));
-    reg.register(BoxedTool::new(OmniCheckpointTool));
-    reg.register(BoxedTool::new(OmniCommitTool));
-    reg.register(BoxedTool::new(OmniMissionTool));
-    reg.register(BoxedTool::new(OmniBusTool));
-    reg.register(BoxedTool::new(OmniIntelligenceTool));
-    reg.register(BoxedTool::new(OmniMcpTool));
-    reg.register(BoxedTool::new(OmniHealTool));
     reg.register(BoxedTool::new(DesktopControlTool));
+    reg.register(BoxedTool::new(GitSuperTool));
+    reg.register(BoxedTool::new(ScheduleSuperTool));
+    reg.register(BoxedTool::new(McpSuperTool));
+    reg.register(BoxedTool::new(OmniSuperTool));
+
+    // Legacy granular aliases (hidden from definitions(), still callable via call())
+    reg.register_hidden(BoxedTool::new(TerminalTool));
+    reg.register_hidden(BoxedTool::new(SessionRenameTool));
+    reg.register_hidden(BoxedTool::new(SessionMoveTool));
+    reg.register_hidden(BoxedTool::new(WorktreeCreateTool));
+    reg.register_hidden(BoxedTool::new(WorktreeListTool));
+    reg.register_hidden(BoxedTool::new(WorktreeRemoveTool));
+    reg.register_hidden(BoxedTool::new(ModelsTool));
+    reg.register_hidden(BoxedTool::new(ListMcpResourcesTool));
+    reg.register_hidden(BoxedTool::new(ReadMcpResourceTool));
+    reg.register_hidden(BoxedTool::new(ScheduleCreateTool));
+    reg.register_hidden(BoxedTool::new(ScheduleListTool));
+    reg.register_hidden(BoxedTool::new(SchedulePauseTool));
+    reg.register_hidden(BoxedTool::new(ScheduleResumeTool));
+    reg.register_hidden(BoxedTool::new(ScheduleDeleteTool));
+    reg.register_hidden(BoxedTool::new(OmniMemoryTool));
+    reg.register_hidden(BoxedTool::new(OmniCheckpointTool));
+    reg.register_hidden(BoxedTool::new(OmniCommitTool));
+    reg.register_hidden(BoxedTool::new(OmniMissionTool));
+    reg.register_hidden(BoxedTool::new(OmniBusTool));
+    reg.register_hidden(BoxedTool::new(OmniIntelligenceTool));
+    reg.register_hidden(BoxedTool::new(OmniMcpTool));
+    reg.register_hidden(BoxedTool::new(OmniHealTool));
+}
+
+struct GitSuperTool;
+#[async_trait]
+impl Tool for GitSuperTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "git".to_string(),
+            description: "Inspect git status/diff, create conventional commits or checkpoints, and manage isolated git worktrees.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "diff", "commit", "checkpoint", "worktree_create", "worktree_list", "worktree_remove"]
+                    },
+                    "message": { "type": "string", "description": "Commit message (for commit; omit to inspect staged diff)." },
+                    "label": { "type": "string", "description": "Checkpoint label (for checkpoint save)." },
+                    "save": { "type": "boolean", "description": "Set true with checkpoint to persist a snapshot." },
+                    "name": { "type": "string", "description": "Worktree name (for worktree_create)." },
+                    "branch": { "type": "string", "description": "Branch name (for worktree_create)." },
+                    "directory": { "type": "string", "description": "Worktree directory (for worktree_remove)." },
+                    "force": { "type": "boolean", "description": "Force remove worktree." }
+                },
+                "required": ["action"]
+            }),
+            requires_approval: false,
+        }
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+        match first_str(&args, &["action"])? {
+            "status" => run_process("git", &["status", "--short"], &ctx.workspace_dir).await,
+            "diff" => run_process("git", &["diff"], &ctx.workspace_dir).await,
+            "commit" => {
+                if args.get("message").and_then(Value::as_str).is_some() {
+                    ensure_approval(ctx, "git_commit", &args).await?;
+                }
+                OmniCommitTool.execute(args, ctx).await
+            }
+            "checkpoint" => {
+                let mut mapped = args.clone();
+                let save = args.get("save").and_then(Value::as_bool).unwrap_or(args.get("label").is_some());
+                mapped["action"] = json!(if save { "save" } else { "status" });
+                OmniCheckpointTool.execute(mapped, ctx).await
+            }
+            "worktree_create" => {
+                ensure_approval(ctx, "worktree_create", &args).await?;
+                WorktreeCreateTool.execute(args, ctx).await
+            }
+            "worktree_list" => WorktreeListTool.execute(args, ctx).await,
+            "worktree_remove" => {
+                ensure_approval(ctx, "worktree_remove", &args).await?;
+                WorktreeRemoveTool.execute(args, ctx).await
+            }
+            other => Err(ToolError::InvalidArgs(format!("unknown git action `{other}`"))),
+        }
+    }
+}
+
+struct ScheduleSuperTool;
+#[async_trait]
+impl Tool for ScheduleSuperTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "schedule".to_string(),
+            description: "Create, list, pause, resume, or delete persistent one-shot (`in`/`at`) or recurring (`every`/`cron`) session automation schedules.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["create", "list", "pause", "resume", "delete"] },
+                    "id": { "type": "string", "description": "Schedule ID (for pause/resume/delete)." },
+                    "name": { "type": "string", "description": "Schedule label (for create)." },
+                    "when": { "type": "object", "description": "Timing config: {in/at/every/cron} (for create)." },
+                    "prompt": { "type": "string", "description": "Prompt to trigger (for create)." }
+                },
+                "required": ["action"]
+            }),
+            requires_approval: false,
+        }
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+        let action = first_str(&args, &["action"])?.to_string();
+        if !matches!(action.as_str(), "create" | "list" | "pause" | "resume" | "delete") {
+            return Err(ToolError::InvalidArgs(format!("unknown schedule action `{action}`")));
+        }
+        let bridge = require_bridge(ctx, "schedule")?;
+        let res = bridge
+            .schedule_op(&action, ctx.session_id.as_deref(), args)
+            .await
+            .map_err(ToolError::Execution)?;
+        Ok(ToolExecutionResult {
+            output: serde_json::to_string_pretty(&res).unwrap_or_default(),
+            is_error: false,
+        })
+    }
+}
+
+struct McpSuperTool;
+#[async_trait]
+impl Tool for McpSuperTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "mcp".to_string(),
+            description: "Inspect configured/connected MCP servers (`status`/`list_resources`) or read metadata for a server resource (`read_resource`).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["status", "list_resources", "read_resource"] },
+                    "server": { "type": "string", "description": "MCP server name (for read_resource)." },
+                    "uri": { "type": "string", "description": "Resource URI (for read_resource)." }
+                },
+                "required": ["action"]
+            }),
+            requires_approval: false,
+        }
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+        match first_str(&args, &["action"])? {
+            "status" | "list_resources" => ListMcpResourcesTool.execute(args, ctx).await,
+            "read_resource" => ReadMcpResourceTool.execute(args, ctx).await,
+            other => Err(ToolError::InvalidArgs(format!("unknown mcp action `{other}`"))),
+        }
+    }
+}
+
+struct OmniSuperTool;
+#[async_trait]
+impl Tool for OmniSuperTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "omni".to_string(),
+            description: "Workspace & session orchestration super-tool: `mission` (persistent task plans), `bus` (inter-session messaging), `heal` (auto project checks/tests), `search` (fast lexical workspace search), `session_rename`, `session_move`, `models` (search connected model catalog).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "module": {
+                        "type": "string",
+                        "enum": ["mission", "bus", "heal", "search", "session_rename", "session_move", "models"]
+                    },
+                    "action": { "type": "string", "description": "Sub-action for mission (create|list|get|update_task|complete) or bus (broadcast|read|list_sessions)." },
+                    "id": { "type": "string" },
+                    "title": { "type": "string", "description": "Mission or session title." },
+                    "directory": { "type": "string", "description": "Target directory (for session_move)." },
+                    "tasks": { "type": "array", "items": { "type": "object" } },
+                    "task_index": { "type": "integer" },
+                    "status": { "type": "string" },
+                    "message": { "type": "string" },
+                    "channel": { "type": "string" },
+                    "command": { "type": "string", "description": "Optional explicit check/test command (for heal)." },
+                    "query": { "type": "string", "description": "Search query (for search or models)." }
+                },
+                "required": ["module"]
+            }),
+            requires_approval: false,
+        }
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+        match first_str(&args, &["module"])? {
+            "mission" => OmniMissionTool.execute(args, ctx).await,
+            "bus" => OmniBusTool.execute(args, ctx).await,
+            "heal" => {
+                ensure_approval(ctx, "omni_heal", &args).await?;
+                OmniHealTool.execute(args, ctx).await
+            }
+            "search" => OmniIntelligenceTool.execute(args, ctx).await,
+            "session_rename" => SessionRenameTool.execute(args, ctx).await,
+            "session_move" => SessionMoveTool.execute(args, ctx).await,
+            "models" => ModelsTool.execute(args, ctx).await,
+            other => Err(ToolError::InvalidArgs(format!("unknown omni module `{other}`"))),
+        }
+    }
 }
 
 struct BoxedTool;
@@ -1165,89 +1345,12 @@ struct DesktopControlTool;
 #[async_trait]
 impl Tool for DesktopControlTool {
     fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            name: "desktop_control".to_string(),
-            description: "Inspect and interact with native Windows GUI windows (`status`, `list-windows`, `focus`, `screenshot`, `send-keys`).".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "action": { "type": "string", "enum": ["status", "list-windows", "focus", "screenshot", "send-keys"] },
-                    "title": { "type": "string" },
-                    "keys": { "type": "string" },
-                    "path": { "type": "string" }
-                },
-                "required": ["action"]
-            }),
-            requires_approval: true,
-        }
+        crate::desktop_control::tool_definition()
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
-        if !cfg!(windows) {
-            return Err(ToolError::Execution("desktop_control currently targets Windows".to_string()));
-        }
-        let action = first_str(&args, &["action"])?;
-        let script = match action {
-            "status" => json!({ "platform": "windows", "backend": "native-win32" }).to_string(),
-            "list-windows" => {
-                run_ps_silent(
-                    "Get-Process | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object Id, ProcessName, MainWindowTitle | ConvertTo-Json -Compress",
-                )
-                .await?
-            }
-            "focus" => {
-                let title = first_str(&args, &["title"])?.replace('\'', "''");
-                run_ps_silent(&format!(
-                    "$p = Get-Process | Where-Object {{ $_.MainWindowTitle -like '*{title}*' }} | Select-Object -First 1; if ($p) {{ Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.Interaction]::AppActivate($p.Id); 'focused' }} else {{ 'not_found' }}"
-                ))
-                .await?
-            }
-            "send-keys" => {
-                let keys = first_str(&args, &["keys"])?.replace('\'', "''");
-                run_ps_silent(&format!(
-                    "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('{keys}'); 'sent'"
-                ))
-                .await?
-            }
-            "screenshot" => {
-                let out_path = args
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .map(|p| resolve_workspace_path(&ctx.workspace_dir, p))
-                    .transpose()?
-                    .unwrap_or_else(|| std::env::temp_dir().join(format!("onethy-desktop-{}.png", uuid::Uuid::new_v4())));
-                let escaped = out_path.display().to_string().replace('\'', "''");
-                run_ps_silent(&format!(
-                    "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b=[System.Windows.Forms.SystemInformation]::VirtualScreen; $bmp=New-Object System.Drawing.Bitmap $b.Width,$b.Height; $g=[System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Left,$b.Top,0,0,$bmp.Size); $bmp.Save('{escaped}',[System.Drawing.Imaging.ImageFormat]::Png); $g.Dispose(); $bmp.Dispose(); '{escaped}'"
-                ))
-                .await?
-            }
-            other => return Err(ToolError::InvalidArgs(format!("unknown desktop_control action `{other}`"))),
-        };
-        Ok(ToolExecutionResult {
-            output: truncate_output(script),
-            is_error: false,
-        })
+        crate::desktop_control::execute_tool(args, &ctx.workspace_dir).await
     }
-}
-
-async fn run_ps_silent(script: &str) -> Result<String, ToolError> {
-    let mut cmd = Command::new("powershell.exe");
-    cmd.args(["-NoProfile", "-Command", script])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(0x0800_0000);
-    }
-    let out = cmd.output().await.map_err(|e| ToolError::Execution(e.to_string()))?;
-    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-    if !out.status.success() {
-        return Err(ToolError::Execution(if stderr.trim().is_empty() { stdout } else { stderr }));
-    }
-    Ok(stdout.trim().to_string())
 }
 
 struct OmniMemoryTool;

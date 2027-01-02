@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod gpu_browser;
+
 use onethy_core::ssh::SshManager;
 use onethy_core::OnethyEngine;
 use serde_json::{json, Value};
@@ -10,13 +13,55 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::Manager;
 
-
-
 struct DesktopState {
     server_url: String,
     engine: Option<Arc<OnethyEngine>>,
+    #[cfg(windows)]
+    gpu_browser: std::sync::Mutex<Option<Arc<gpu_browser::WebView2GpuBackend>>>,
     pending_deep_link: std::sync::Mutex<Option<String>>,
     zoom_level: std::sync::Mutex<f64>,
+}
+
+#[tauri::command]
+fn browser_gpu_bounds(
+    state: tauri::State<'_, DesktopState>,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    visible: bool,
+) -> bool {
+    #[cfg(windows)]
+    {
+        if let Ok(guard) = state.gpu_browser.lock() {
+            if let Some(ref gpu) = *guard {
+                gpu.update_viewport(x, y, width, height, visible);
+                return true;
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (state, x, y, width, height, visible);
+    }
+    false
+}
+
+#[tauri::command]
+fn browser_gpu_devtools(state: tauri::State<'_, DesktopState>) -> bool {
+    #[cfg(windows)]
+    {
+        if let Ok(guard) = state.gpu_browser.lock() {
+            if let Some(ref gpu) = *guard {
+                return gpu.open_devtools_active();
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = state;
+    }
+    false
 }
 
 #[tauri::command]
@@ -631,6 +676,28 @@ fn main() {
   } else {
     mountNativeChrome();
   }
+
+  // Failsafe: if the Browser iframe is unmounted/hidden by SolidJS without firing pagehide,
+  // automatically hide the native GPU child WebView2 so it never lingers over chat/files.
+  var lastParentGpuHidden = true;
+  setInterval(function() {
+    if (!window.__ONETHY_TAURI_INVOKE__) return;
+    var frames = document.querySelectorAll('iframe[src*="/api/browser/ui"]');
+    var anyVisible = false;
+    for (var i = 0; i < frames.length; i++) {
+      var r = frames[i].getBoundingClientRect();
+      if (r.width >= 32 && r.height >= 32 && frames[i].offsetParent !== null) {
+        anyVisible = true;
+        break;
+      }
+    }
+    if (!anyVisible && !lastParentGpuHidden) {
+      lastParentGpuHidden = true;
+      window.__ONETHY_TAURI_INVOKE__('browser_gpu_bounds', { x: 0, y: 0, width: 0, height: 0, visible: false }).catch(function(){});
+    } else if (anyVisible) {
+      lastParentGpuHidden = false;
+    }
+  }, 180);
 })();
 "#;
     let bridge_server_url = server_url.clone();
@@ -652,6 +719,8 @@ fn main() {
         .manage(DesktopState {
             server_url,
             engine: engine_opt,
+            #[cfg(windows)]
+            gpu_browser: std::sync::Mutex::new(None),
             pending_deep_link: std::sync::Mutex::new(initial_deep_link),
             zoom_level: std::sync::Mutex::new(1.0),
         })
@@ -659,8 +728,24 @@ fn main() {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_theme(Some(tauri::Theme::Dark));
             }
-            // Executor do navegador no processo desktop: heartbeat +
-            // fila da ponte, sem depender de global JS no painel.
+            // Attach native GPU child WebView2 (Chromium + direct CDP) browser backend on Windows
+            // for true 60/120 FPS hardware-accelerated browsing inside the side panel.
+            #[cfg(windows)]
+            {
+                let desktop_state = app.state::<DesktopState>();
+                if let Some(ref engine) = desktop_state.engine {
+                    let gpu = gpu_browser::WebView2GpuBackend::new(app.handle().clone());
+                    engine
+                        .browser()
+                        .set_backend(Arc::clone(&gpu) as Arc<dyn onethy_browser::BrowserBackend>);
+                    if let Ok(mut guard) = desktop_state.gpu_browser.lock() {
+                        *guard = Some(gpu);
+                    }
+                    eprintln!(
+                        "[browser] Attached native GPU WebView2 (Chromium + CDP) backend"
+                    );
+                }
+            }
 
             if std::env::var_os("ONETHY_DEV_MODE").is_none() {
                 let _ = onethy_core::v2_engine::register_deep_link_v2(None);
@@ -734,6 +819,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_server_url,
+            browser_gpu_bounds,
+            browser_gpu_devtools,
             desktop_window_drag,
             desktop_window_state,
             desktop_menu_action,
