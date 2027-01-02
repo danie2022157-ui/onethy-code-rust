@@ -820,10 +820,35 @@ impl BrowserBackend for WebView2GpuBackend {
         &self,
         tab_id: u64,
         method: &str,
-        params: Value,
+        mut params: Value,
         _session_id: Option<&str>,
     ) -> BrowserResult<Value> {
         let wv = self.tab_webview(tab_id)?;
+        // Chromium WebView2 suspends compositor frame production while ICoreWebView2Controller
+        // is hidden (IsVisible=FALSE), causing `Page.captureScreenshot` to hang until timeout
+        // whenever the Navegador side panel is closed or another tab is focused. Temporarily
+        // reveal the tab off-screen so DWM produces a fresh frame without flashing on screen.
+        let mut restore_after_screenshot: Option<Option<u64>> = None;
+        if method == "Page.captureScreenshot" {
+            if let Some(obj) = params.as_object_mut() {
+                obj.entry("fromSurface".to_string()).or_insert(json!(true));
+            }
+            let vp = self.viewport.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let currently_visible =
+                vp.visible && vp.active_tab_id == Some(tab_id) && vp.width >= 32.0 && vp.height >= 32.0;
+            if !currently_visible {
+                let cap_w = vp.width.max(1280.0);
+                let cap_h = vp.height.max(800.0);
+                let offscreen = Rect {
+                    position: LogicalPosition::new(-32000.0, -32000.0).into(),
+                    size: LogicalSize::new(cap_w, cap_h).into(),
+                };
+                let _ = wv.set_bounds(offscreen);
+                let _ = wv.show();
+                restore_after_screenshot = Some(vp.active_tab_id);
+                tokio::time::sleep(Duration::from_millis(90)).await;
+            }
+        }
         let method_owned = method.to_string();
         let params_str = if params.is_null() {
             "{}".to_string()
@@ -890,12 +915,17 @@ impl BrowserBackend for WebView2GpuBackend {
                 send_err(format!("CallDevToolsProtocolMethod failed: {e}"));
             }
         })
-        .map_err(|e| BrowserError::Cdp {
-            method: method_owned.clone(),
-            message: format!("with_webview dispatch failed: {e}"),
+        .map_err(|e| {
+            if let Some(prev_active) = restore_after_screenshot.take() {
+                self.sync_tab_visibility_and_bounds(prev_active);
+            }
+            BrowserError::Cdp {
+                method: method_owned.clone(),
+                message: format!("with_webview dispatch failed: {e}"),
+            }
         })?;
 
-        match tokio::time::timeout(CDP_TIMEOUT, rx).await {
+        let result = match tokio::time::timeout(CDP_TIMEOUT, rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(BrowserError::Cdp {
                 method: method_owned,
@@ -905,7 +935,11 @@ impl BrowserBackend for WebView2GpuBackend {
                 "CDP `{method_owned}` timed out after {}s",
                 CDP_TIMEOUT.as_secs()
             ))),
+        };
+        if let Some(prev_active) = restore_after_screenshot {
+            self.sync_tab_visibility_and_bounds(prev_active);
         }
+        result
     }
 
     async fn upload_files(

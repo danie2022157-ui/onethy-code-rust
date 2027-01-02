@@ -223,7 +223,7 @@ impl TuiBackend {
             Self::Remote(remote) => {
                 let val: Value = remote
                     .http
-                    .get(remote.url(&format!("/api/session/{session_id}/message")))
+                    .get(remote.url(&format!("/api/session/{session_id}/message?order=asc&limit=500")))
                     .send()
                     .await?
                     .json()

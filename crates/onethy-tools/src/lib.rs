@@ -23,7 +23,9 @@ use tokio::process::Command;
 
 const MAX_READ_BYTES: usize = 256 * 1024;
 const MAX_OUTPUT_CHARS: usize = 24_000;
-const SHELL_TIMEOUT_SECS: u64 = 60;
+const SHELL_TIMEOUT_SECS: u64 = 120;
+const MAX_SHELL_TIMEOUT_SECS: u64 = 600;
+const MAX_CAPTURE_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Error)]
 pub enum ToolError {
@@ -694,19 +696,111 @@ impl Tool for GrepTool {
 }
 
 pub(crate) async fn run_process(program: &str, args: &[&str], cwd: &Path) -> Result<ToolExecutionResult, ToolError> {
+    run_process_with_timeout(program, args, cwd, SHELL_TIMEOUT_SECS).await
+}
+
+pub(crate) async fn run_process_with_timeout(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    timeout_secs: u64,
+) -> Result<ToolExecutionResult, ToolError> {
+    use tokio::io::AsyncReadExt;
+
     let mut cmd = Command::new(program);
     cmd.args(args)
         .current_dir(cwd)
-        .stdin(std::process::Stdio::null());
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .env("GIT_PAGER", "cat")
+        .env("PAGER", "cat")
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
+        .env("AGENT", "1")
+        .env("ONETHYCODE", "1");
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
-    let output = tokio::time::timeout(Duration::from_secs(SHELL_TIMEOUT_SECS), cmd.output())
-        .await
-        .map_err(|_| ToolError::Execution("command timed out".to_string()))?
-        .map_err(|e| ToolError::Execution(e.to_string()))?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| ToolError::Execution(e.to_string()))?;
+    let pid = child.id();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_buf = Arc::new(tokio::sync::Mutex::new(Vec::<u8>::new()));
+    let stderr_buf = Arc::new(tokio::sync::Mutex::new(Vec::<u8>::new()));
+
+    let out_acc = Arc::clone(&stdout_buf);
+    let out_task = tokio::spawn(async move {
+        if let Some(mut reader) = stdout_pipe {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = reader.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                let mut guard = out_acc.lock().await;
+                if guard.len() < MAX_CAPTURE_BYTES {
+                    let take = n.min(MAX_CAPTURE_BYTES - guard.len());
+                    guard.extend_from_slice(&chunk[..take]);
+                }
+            }
+        }
+    });
+
+    let err_acc = Arc::clone(&stderr_buf);
+    let err_task = tokio::spawn(async move {
+        if let Some(mut reader) = stderr_pipe {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = reader.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                let mut guard = err_acc.lock().await;
+                if guard.len() < MAX_CAPTURE_BYTES {
+                    let take = n.min(MAX_CAPTURE_BYTES - guard.len());
+                    guard.extend_from_slice(&chunk[..take]);
+                }
+            }
+        }
+    });
+
+    let wait_res = tokio::time::timeout(Duration::from_secs(timeout_secs.max(1)), child.wait()).await;
+    let timed_out = wait_res.is_err();
+    let status = match wait_res {
+        Ok(Ok(st)) => Some(st),
+        Ok(Err(e)) => return Err(ToolError::Execution(e.to_string())),
+        Err(_) => {
+            #[cfg(windows)]
+            if let Some(pid) = pid {
+                let mut kill_tree = std::process::Command::new("taskkill.exe");
+                kill_tree.args(["/T", "/F", "/PID", &pid.to_string()]);
+                kill_tree
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                {
+                    use std::os::windows::process::CommandExt;
+                    kill_tree.creation_flags(0x0800_0000);
+                }
+                let _ = kill_tree.status();
+            }
+            let _ = child.kill().await;
+            None
+        }
+    };
+
+    let _ = tokio::time::timeout(Duration::from_millis(350), out_task).await;
+    let _ = tokio::time::timeout(Duration::from_millis(350), err_task).await;
+
+    let stdout_bytes = stdout_buf.lock().await;
+    let stderr_bytes = stderr_buf.lock().await;
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
     let mut combined = String::new();
     if !stdout.is_empty() {
         combined.push_str(&stdout);
@@ -717,14 +811,40 @@ pub(crate) async fn run_process(program: &str, args: &[&str], cwd: &Path) -> Res
         }
         combined.push_str(&stderr);
     }
-    let code = output.status.code().unwrap_or(-1);
-    if !output.status.success() && combined.trim().is_empty() {
+
+    if timed_out {
+        let notice = format!(
+            "Command exceeded timeout of {timeout_secs}s. Retry with a larger `timeout` or break into smaller steps."
+        );
+        if combined.trim().is_empty() {
+            return Err(ToolError::Execution(notice));
+        }
+        combined.push_str("\n\n");
+        combined.push_str(&notice);
+        return Ok(ToolExecutionResult {
+            output: truncate_output(combined),
+            is_error: true,
+        });
+    }
+
+    let ok = status.is_some_and(|s| s.success());
+    let code = status.and_then(|s| s.code()).unwrap_or(-1);
+    if !ok && combined.trim().is_empty() {
         combined = format!("Command exited with status {code}");
     }
     Ok(ToolExecutionResult {
         output: truncate_output(combined),
-        is_error: !output.status.success(),
+        is_error: !ok,
     })
+}
+
+fn encode_powershell_utf16le(script: &str) -> String {
+    use base64::Engine as _;
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode(&bytes)
 }
 
 struct ShellTool;
@@ -735,14 +855,16 @@ impl Tool for ShellTool {
         ToolDefinition {
             name: "shell".to_string(),
             description: if cfg!(windows) {
-                "Execute a Windows PowerShell command (or WSL command when `wsl_distro` is set) in the workspace directory. Prefer ';' over '&&' to chain PowerShell commands.".to_string()
+                "Execute a Windows PowerShell command (or WSL command when `wsl_distro` is set) in the workspace directory. Prefer ';' over '&&' to chain PowerShell commands. Defaults to 120s timeout; pass `timeout` (seconds or ms) for longer builds.".to_string()
             } else {
-                "Execute a shell command in the workspace directory.".to_string()
+                "Execute a shell command in the workspace directory. Defaults to 120s timeout.".to_string()
             },
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "command": { "type": "string" },
+                    "workdir": { "type": "string", "description": "Optional working directory relative to workspace." },
+                    "timeout": { "type": "integer", "description": "Optional timeout in seconds (<=600) or milliseconds (>600, max 600000). Defaults to 120s." },
                     "wsl_distro": { "type": "string", "description": "Optional WSL distribution name (or 'default') to execute inside WSL on Windows." }
                 },
                 "required": ["command"]
@@ -753,6 +875,29 @@ impl Tool for ShellTool {
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
         let command = require_str(&args, "command")?;
+        let cwd = match args
+            .get("workdir")
+            .or_else(|| args.get("cwd"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(rel) => resolve_workspace_path(&ctx.workspace_dir, rel)?,
+            None => ctx.workspace_dir.clone(),
+        };
+        let timeout_secs = args
+            .get("timeout")
+            .and_then(Value::as_u64)
+            .map(|raw| {
+                let secs = if raw > MAX_SHELL_TIMEOUT_SECS {
+                    raw.div_ceil(1000)
+                } else {
+                    raw
+                };
+                secs.clamp(1, MAX_SHELL_TIMEOUT_SECS)
+            })
+            .unwrap_or(SHELL_TIMEOUT_SECS);
+
         if let Some(distro) = args
             .get("wsl_distro")
             .and_then(Value::as_str)
@@ -768,7 +913,7 @@ impl Tool for ShellTool {
                 wsl_args["distro"] = json!(distro);
             }
             let res = bridge
-                .platform_op("wsl.exec", ctx.session_id.as_deref(), &ctx.workspace_dir, wsl_args)
+                .platform_op("wsl.exec", ctx.session_id.as_deref(), &cwd, wsl_args)
                 .await
                 .map_err(ToolError::Execution)?;
             return Ok(ToolExecutionResult {
@@ -792,26 +937,49 @@ impl Tool for ShellTool {
                 }
                 probe.status().is_ok_and(|s| s.success())
             });
-            let wrapped = format!(
-                "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding; {command}"
-            );
+            // Wrap [Console]::OutputEncoding in try/catch because production OnethyCode.exe runs
+            // under windows_subsystem="windows" (no console handle), and place the user command on
+            // its own line via -EncodedCommand (UTF-16LE base64) so multi-line here-strings (@'...'@),
+            // embedded quotes, and UTF-8 accents never get mangled by Win32 CLI quoting.
+            let build_script = |cmd_body: &str| {
+                format!(
+                    "try {{ [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) }} catch {{}}; $OutputEncoding = [System.Text.UTF8Encoding]::new($false); $ProgressPreference = 'SilentlyContinue'\n{cmd_body}"
+                )
+            };
+            let encoded = encode_powershell_utf16le(&build_script(command));
             if use_pwsh {
-                return run_process("pwsh.exe", &["-NoProfile", "-Command", &wrapped], &ctx.workspace_dir).await;
+                return run_process_with_timeout(
+                    "pwsh.exe",
+                    &["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded],
+                    &cwd,
+                    timeout_secs,
+                )
+                .await;
             }
-            let res = run_process("powershell.exe", &["-NoProfile", "-Command", &wrapped], &ctx.workspace_dir).await?;
+            let res = run_process_with_timeout(
+                "powershell.exe",
+                &["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded],
+                &cwd,
+                timeout_secs,
+            )
+            .await?;
             if res.is_error
                 && command.contains("&&")
                 && (res.output.contains("'&&'") || res.output.contains("InvalidEndOfLine"))
             {
                 let rewritten = rewrite_unquoted_and_chain(command);
-                let retry_wrapped = format!(
-                    "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding; {rewritten}"
-                );
-                return run_process("powershell.exe", &["-NoProfile", "-Command", &retry_wrapped], &ctx.workspace_dir).await;
+                let retry_encoded = encode_powershell_utf16le(&build_script(&rewritten));
+                return run_process_with_timeout(
+                    "powershell.exe",
+                    &["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", &retry_encoded],
+                    &cwd,
+                    timeout_secs,
+                )
+                .await;
             }
             Ok(res)
         } else {
-            run_process("sh", &["-lc", command], &ctx.workspace_dir).await
+            run_process_with_timeout("sh", &["-lc", command], &cwd, timeout_secs).await
         }
     }
 }
@@ -1118,6 +1286,19 @@ mod tests {
             .expect("shell");
         assert!(!res.is_error);
         assert!(res.output.contains("onethy-rust-ok"));
+
+        // Verify multi-line PowerShell here-string with quotes and UTF-8 accents works cleanly
+        #[cfg(windows)]
+        {
+            let here_cmd = "@'\nlinha \"com aspas\" e acentuação café\n'@";
+            let res2 = registry
+                .call("shell", json!({ "command": here_cmd }), &ctx)
+                .await
+                .expect("here-string shell");
+            assert!(!res2.is_error, "here-string failed: {}", res2.output);
+            assert!(res2.output.contains("com aspas"), "unexpected: {}", res2.output);
+            assert!(res2.output.contains("café"), "utf-8 mangled: {}", res2.output);
+        }
         let _ = fs::remove_dir_all(root);
     }
 }

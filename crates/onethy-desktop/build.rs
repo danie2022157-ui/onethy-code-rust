@@ -1,3 +1,33 @@
 fn main() {
-    tauri_build::build()
+    tauri_build::try_build(
+        tauri_build::Attributes::new().app_manifest(
+            tauri_build::AppManifest::new().commands(&[
+                "get_server_url",
+                "browser_gpu_bounds",
+                "browser_gpu_devtools",
+                "desktop_window_drag",
+                "desktop_window_state",
+                "desktop_menu_action",
+                "pick_directory",
+                "pick_files",
+                "open_path",
+                "reveal_path",
+                "open_external",
+                "read_logs",
+                "export_debug_logs",
+                "ssh_list_hosts",
+                "ssh_list_tunnels",
+                "ssh_connect",
+                "ssh_disconnect",
+                "check_updates",
+                "download_update",
+                "apply_update",
+                "daemon_service_status",
+                "send_notification",
+                "register_deep_link",
+                "take_pending_deep_link",
+            ]),
+        ),
+    )
+    .expect("failed to run tauri-build");
 }

@@ -1171,6 +1171,9 @@ impl OnethyEngine {
     }
 
     pub fn interrupt_session_v2(&self, session_id: &str) {
+        let _ = self
+            .goals
+            .set_status_for_session(session_id, "paused", "Objetivo pausado pelo usuário.");
         let aborted = if let Some(handle) = self.v2.active_runs.write().expect("runs").remove(session_id) {
             handle.abort();
             true
@@ -1744,12 +1747,29 @@ impl OnethyEngine {
             system_prompt.push_str("\n\n");
             system_prompt.push_str(onethy_storage::v2_store::GRILL_ME_SYSTEM_DIRECTIVE);
         }
+        let goal_mode_active = self.goals.has_running_for_session(session_id) || {
+            let t = latest_user_prompt.trim_start();
+            t.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("/goal ") || p.eq_ignore_ascii_case("/goal\n"))
+                || t.starts_with("[Goal ")
+        };
+        if goal_mode_active {
+            system_prompt.push_str(
+                "\n\n## Persistent /goal Autonomous Mode\n\
+                 You are operating in persistent `/goal` mode.\n\
+                 - NEVER stop early just to announce or narrate what you are going to click, type, inspect, or try next — invoke the tool immediately in this same step.\n\
+                 - Keep working across steps and verifying visually/programmatically until the ENTIRE goal is accomplished.\n\
+                 - Only return a final text-only response when you are 100% finished (include `[GOAL_DONE]` at the end) OR when you genuinely hit a blocker that requires human action such as login, 2FA, CAPTCHA, or a decision (include `[GOAL_BLOCKED]` at the end and explain clearly what you need).",
+            );
+        }
         #[cfg(windows)]
         {
             system_prompt.push_str(
                 "\n\nNative Windows Desktop Control: `desktop_control` is built directly into OnethyCode (Win32 + UI Automation, no MCP or external packages required). Use it whenever the user asks to view/control Windows apps, click, type, press hotkeys, inspect UIA `@eN` elements, manage windows/processes, read/write clipboard, or take desktop screenshots (screenshots automatically attach for vision).",
             );
         }
+        system_prompt.push_str(
+            "\n\nExecution discipline: Never end a response merely narrating what you plan to inspect, edit, click, or run next — invoke the tool directly in the same step and continue until the requested task is completed or genuinely blocked on user input.",
+        );
         // Fire before_prompt hooks (non-blocking) when enabled hooks match
         let turn_hooks = self.hooks_v2(Some(ws_path));
         if !turn_hooks.is_empty() {
@@ -1802,6 +1822,10 @@ impl OnethyEngine {
 
         let mut step = 0usize;
         let mut empty_retries = 0usize;
+        let mut stream_retries = 0usize;
+        let mut midstream_continues = 0usize;
+        let mut continuation_nudges = 0usize;
+        let mut pending_continuation_nudge: Option<String> = None;
         while step < max_steps {
             step += 1;
             let history_v2 = self
@@ -1828,7 +1852,16 @@ impl OnethyEngine {
             } else {
                 step_tools.clone()
             };
-            let history = convert_v2_to_completion_messages(session_id, &history_v2);
+            let mut history = convert_v2_to_completion_messages(session_id, &history_v2);
+            if let Some(nudge) = pending_continuation_nudge.take() {
+                history.push(Message {
+                    id: format!("msg_nudge_{step}"),
+                    session_id: session_id.to_string(),
+                    role: MessageRole::User,
+                    parts: vec![ContentPart::Text { text: nudge }],
+                    created_at: chrono::Utc::now(),
+                });
+            }
             let estimated_input_tokens: u64 = {
                 let mut chars = system_prompt.chars().count();
                 for msg in &history {
@@ -2075,8 +2108,39 @@ impl OnethyEngine {
             let mut usage_cache_read: u64 = 0;
             let mut usage_cache_write: u64 = 0;
             let mut pending_calls: Vec<(String, String, Value)> = Vec::new();
+            let mut stream_retry_needed: Option<String> = None;
+            let mut stream_continue_needed = false;
 
-            while let Some(item) = stream.next().await {
+            loop {
+                let next_chunk = tokio::time::timeout(
+                    std::time::Duration::from_secs(90),
+                    stream.next(),
+                )
+                .await;
+                let item = match next_chunk {
+                    Ok(Some(item)) => item,
+                    Ok(None) => break,
+                    Err(_) => {
+                        let msg = format!(
+                            "Stream stalled for >90s without receiving chunks from {}/{}",
+                            model_ref.provider_id, model_ref.id
+                        );
+                        tracing::warn!("[llm] {msg}");
+                        if total_text_chars == 0 && pending_calls.is_empty() && stream_retries < 1 {
+                            stream_retries += 1;
+                            stream_retry_needed = Some(msg);
+                            break;
+                        }
+                        if total_text_chars > 0 || !pending_calls.is_empty() {
+                            // Keep whatever was already streamed and finish cleanly instead of hanging forever.
+                            break;
+                        }
+                        return Err(format!(
+                            "O provedor {}/{} travou sem responder por mais de 90s. Tente novamente ou troque de modelo.",
+                            model_ref.provider_id, model_ref.id
+                        ));
+                    }
+                };
                 match item {
                     Ok(StreamDelta::ReasoningDelta(delta)) => {
                         if text_open {
@@ -2262,6 +2326,67 @@ impl OnethyEngine {
                     Ok(StreamDelta::Done) => {}
                     Err(e) => {
                         let raw = e.to_string();
+                        let lower = raw.to_ascii_lowercase();
+                        let is_transient = raw.contains("status 429")
+                            || raw.contains("status 500")
+                            || raw.contains("status 502")
+                            || raw.contains("status 503")
+                            || raw.contains("status 504")
+                            || raw.contains("status 529")
+                            || lower.contains("internalservererror")
+                            || lower.contains("overloaded")
+                            || lower.contains("bad gateway")
+                            || lower.contains("service unavailable")
+                            || lower.contains("error decoding response body")
+                            || lower.contains("http error:")
+                            || lower.contains("connection reset")
+                            || lower.contains("connection closed")
+                            || lower.contains("broken pipe")
+                            || lower.contains("unexpected eof")
+                            || lower.contains("incomplete message")
+                            || lower.contains("stream closed")
+                            || lower.contains("timed out")
+                            || lower.contains("body error");
+                        if is_transient
+                            && total_text_chars == 0
+                            && pending_calls.is_empty()
+                            && stream_retries < 3
+                        {
+                            stream_retries += 1;
+                            tracing::warn!(
+                                "[llm] Transient stream error provider={} model={} (retry {}/3): {}",
+                                model_ref.provider_id,
+                                model_ref.id,
+                                stream_retries,
+                                raw
+                            );
+                            stream_retry_needed = Some(raw);
+                            break;
+                        }
+                        if is_transient && !pending_calls.is_empty() {
+                            tracing::warn!(
+                                "[llm] Transient stream error after {} tool call(s) received; executing received calls: {}",
+                                pending_calls.len(),
+                                raw
+                            );
+                            break;
+                        }
+                        if is_transient
+                            && total_text_chars > 0
+                            && pending_calls.is_empty()
+                            && midstream_continues < 2
+                        {
+                            midstream_continues += 1;
+                            stream_continue_needed = true;
+                            tracing::warn!(
+                                "[llm] Transient stream drop mid-response provider={} model={} (continue {}/2): {}",
+                                model_ref.provider_id,
+                                model_ref.id,
+                                midstream_continues,
+                                raw
+                            );
+                            break;
+                        }
                         tracing::error!(
                             "[llm] Stream error provider={} model={}: {}",
                             model_ref.provider_id,
@@ -2272,6 +2397,39 @@ impl OnethyEngine {
                     }
                 }
             }
+
+            if let Some(_retry_reason) = stream_retry_needed {
+                if reasoning_open {
+                    self.emit_v2(
+                        "session.reasoning.ended",
+                        Some(&dir),
+                        json!({
+                            "sessionID": session_id,
+                            "assistantMessageID": assistant_id,
+                            "ordinal": reasoning_ordinal,
+                            "text": reasoning_buf
+                        }),
+                    );
+                }
+                self.emit_v2(
+                    "session.step.ended",
+                    Some(&dir),
+                    json!({
+                        "sessionID": session_id,
+                        "assistantMessageID": assistant_id,
+                        "finish": "retry",
+                        "cost": 0.0
+                    }),
+                );
+                let backoff_ms = match stream_retries {
+                    1 => 1000,
+                    2 => 2500,
+                    _ => 5000,
+                };
+                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                continue;
+            }
+            stream_retries = 0;
 
             self.failover.record_success(
                 &model_ref.provider_id,
@@ -3104,6 +3262,14 @@ impl OnethyEngine {
             let snapshot = (!step_touched_files.is_empty()).then(|| AssistantSnapshotV2 {
                 files: step_touched_files.into_iter().collect(),
             });
+            let step_text_combined: String = parts
+                .iter()
+                .filter_map(|p| match p {
+                    AssistantContentPart::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
             let assistant_msg = PublicSessionMessage::Assistant {
                 id: assistant_id.clone(),
                 agent: agent_id.to_string(),
@@ -3148,15 +3314,67 @@ impl OnethyEngine {
             self.emit_v2("session.step.ended", Some(&dir), ended_payload);
 
             if pending_calls.is_empty() {
-                // If a model returned an empty/reasoning-only step right after tool execution
-                // (or dropped the stream before writing its answer), auto-continue up to 2 times
-                // instead of stopping silently mid-task.
+                // 0. If the provider stream dropped mid-response due to a transient network/body decode
+                // error (matching OpenCode's Outcome.Continue), seamlessly continue from partial output.
+                if stream_continue_needed {
+                    pending_continuation_nudge = Some(
+                        "A conexão com o provedor caiu no meio da resposta anterior. Continue exatamente de onde parou, executando as ferramentas necessárias ou concluindo a resposta sem repetir o que já foi escrito.".to_string(),
+                    );
+                    continue;
+                }
+                // 1. If a model returned an empty/reasoning-only step right after tool execution
+                // (or dropped the stream before writing its answer), auto-continue up to 2 times.
                 if total_text_chars == 0 && step > 1 && empty_retries < 2 {
                     empty_retries += 1;
                     tracing::info!(
                         "[llm] Empty assistant step {} after tools (retry {}/2); continuing automatically",
                         step,
                         empty_retries
+                    );
+                    pending_continuation_nudge = Some(
+                        "Continue executing the next required tool step or provide the completed result.".to_string(),
+                    );
+                    continue;
+                }
+                // 2. If the model narrated its next planned action in prose ("Vou começar a editar...",
+                // "Vou substituir...", "Vou tentar clicar...", "Primeiro, vou...", "Let me click...")
+                // without emitting any tool call — even on Step 1 — nudge it in-memory to actually
+                // call the tool instead of stopping mid-work!
+                let has_tools = !step_tools.is_empty();
+                let is_unfinished_narration = has_tools
+                    && !latest_user_greeting
+                    && continuation_nudges < 12
+                    && looks_like_unfinished_narration(&step_text_combined);
+                if is_unfinished_narration {
+                    continuation_nudges += 1;
+                    tracing::info!(
+                        "[llm] Unfinished narration without tool call at step {} (nudge {}/12); forcing execution",
+                        step,
+                        continuation_nudges
+                    );
+                    pending_continuation_nudge = Some(
+                        "Você descreveu o próximo passo em texto sem chamar nenhuma ferramenta. Execute AGORA a próxima ação chamando a ferramenta apropriada (ex.: `desktop_control`, `browser`, `shell`, `edit_file`) sem apenas narrar o que vai fazer.".to_string(),
+                    );
+                    continue;
+                }
+                // 3. In active /goal mode, keep pushing until the model explicitly finishes with
+                // [GOAL_DONE], reports a human blocker with [GOAL_BLOCKED], or asks a question.
+                let trimmed_text = step_text_combined.trim();
+                let goal_still_open = goal_mode_active
+                    && has_tools
+                    && continuation_nudges < 16
+                    && !trimmed_text.contains("[GOAL_DONE]")
+                    && !trimmed_text.contains("[GOAL_BLOCKED]")
+                    && !trimmed_text.ends_with('?');
+                if goal_still_open {
+                    continuation_nudges += 1;
+                    tracing::info!(
+                        "[goal] Active /goal step {} stopped without [GOAL_DONE]/[GOAL_BLOCKED] (nudge {}/16); continuing",
+                        step,
+                        continuation_nudges
+                    );
+                    pending_continuation_nudge = Some(
+                        "Modo /goal ativo: continue executando as próximas ações com ferramentas até atingir 100% do objetivo. Só encerre com [GOAL_DONE] quando realmente concluir tudo, ou [GOAL_BLOCKED] se precisar de ação humana (login/2FA/CAPTCHA/decisão).".to_string(),
                     );
                     continue;
                 }
@@ -5680,32 +5898,120 @@ impl OnethyEngine {
                         );
                     }
                 } else {
-                    let _ = engine
-                        .goals
-                        .record_iteration(&goal_id, "prompted", "Iteração de objetivo admitida.");
-                    if engine.store.get_session_v2(&goal.session_id).ok().flatten().is_some() {
-                        let prompt = format!(
-                            "[Goal {} - Iteração {}/{}]\nObjetivo: {}\n\nContinue executando e validando até concluir 100%.",
-                            goal.id,
-                            goal.current_iteration + 1,
-                            goal.max_iterations,
-                            goal.objective
+                    if engine.store.get_session_v2(&goal.session_id).ok().flatten().is_none() {
+                        let _ = engine.goals.set_status(
+                            &goal_id,
+                            "cancelled",
+                            Some("Sessão associada não encontrada."),
                         );
-                        let _ = engine.prompt_v2(
-                            &goal.session_id,
-                            PromptRequestV2 {
-                                text: prompt,
-                                resume: Some(true),
-                                ..Default::default()
-                            },
-                        );
+                        return;
                     }
-                    let _ = engine.goals.set_status(
+                    // Wait for any active turn on this session to complete before checking status
+                    // or launching the next autonomous iteration.
+                    loop {
+                        let still_running_goal = engine
+                            .goals
+                            .get(&goal_id)
+                            .is_some_and(|g| g.status == "running");
+                        if !still_running_goal {
+                            return;
+                        }
+                        let session_busy = engine
+                            .v2
+                            .active_runs
+                            .read()
+                            .map(|r| r.contains_key(&goal.session_id))
+                            .unwrap_or(false);
+                        if !session_busy {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                    }
+
+                    // After at least 1 iteration has run, check whether the session completed,
+                    // blocked on user input, or was interrupted by the user.
+                    if goal.current_iteration > 0 {
+                        if let Ok(Some(sess)) = engine.store.get_session_v2(&goal.session_id) {
+                            if sess.outcome.as_deref() == Some("interrupted") {
+                                let _ = engine.goals.set_status(
+                                    &goal_id,
+                                    "paused",
+                                    Some("Interrompido pelo usuário."),
+                                );
+                                return;
+                            }
+                        }
+                        let last_text = engine
+                            .store
+                            .list_messages_v2(&goal.session_id)
+                            .ok()
+                            .and_then(|msgs| {
+                                msgs.into_iter().rev().find_map(|m| match m {
+                                    PublicSessionMessage::Assistant { content, .. } => {
+                                        let txt = content
+                                            .into_iter()
+                                            .filter_map(|p| match p {
+                                                AssistantContentPart::Text { text } => Some(text),
+                                                _ => None,
+                                            })
+                                            .collect::<Vec<_>>()
+                                            .join("\n");
+                                        (!txt.trim().is_empty()).then_some(txt)
+                                    }
+                                    _ => None,
+                                })
+                            })
+                            .unwrap_or_default();
+                        if last_text.contains("[GOAL_DONE]") {
+                            let _ = engine.goals.record_iteration(
+                                &goal_id,
+                                "passed",
+                                "Objetivo concluído com sucesso.",
+                            );
+                            let _ = engine.goals.set_status(
+                                &goal_id,
+                                "completed",
+                                Some("Objetivo concluído!"),
+                            );
+                            return;
+                        }
+                        if last_text.contains("[GOAL_BLOCKED]") || last_text.trim_end().ends_with('?') {
+                            let _ = engine.goals.set_status(
+                                &goal_id,
+                                "paused",
+                                Some("Aguardando ação/resposta do usuário."),
+                            );
+                            return;
+                        }
+                    }
+
+                    let _ = engine.goals.record_iteration(
                         &goal_id,
-                        "completed",
-                        Some("Objetivo admitido na sessão."),
+                        "prompted",
+                        "Iteração autônoma de objetivo em execução.",
                     );
-                    return;
+                    let iter_num = goal.current_iteration + 1;
+                    let prompt = if iter_num == 1 {
+                        format!(
+                            "[Goal {} - Iteração {}/{}]\nObjetivo: {}\n\nExecute todos os passos de forma autônoma usando ferramentas até concluir 100%. Nunca pare apenas narrando o próximo clique/ação. Ao terminar de fato, finalize com [GOAL_DONE] (ou [GOAL_BLOCKED] se precisar de ação humana).",
+                            goal.id, iter_num, goal.max_iterations, goal.objective
+                        )
+                    } else {
+                        format!(
+                            "[Goal {} - Iteração {}/{}]\nObjetivo: {}\n\nContinue exatamente de onde parou usando ferramentas até atingir 100% do objetivo. Só finalize com [GOAL_DONE] quando realmente concluir tudo (ou [GOAL_BLOCKED] se precisar de ação humana).",
+                            goal.id, iter_num, goal.max_iterations, goal.objective
+                        )
+                    };
+                    let _ = engine.prompt_v2(
+                        &goal.session_id,
+                        PromptRequestV2 {
+                            text: prompt,
+                            resume: Some(true),
+                            ..Default::default()
+                        },
+                    );
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    continue;
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(12)).await;
             }
@@ -6616,6 +6922,15 @@ fn friendly_provider_error(raw: &str) -> String {
     if lower.contains("operation timed out") || lower.contains("timed out") {
         return "Tempo esgotado ao conectar com o provedor. Verifique sua internet/proxy ou troque de provedor/modelo.".to_string();
     }
+    if lower.contains("error decoding response body")
+        || lower.contains("connection reset")
+        || lower.contains("unexpected eof")
+        || lower.contains("broken pipe")
+    {
+        return format!(
+            "A conexão de streaming com o provedor foi interrompida antes do fim da resposta após tentativas automáticas ({raw}). Envie \"continua\" ou tente novamente."
+        );
+    }
     if raw.contains("codex_model_not_supported")
         || lower.contains("not supported when using codex")
     {
@@ -7020,6 +7335,91 @@ fn normalize_rel_path(ws_path: &Path, raw: &str) -> Option<(String, PathBuf)> {
         .replace('\\', "/");
     let rel = rel.trim_start_matches("./").to_string();
     Some((rel, full))
+}
+
+fn looks_like_unfinished_narration(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("[GOAL_DONE]")
+        || trimmed.contains("[GOAL_BLOCKED]")
+        || trimmed.ends_with('?')
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    // Inspect the tail of the message where models typically narrate the unexecuted next step.
+    let tail = if lower.chars().count() > 420 {
+        let start = lower
+            .char_indices()
+            .rev()
+            .nth(420)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        &lower[start..]
+    } else {
+        lower.as_str()
+    };
+    const PHRASES: &[&str] = &[
+        "vou tentar",
+        "vou clicar",
+        "vou continuar",
+        "vou fazer",
+        "vou editar",
+        "vou começar",
+        "vou comecar",
+        "vou substituir",
+        "vou remover",
+        "vou corrigir",
+        "vou criar",
+        "vou atualizar",
+        "vou aplicar",
+        "vou ler",
+        "vou analisar",
+        "vou implementar",
+        "vou rodar",
+        "vou iniciar",
+        "vou alterar",
+        "vou ajustar",
+        "começando pelo",
+        "comecando pelo",
+        "primeiro, vou",
+        "primeiro vou",
+        "agora vou",
+        "em seguida vou",
+        "próximo passo",
+        "proximo passo",
+        "deixa eu ",
+        "vou abrir",
+        "vou verificar",
+        "vou checar",
+        "vou testar",
+        "vou executar",
+        "vou procurar",
+        "vou navegar",
+        "vou digitar",
+        "vou pressionar",
+        "vou focar",
+        "let me ",
+        "i will now",
+        "i'll now",
+        "i will edit",
+        "i'll edit",
+        "i will update",
+        "i'll update",
+        "i will fix",
+        "i'll fix",
+        "i will start",
+        "i'll start",
+        "i am going to ",
+        "i'm going to ",
+        "next, i will",
+        "next, i'll",
+        "next i will",
+        "next i'll",
+        "voy a ",
+        "ahora voy a",
+    ];
+    PHRASES.iter().any(|p| tail.contains(p))
 }
 
 fn is_parallel_readonly_tool(name: &str, args: &Value) -> bool {

@@ -4,7 +4,38 @@
   "description": "Default OnethyCode Tauri v2 desktop capability",
   "windows": ["main"],
   "remote": {
-    "urls": ["http://127.0.0.1:*", "http://localhost:*"]
+    "urls": [
+      "http://127.0.0.1:*",
+      "http://127.0.0.1:*/*",
+      "http://localhost:*",
+      "http://localhost:*/*"
+    ]
   },
-  "permissions": ["core:default"]
+  "permissions": [
+    "core:default",
+    "allow-get-server-url",
+    "allow-browser-gpu-bounds",
+    "allow-browser-gpu-devtools",
+    "allow-desktop-window-drag",
+    "allow-desktop-window-state",
+    "allow-desktop-menu-action",
+    "allow-pick-directory",
+    "allow-pick-files",
+    "allow-open-path",
+    "allow-reveal-path",
+    "allow-open-external",
+    "allow-read-logs",
+    "allow-export-debug-logs",
+    "allow-ssh-list-hosts",
+    "allow-ssh-list-tunnels",
+    "allow-ssh-connect",
+    "allow-ssh-disconnect",
+    "allow-check-updates",
+    "allow-download-update",
+    "allow-apply-update",
+    "allow-daemon-service-status",
+    "allow-send-notification",
+    "allow-register-deep-link",
+    "allow-take-pending-deep-link"
+  ]
 }

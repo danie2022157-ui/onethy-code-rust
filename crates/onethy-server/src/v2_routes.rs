@@ -1414,13 +1414,27 @@ async fn session_command(
             _ => "start".to_string(),
         };
         let data = match action.as_str() {
-            "pause" => state.engine.goals.set_status(rest, "paused", Some("Objetivo pausado pelo usuário.")).map(|rec| serde_json::to_value(rec).unwrap_or(Value::Null)),
+            "pause" => {
+                if rest.is_empty() {
+                    let n = state.engine.goals.set_status_for_session(&id, "paused", "Objetivo pausado pelo usuário.");
+                    Some(json!({ "paused": n }))
+                } else {
+                    state.engine.goals.set_status(rest, "paused", Some("Objetivo pausado pelo usuário.")).map(|rec| serde_json::to_value(rec).unwrap_or(Value::Null))
+                }
+            }
             "resume" => {
                 let rec = state.engine.goals.set_status(rest, "running", Some("Objetivo retomado."));
                 if rec.is_some() { state.engine.spawn_goal_runner(rest.to_string()); }
                 rec.map(|rec| serde_json::to_value(rec).unwrap_or(Value::Null))
             }
-            "clear" | "cancel" | "stop" => state.engine.goals.set_status(rest, "cancelled", Some("Objetivo cancelado.")).map(|rec| serde_json::to_value(rec).unwrap_or(Value::Null)),
+            "clear" | "cancel" | "stop" => {
+                if rest.is_empty() {
+                    let n = state.engine.goals.set_status_for_session(&id, "cancelled", "Objetivo cancelado pelo usuário.");
+                    Some(json!({ "cancelled": n }))
+                } else {
+                    state.engine.goals.set_status(rest, "cancelled", Some("Objetivo cancelado.")).map(|rec| serde_json::to_value(rec).unwrap_or(Value::Null))
+                }
+            }
             "status" | "list" => Some(serde_json::to_value(state.engine.goals.list()).unwrap_or(Value::Null)),
             "start" => {
                 let objective = if first.eq_ignore_ascii_case("start") { rest } else { args };
@@ -1429,7 +1443,7 @@ async fn session_command(
                 }
                 let session = state.engine.get_session_v2(&id)?;
                 let directory = session.as_ref().map(|s| s.location.directory.as_str()).unwrap_or("");
-                let rec = state.engine.goals.create(&id, directory, objective, None, 8);
+                let rec = state.engine.goals.create(&id, directory, objective, None, 25);
                 state.engine.spawn_goal_runner(rec.id.clone());
                 Some(serde_json::to_value(rec).unwrap_or(Value::Null))
             }
@@ -1497,9 +1511,110 @@ async fn session_diff(
     Ok(Json(DataEnvelope { data: diffs }))
 }
 
+fn message_id_v2(m: &onethy_protocol::v2::PublicSessionMessage) -> &str {
+    match m {
+        onethy_protocol::v2::PublicSessionMessage::User { id, .. }
+        | onethy_protocol::v2::PublicSessionMessage::Assistant { id, .. }
+        | onethy_protocol::v2::PublicSessionMessage::Idle { id, .. }
+        | onethy_protocol::v2::PublicSessionMessage::AgentSwitched { id, .. }
+        | onethy_protocol::v2::PublicSessionMessage::ModelSwitched { id, .. }
+        | onethy_protocol::v2::PublicSessionMessage::System { id, .. }
+        | onethy_protocol::v2::PublicSessionMessage::Synthetic { id, .. }
+        | onethy_protocol::v2::PublicSessionMessage::Skill { id, .. } => id.as_str(),
+    }
+}
+
+fn message_type_v2(m: &onethy_protocol::v2::PublicSessionMessage) -> &'static str {
+    match m {
+        onethy_protocol::v2::PublicSessionMessage::User { .. } => "user",
+        onethy_protocol::v2::PublicSessionMessage::Assistant { .. } => "assistant",
+        onethy_protocol::v2::PublicSessionMessage::Idle { .. } => "idle",
+        onethy_protocol::v2::PublicSessionMessage::AgentSwitched { .. } => "agent-switched",
+        onethy_protocol::v2::PublicSessionMessage::ModelSwitched { .. } => "model-switched",
+        onethy_protocol::v2::PublicSessionMessage::System { .. } => "system",
+        onethy_protocol::v2::PublicSessionMessage::Synthetic { .. } => "synthetic",
+        onethy_protocol::v2::PublicSessionMessage::Skill { .. } => "skill",
+    }
+}
+
+fn paginate_messages_v2(
+    mut msgs: Vec<onethy_protocol::v2::PublicSessionMessage>,
+    order_param: Option<&str>,
+    limit_param: Option<usize>,
+    cursor_param: Option<&str>,
+    type_param: Option<&str>,
+) -> CursorPage<onethy_protocol::v2::PublicSessionMessage> {
+    if let Some(kind) = type_param.map(str::trim).filter(|s| !s.is_empty()) {
+        msgs.retain(|m| message_type_v2(m) == kind);
+    }
+
+    let decoded_cursor = cursor_param.and_then(|raw| {
+        let mut parts = raw.splitn(3, ':');
+        let ord = parts.next()?;
+        let dir = parts.next()?;
+        let id = parts.next()?;
+        if !matches!(ord, "asc" | "desc") || !matches!(dir, "next" | "previous") || id.is_empty() {
+            return None;
+        }
+        Some((ord, dir, id))
+    });
+
+    let order = decoded_cursor
+        .map(|(ord, _, _)| ord)
+        .or_else(|| order_param.filter(|o| matches!(*o, "asc" | "desc")))
+        .unwrap_or("desc");
+    let limit = limit_param.unwrap_or(50).clamp(1, 500);
+
+    // `msgs` arrives ascending (oldest -> newest). Flip to newest -> oldest for `order=desc`.
+    if order == "desc" {
+        msgs.reverse();
+    }
+
+    let total = msgs.len();
+    let (start, end) = match decoded_cursor {
+        Some((_, "next", target_id)) => {
+            if let Some(pos) = msgs.iter().position(|m| message_id_v2(m) == target_id) {
+                let s = (pos + 1).min(total);
+                let e = (s + limit).min(total);
+                (s, e)
+            } else {
+                (total, total)
+            }
+        }
+        Some((_, "previous", target_id)) => {
+            if let Some(pos) = msgs.iter().position(|m| message_id_v2(m) == target_id) {
+                let e = pos.min(total);
+                let s = e.saturating_sub(limit);
+                (s, e)
+            } else {
+                (0, 0)
+            }
+        }
+        _ => (0, limit.min(total)),
+    };
+
+    let page: Vec<_> = msgs.into_iter().skip(start).take(end.saturating_sub(start)).collect();
+    let previous = if start > 0 {
+        page.first().map(|m| format!("{order}:previous:{}", message_id_v2(m)))
+    } else {
+        None
+    };
+    let next = if end < total {
+        page.last().map(|m| format!("{order}:next:{}", message_id_v2(m)))
+    } else {
+        None
+    };
+
+    CursorPage {
+        data: page,
+        cursor: PageCursor { previous, next },
+    }
+}
+
 async fn session_messages(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    RawQuery(q): RawQuery,
 ) -> Result<Response, ApiError> {
     if state.engine.get_session_v2(&id)?.is_none() {
         return Ok(tagged_error(
@@ -1509,12 +1624,14 @@ async fn session_messages(
             format!("Session not found: {id}"),
         ));
     }
-    let data = state.engine.list_messages_v2(&id)?;
-    Ok(Json(CursorPage {
-        data,
-        cursor: PageCursor::default(),
-    })
-    .into_response())
+    let params = parse_query_params(q.as_deref());
+    let order = query_param(&params, "order");
+    let limit = query_param(&params, "limit").and_then(|s| s.parse::<usize>().ok());
+    let cursor = query_param(&params, "cursor");
+    let msg_type = query_param(&params, "type");
+    let msgs = state.engine.list_messages_v2(&id)?;
+    let page = paginate_messages_v2(msgs, order, limit, cursor, msg_type);
+    Ok(Json(page).into_response())
 }
 
 async fn session_message_get(
@@ -5177,6 +5294,64 @@ fn reveal_path_native(target: &str) -> bool {
     }
     #[cfg(not(windows))]
     {
-        std::process::Command::new("xdg-open").arg(target).spawn().is_ok()
+        let _ = target;
+        false
+    }
+}
+
+#[cfg(test)]
+mod message_pagination_tests {
+    use super::*;
+    use onethy_protocol::v2::{MessageTimeV2, PublicSessionMessage};
+
+    fn mk_user(id: &str, ts: i64) -> PublicSessionMessage {
+        PublicSessionMessage::User {
+            id: id.to_string(),
+            text: format!("msg {id}"),
+            files: None,
+            agents: None,
+            skills: None,
+            metadata: None,
+            time: MessageTimeV2 {
+                created: ts,
+                completed: Some(ts),
+                streamed: None,
+            },
+        }
+    }
+
+    #[test]
+    fn paginates_desc_and_asc_with_stable_cursors() {
+        let msgs = vec![
+            mk_user("m1", 100),
+            mk_user("m2", 200),
+            mk_user("m3", 300),
+            mk_user("m4", 400),
+            mk_user("m5", 500),
+        ];
+
+        // Default / order=desc returns newest first so UI `.toReversed()` gets chronological order
+        let p1 = paginate_messages_v2(msgs.clone(), Some("desc"), Some(2), None, None);
+        let ids1: Vec<&str> = p1.data.iter().map(message_id_v2).collect();
+        assert_eq!(ids1, vec!["m5", "m4"]);
+        assert!(p1.cursor.previous.is_none());
+        let next1 = p1.cursor.next.as_deref().expect("next cursor");
+
+        let p2 = paginate_messages_v2(msgs.clone(), None, Some(2), Some(next1), None);
+        let ids2: Vec<&str> = p2.data.iter().map(message_id_v2).collect();
+        assert_eq!(ids2, vec!["m3", "m2"]);
+        assert!(p2.cursor.previous.is_some());
+        let next2 = p2.cursor.next.as_deref().expect("second next cursor");
+
+        let p3 = paginate_messages_v2(msgs.clone(), None, Some(2), Some(next2), None);
+        let ids3: Vec<&str> = p3.data.iter().map(message_id_v2).collect();
+        assert_eq!(ids3, vec!["m1"]);
+        assert!(p3.cursor.next.is_none());
+
+        // order=asc returns oldest first
+        let asc = paginate_messages_v2(msgs, Some("asc"), Some(3), None, None);
+        let ids_asc: Vec<&str> = asc.data.iter().map(message_id_v2).collect();
+        assert_eq!(ids_asc, vec!["m1", "m2", "m3"]);
+        assert!(asc.cursor.next.is_some());
     }
 }

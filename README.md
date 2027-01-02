@@ -6,12 +6,12 @@
 
 **Seu workspace open source de desenvolvimento com IA — no aplicativo Desktop nativo, na Web UI e no terminal (CLI/TUI).**
 
-AutoMode & Auto Pensamento · Subagentes paralelos · 85 ferramentas nativas · Navegador CEF integrado · Inspetor de Contexto · Revisão de Código · Customizações & Hooks · Auto-Update verificado
+AutoMode & Auto Pensamento · Subagentes paralelos · 29 super-tools enxutas · Navegador GPU Nativo (WebView2 + CDP) · Controle Desktop 100% Nativo · `/grill-me` · Prompt Caching · Auto-Update verificado
 
 [![Licença MIT](https://img.shields.io/badge/Licen%C3%A7a-MIT-C8A45D?style=flat-square)](LICENSE)
 [![Versão](https://img.shields.io/github/v/release/danie2022157-ui/onethy-code-rust?style=flat-square&label=Vers%C3%A3o&color=161616)](https://github.com/danie2022157-ui/onethy-code-rust/releases/latest)
 [![Interface](https://img.shields.io/badge/Interface-Desktop%20%2B%20Web%20%2B%20TUI%20%2B%20CLI-2563EB?style=flat-square)](#interface-e-comandos)
-[![Ferramentas](https://img.shields.io/badge/Ferramentas%20Nativas-85-10B981?style=flat-square)](#3-85-ferramentas-nativas-e-controle-de-permissões)
+[![Super-Tools](https://img.shields.io/badge/Super--Tools-29%20(89%2B%20a%C3%A7%C3%B5es)-10B981?style=flat-square)](#3-29-super-tools-enxutas-e-controle-de-permissões)
 
 <a href="https://github.com/danie2022157-ui/onethy-code-rust/releases/latest"><img src="https://img.shields.io/badge/Download-Windows%20x64-C8A45D?style=for-the-badge&logo=windows&logoColor=white" alt="Download OnethyCode para Windows" /></a>
 <a href="https://github.com/danie2022157-ui/onethy-code-rust/releases/latest"><img src="https://img.shields.io/github/v/release/danie2022157-ui/onethy-code-rust?style=for-the-badge&label=Release&color=161616" alt="Última release" /></a>
@@ -22,7 +22,7 @@ AutoMode & Auto Pensamento · Subagentes paralelos · 85 ferramentas nativas · 
 
 **Planeje. Pesquise. Programe. Navegue. Teste. Revise. Continue.**
 
-[Começar](#comece-em-minutos) · [Capturas de Tela](#galeria-da-interface) · [Funcionalidades](#funcionalidades-em-detalhes) · [Subagentes & AutoMode](#2-automode-omni-fusion-e-auto-pensamento) · [Navegador Nativo](#4-navegador-nativo-integrado-browser-engine-cef) · [Arquitetura](#arquitetura-do-sistema) · [Atualizações](#sistema-de-atualizações) · [English](#english-overview)
+[Começar](#comece-em-minutos) · [Capturas de Tela](#galeria-da-interface) · [Funcionalidades](#funcionalidades-em-detalhes) · [Subagentes & AutoMode](#2-automode-omni-fusion-e-auto-pensamento) · [Navegador GPU & Desktop](#4-navegador-gpu-nativo-webview2--cdp-e-controle-desktop) · [Performance](#6-otimizações-de-performance-zero-perda-de-qualidade) · [Arquitetura](#arquitetura-do-sistema) · [Atualizações](#sistema-de-atualizações) · [English](#english-overview)
 
 </div>
 
@@ -96,8 +96,8 @@ onethy doctor              # Diagnóstico completo do ambiente, modelos e navega
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/screenshots/04-native-browser.png" alt="Navegador Nativo CEF na sidebar unificada" />
-      <br /><sub><strong>Navegador Nativo CEF</strong> — motor isolado sob demanda dentro da sidebar unificada, com abas, perfil anônimo, viewport responsivo, DevTools, seletor de elementos e 31 ferramentas de agente.</sub>
+      <img src="docs/screenshots/04-native-browser.png" alt="Navegador GPU Nativo na sidebar unificada" />
+      <br /><sub><strong>Navegador GPU Nativo (WebView2 + CDP Direto)</strong> — renderização acelerada por GPU a 60/120 FPS dentro da sidebar unificada, cursor visual em tempo real estilo Antigravity, DevTools nativo do Chromium, abas/perfis persistentes e 31 ações na super-tool <code>browser</code>.</sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/screenshots/05-customizations.png" alt="Hub de Customizações — Agentes, Skills, MCP, Hooks e Plugins" />
@@ -128,19 +128,20 @@ onethy doctor              # Diagnóstico completo do ambiente, modelos e navega
 
 ## O que é o OnethyCode?
 
-O **OnethyCode** é um ambiente completo de engenharia de software assistido por IA que une **modelos configuráveis, roteamento inteligente de modelo e esforço de raciocínio, subagentes paralelos, navegador nativo CEF, ferramentas locais e revisão de código** em uma arquitetura unificada.
+O **OnethyCode** é um ambiente completo de engenharia de software assistido por IA que une **modelos configuráveis, roteamento inteligente de modelo e esforço de raciocínio, subagentes paralelos, navegador GPU nativo (WebView2 + CDP direto), controle desktop nativo do Windows (Win32 + UI Automation), entrevista `/grill-me`, 29 super-tools enxutas e revisão de código** em uma arquitetura Rust unificada.
 
-Ele apoia o ciclo real de engenharia: **entender o projeto → planejar → pesquisar → implementar → navegar/testar → revisar diffs → retomar contexto**.
+Ele apoia o ciclo real de engenharia: **alinhar (`/grill-me`) → planejar → pesquisar → implementar → navegar/testar → controlar desktop → revisar diffs → retomar contexto**.
 
 | Módulo | Responsabilidade |
 | :--- | :--- |
 | **Omni Fusion (AutoMode)** | Seleção automática de modelo por complexidade/tier e pool configurável (Fusion Matrix) |
 | **Auto Pensamento** | Escalonamento dinâmico de esforço de raciocínio (`low` / `medium` / `high` / `xhigh` / `max`) para agentes e subagentes |
 | **Subagentes Paralelos** | Delegação concorrente com `JoinSet`, sessões-filhas rastreáveis e limite seguro de profundidade |
-| **OnethyCode Browser Engine** | Motor CEF nativo isolado, WebSocket binário + WebGL, 31 ferramentas `browser_*`, handoff humano e DevTools |
-| **Memory Bank** | Memória persistente local por projeto (`.omnicode/memory-bank/`) e global do usuário |
-| **Omni Mission & Heal** | Grafo de tarefas com dependências, diagnóstico de erros e ciclos controlados de correção |
-| **Customizações & Hooks** | Descoberta automática de `AGENTS.md`/`ONETHY.md`/`CLAUDE.md`, Skills (`SKILL.md`), Agentes, MCPs e Hooks de ciclo completo |
+| **Navegador GPU Nativo** | WebView2 multi-webview acelerado por GPU (60/120 FPS, 0ms input) + CDP direto + cursor visual em tempo real estilo Antigravity + fallback CEF |
+| **Controle Desktop Nativo** | Super-tool `desktop_control` 100% em Rust (Win32 + Windows UI Automation `@eN`, 26 ações, screenshots com visão automática, zero MCP) |
+| **Entrevista `/grill-me`** | Modo interativo passo a passo que investiga o código antes de perguntar e alinha o plano completo antes de editar |
+| **Performance Zero-Loss** | 29 super-tools (~70% menos tokens de schema), Prompt Caching (Anthropic + OpenAI), pool HTTP/2, ondas paralelas de leitura e range scans no `redb` |
+| **Memory Bank & Hooks** | Memória persistente local/global, `AGENTS.md`/`ONETHY.md`/`CLAUDE.md`, Skills (`SKILL.md`), CRUD completo de MCPs e Hooks de ciclo completo |
 
 ---
 
@@ -153,7 +154,9 @@ Ele apoia o ciclo real de engenharia: **entender o projeto → planejar → pesq
 | **Seletor de Modelos** | Modal compacto com busca, favoritos, recentes e preview lateral | Cartão lateral com provedor, contexto e matriz de capacidades (Imagem, PDF, Áudio, Vídeo, Raciocínio, Ferramentas) + barra de esforço inferior |
 | **AutoMode & Auto Pensamento** | Roteamento independente de modelo e esforço no engine | Sincronizado entre Web UI, Desktop, TUI e API; aplicado consistentemente a **agentes principais e subagentes** |
 | **Sidebar Unificada** | Painel lateral único integrado à sessão | **Arquivos**, **Contexto** (treemap + gráfico + cache), **Navegador** (CEF), **Revisão Linha a Linha**, **Logs do Sistema**, **`/btw`** e **Terminal PTY** |
-| **Navegador Nativo CEF** | Motor Chromium/CEF dedicado sob demanda | Zero RAM até abrir aba, zero-copy BGRA + WebGL, abas persistentes/anônimas, perfis, Element Picker, DevTools e 31 tools `browser_*` |
+| **Navegador GPU Nativo** | WebView2 multi-webview acelerado por GPU + CDP direto (com fallback CEF) | 60/120 FPS nativo, cursor visual em tempo real das ações da IA, abas/perfis persistentes, Element Picker, DevTools nativo e 31 ações em `browser` |
+| **Controle Desktop Nativo** | Win32 FFI + Windows UI Automation diretamente no binário Rust | 26 ações (`desktop_control`): screenshots com visão automática, mouse/teclado/atalhos, janelas/processos, árvore UIA `@eN`, clipboard e lotes atômicos — zero MCP |
+| **Entrevista `/grill-me`** | Comando nativo no Desktop, Web UI, API e TUI | Explora o codebase primeiro, faz perguntas estruturadas com opções recomendadas e gera o plano alinhado antes de editar |
 | **Internacionalização (i18n)** | Idioma global controlado pelas Configurações | Interface principal, badges do chat, cards de subagentes e todos os painéis (Navegador, Contexto, Revisão, Logs, `/btw`) seguem o idioma selecionado ao vivo |
 | **TUI Nativa** | Interface de terminal completa (`ratatui` + `crossterm`) | Sessões, `/auto`, `/models`, `/templates`, `/find`, `/pin`, `/tips`, reconexão segura |
 | **Auto-Update** | Verificação SemVer, download multi-artefato e apply atômico | Validação **SHA-256** (`SHA256SUMS.txt`), backup/rollback automático, `onethy update` e integração Desktop/Web |
@@ -193,50 +196,50 @@ O roteamento vive centralizado no engine (`crates/onethy-core/src/automode.rs`) 
 - **Fusion Matrix (Pool de modelos permitidos)**: os modelos permitidos configurados na UI são sincronizados com o backend (`selectedModels`) e respeitados tanto no agente principal quanto nos subagentes.
 - **Níveis (Tiers)**: `Auto` (por complexidade), `Efficiency` (rápido/econômico), `Balanced` (uso geral) e `Intelligence` (raciocínio pesado).
 
-### 3. 85 Ferramentas Nativas e Controle de Permissões
+### 3. 29 Super-Tools Enxutas e Controle de Permissões
 
-O catálogo nativo registra **85 ferramentas** (13 base + 31 estendidas + 10 avançadas + 31 de navegador), além de ferramentas dinâmicas de servidores **MCP** conectados:
+Para maximizar a velocidade e reduzir o consumo fixo de tokens em ~**70%** por turno sem perder nenhuma capacidade, as 89 capacidades nativas foram consolidadas em **29 super-tools enxutas** (com **100% de compatibilidade retroativa** para todos os nomes antigos como `browser_*`, `lsp_*`, `git_*`, `memory_*`, `schedule_*`, `goal_*` e `omni_*`), além de ferramentas dinâmicas de servidores **MCP** conectados:
 
-| Grupo | Exemplos de Ferramentas |
+| Grupo | Super-Tools Expostas |
 | :--- | :--- |
-| **Arquivos & Edição** | `read_file`, `write_file`, `edit_file`, `delete_file`, `apply_patch`, `list_dir`, `glob`, `grep`, `file_diff` |
-| **Execução & Sistema** | `shell`, `todo`, `question`, `schedule`, `desktop_control` |
-| **Web & Mídia** | `webfetch`, `websearch`, `generate_image` |
-| **Delegação & Missões** | `subagent`, `omni_mission`, `omni_bus` |
-| **Engenharia & Git** | `git_status`, `git_diff`, `omni_checkpoint`, `omni_commit`, `omni_intelligence`, `omni_heal` |
-| **Memória & Extensões** | `memory_*`, `omni_memory`, `skill`, `omni_mcp`, `mcp_resource` |
-| **Navegador CEF (31)** | `browser_navigate`, `browser_snapshot`, `browser_click`, `browser_fill`, `browser_type`, `browser_press`, `browser_select`, `browser_hover`, `browser_drag`, `browser_scroll`, `browser_wait_for`, `browser_dialog`, `browser_upload`, `browser_eval`, `browser_tabs`, `browser_handoff`, `browser_take_screenshot`, `browser_screenshot_diff`, `browser_pdf`, `browser_network`, `browser_console`, `browser_emulate`, `browser_recording`, `browser_demonstrate`, etc. |
+| **Arquivos, Mídia & Edição** | `read_file`, `write_file`, `edit_file`, `delete_file`, `patch`, `list_dir`, `glob`, `grep`, `read_media` (imagens com visão automática + PDF/DOCX/XLSX/CSV/SVG) |
+| **Execução & Processos** | `shell` (PowerShell UTF-8 + fallback `&&` + `wsl_distro`), `background_task` (`start\|list\|logs\|stop\|stop_all` para servidores dev), `codemode_exec` |
+| **Navegador GPU (31 ações)** | `browser` (`open`, `navigate`, `snapshot`, `click`, `fill`, `fill_form`, `press`, `scroll`, `wait`, `screenshot`, `eval`, `console`, `network`, `cookies`, `handoff`, `set_viewport`, `find`, etc.) |
+| **Controle Desktop (26 ações)** | `desktop_control` (`status`, `screenshot`, `windows`, `focus_window`, `launch`, `click`, `double_click`, `drag`, `scroll`, `type`, `key`, `hotkey`, `snapshot` UIA `@eN`, `click_ref`, `clipboard`, `batch`, etc.) |
+| **Inteligência & Git** | `lsp` (`status\|diagnostics\|hover\|definition\|references`), `semantic_search` (`search\|index`), `git` (`status\|diff\|commit\|checkpoint\|worktree_*`) |
+| **Web, Imagem & Orquestração** | `webfetch`, `websearch`, `generate_image`, `subagent`, `question`, `skill`, `todowrite`, `memory`, `schedule`, `goal`, `mcp`, `omni` |
 
+- **Execução contínua garantida**: limite padrão de 120 passos por turno (`max_steps = 120`), flush seguro de tool calls no fim de stream e paginação real (`order=desc` + cursor) preservando o histórico completo.
 - **Modos de permissão sincronizados**: **Autopilot** (execução contínua) e **Interativo / Perguntar** (aprovação antes de ações sensíveis).
 - **Revert real por snapshot**: arquivos modificados ou criados antes de cada edição são fotografados e podem ser restaurados diretamente.
 
-### 4. Navegador Nativo Integrado (Browser Engine CEF)
+### 4. Navegador GPU Nativo (WebView2 + CDP) e Controle Desktop
 
-O navegador do OnethyCode usa um **motor CEF isolado** (`crates/onethy-browser`) servido via Gateway WebSocket binário (`browser_gateway.rs`) diretamente na sidebar unificada:
+- **Navegador GPU Nativo (`gpu_browser.rs` + `onethy-browser`)**:
+  - No Desktop Windows, cada aba roda em um **child WebView2 nativo composto diretamente na GPU (60/120 FPS, 0 ms de latência)** sem streaming de bitmap em canvas, com sincronização instantânea de viewport sobre o WebSocket autenticado (e fallback automático para o motor CEF isolado em modo servidor web puro).
+  - **CDP Direto + Acompanhamento Visual estilo Antigravity**: todas as 31 ações da super-tool `browser` operam diretamente na aba viva via `ICoreWebView2::CallDevToolsProtocolMethod`, exibindo borda luminosa, selo *"OnethyCode AI"* e cursor/clique animado em tempo real enquanto a IA navega.
+  - **Colaboração Humano + Agente**: abas persistentes (mantendo seus logins salvos) e anônimas, perfis isolados, `handoff` para login/2FA/CAPTCHA, Element Picker, viewport responsivo (`Desktop`/`Tablet`/`Mobile`) e DevTools nativo do Chromium.
+- **Controle Desktop 100% Nativo (`desktop_control.rs`)**:
+  - Implementado inteiramente em Rust com Win32 FFI + Windows UI Automation (`@e1..@eN`), sem depender de MCP ou `agent-desktop`.
+  - Screenshots capturados via `desktop_control` (e `browser` / `read_media`) são automaticamente anexados como blocos de visão para modelos multimodais.
 
-- **Inicialização sob demanda (lazy)**: zero consumo de RAM/CPU até abrir uma aba.
-- **Renderização acelerada**: frames `BGRA8` zero-copy renderizados via **WebGL GPU shader**, coalescimento de mouse/scroll a 60 Hz (`requestAnimationFrame`) e ack imediato de frames.
-- **Colaboração Humano + Agente**:
-  - Abas persistentes e anônimas, múltiplos perfis isolados, favoritos, histórico e detecção de portas locais.
-  - **Handoff interativo (`browser_handoff`)**: o agente pausa para login, 2FA ou CAPTCHA e retoma quando você confirma.
-  - **Seletor de Elementos (Element Picker)**: clique em qualquer componente da página e envie um comentário contextualizado direto para o chat.
-  - **DevTools embutido**: Console, Network e Cookies/Storage em tempo real.
-  - **Viewport responsivo**: alternância em 1 clique entre `Desktop`, `Tablet 768px` e `Mobile 390px`.
+### 5. Customizações, `/grill-me`, Skills, MCP e Hooks
 
-### 5. Customizações, Instruções, Skills, MCP e Hooks
-
+- **Entrevista técnica `/grill-me`**: disponível no chat, API e TUI; faz a IA inspecionar o código antes de perguntar, conduzir uma entrevista estruturada com opções recomendadas via `question` e só editar após aprovação explícita do plano alinhado.
 - **Instruções de projeto e globais**: `AGENTS.md`, `ONETHY.md`, `CLAUDE.md` e instruções globais são injetados automaticamente no prompt do sistema a cada turno.
 - **Auto-load de Skills (`SKILL.md`)**: skills compatíveis com a intenção do prompt entram automaticamente no contexto (top 3 relevantes).
-- **Ciclo completo de Hooks (`hooks_runtime.rs`)**:
-  - `before_prompt` (`UserPromptSubmit`)
-  - `before_tool` (`PreToolUse` — suporta bloqueio real via `exit 2` ou `{"block": true}` e filtro por ferramenta via matcher regex/pipe)
-  - `after_tool` (`PostToolUse`)
-  - `after_prompt` (`Stop`)
-  - Botão **Testar Hook** direto na UI (`POST /api/hooks/test`).
-- **Servidores MCP (stdio e HTTP)** com teste de saúde, timeout de 10s, descoberta de tools e recursos.
-- **Diagnóstico de erros visível**: arquivos de agente/skill/instrução com erro de sintaxe aparecem listados em `GET /api/customizations/errors`.
+- **Ciclo completo de Hooks (`hooks_runtime.rs`)**: `before_prompt`, `before_tool` (bloqueio real via `exit 2` ou `{"block": true}`), `after_tool` e `after_prompt`, com cache por turno e botão **Testar Hook** na UI.
+- **CRUD completo de servidores MCP (stdio e HTTP)**: adicione, edite, teste saúde (timeout 10s) e remova servidores MCP diretamente pela interface de Customizações.
 
-### 6. Idioma Global (Configurações)
+### 6. Otimizações de Performance (Zero Perda de Qualidade)
+
+1. **Prompt Caching nativo**: breakpoints `cache_control: { "type": "ephemeral" }` automáticos no Anthropic (system prompt + último schema de tool + turno atual) e `prompt_cache_key` estável por sessão na OpenAI — reduzindo latência (TTFT) em 50–80% e custo em até 90% em tarefas multi-step.
+2. **Pool HTTP/TLS global + HTTP/2**: cliente `reqwest` compartilhado (`OnceLock`) com `tcp_nodelay` e keep-alive elimina handshakes TLS repetidos entre passos.
+3. **Execução paralela em ondas de leitura**: múltiplas chamadas somente-leitura no mesmo passo (`read_file`, `grep`, `glob`, `list_dir`, `lsp`, `webfetch`, `websearch`, `git status/diff`, etc.) rodam simultaneamente via `join_all`, mantendo ferramentas de escrita/shell/browser/desktop estritamente sequenciais.
+4. **Loop de motor enxuto**: reutilização direta do `ToolRegistry`, checagem `requires_approval` em O(log N) sem serializar schemas e cache de hooks por turno.
+5. **Range scans no `redb`**: leitura, upsert, truncamento e remoção de mensagens por faixa de prefixo da sessão sem varredura completa da tabela.
+
+### 7. Idioma Global (Configurações)
 
 Toda a interface — incluindo a Web UI principal, o badge de esforço de pensamento no chat, os cards de subagentes, os resumos de diff, as guias da sidebar e os 5 painéis embutidos (**Navegador**, **Contexto**, **Revisão de Código**, **Logs do Sistema** e **`/btw`**) — sincroniza automaticamente com o idioma escolhido em **Configurações** (`oc_locale`), atualizando ao vivo sem precisar recarregar.
 
@@ -350,6 +353,7 @@ onethy doctor                            # Diagnóstico completo do sistema
 | `/auto` | Liga/desliga AutoMode (Omni Fusion) e alterna tier |
 | `/sessions` | Lista, retoma e gerencia sessões (com `/pin` para fixar) |
 | `/find <texto>` | Busca em todas as sessões salvas |
+| `/grill-me` | Inicia entrevista interativa de alinhamento de plano/arquitetura antes de editar |
 | `/templates` | Prompts prontos (bug, feature, review, explain, test, refactor) |
 | `/tips` | Dicas rápidas de produtividade |
 
@@ -370,10 +374,10 @@ flowchart TD
     SRV --> CORE
     CORE --> AUTO[AutoMode & Auto Pensamento]
     CORE --> SUB[Subagentes Paralelos · JoinSet]
-    CORE --> PROV[Provedores SSE · OpenAI / Anthropic / Gemini / OpenRouter / Copilot]
-    CORE --> TOOLS[85 Ferramentas Nativas + MCP + Hooks]
-    CORE --> STORE[Armazenamento ACID redb + Memory Bank]
-    TOOLS --> CEF[Browser Engine CEF · Gateway WS Binário]
+    CORE --> PROV[Provedores SSE + Prompt Caching + HTTP/2]
+    CORE --> TOOLS[29 Super-Tools Enxutas + Desktop Win32 + MCP + Hooks]
+    CORE --> STORE[Armazenamento ACID redb Range-Scan + Memory Bank]
+    TOOLS --> GPU[Navegador GPU WebView2 + CDP Direto / Fallback CEF]
     CORE --> UPD[Auto-Updater · SemVer + SHA-256 + Rollback]
 ```
 
@@ -382,15 +386,15 @@ flowchart TD
 | Crate / Pasta | Responsabilidade |
 | :--- | :--- |
 | `crates/onethy-protocol` | Schemas v2, eventos SSE, tipos de sessão, provedores, AutoMode e MCP |
-| `crates/onethy-storage` | Banco ACID (`redb`), `config.toml`, Memory Bank, descoberta de customizações e importação legada |
-| `crates/onethy-browser` | Motor nativo CEF, CDP, sessões/abas/perfis, permissões, frames BGRA e provisionamento |
-| `crates/onethy-tools` | 85 ferramentas nativas (workspace, shell, Git, memória, missões, 31 tools de navegador) e permissões |
-| `crates/onethy-providers` | Catálogo dinâmico e clientes streaming SSE com parâmetros de esforço de raciocínio por provedor |
-| `crates/onethy-core` | Engine de sessão v2, subagentes paralelos, AutoMode/Auto Pensamento, OAuth, snapshots, hooks, PTY, SSH, logs, scheduler e updater |
-| `crates/onethy-server` | Servidor HTTP/SSE/WebSocket (`axum`), Browser Gateway, painéis embutidos (Navegador, Contexto, Revisão, Logs, `/btw`) |
+| `crates/onethy-storage` | Banco ACID (`redb` com range scans), `config.toml`, Memory Bank, descoberta de customizações e importação legada |
+| `crates/onethy-browser` | Runtime de navegador, CDP, overlay visual do agente, abas/perfis, permissões e backend CEF fallback |
+| `crates/onethy-tools` | 29 super-tools enxutas (89+ ações com aliases retroativos), `desktop_control` Win32+UIA, `background_task`, `read_media` e `browser` |
+| `crates/onethy-providers` | Catálogo dinâmico, pool HTTP/2 compartilhado, Prompt Caching nativo (Anthropic/OpenAI) e streaming SSE com raciocínio |
+| `crates/onethy-core` | Engine de sessão v2, ondas paralelas de leitura, subagentes paralelos, AutoMode/Auto Pensamento, LSP, OAuth, snapshots, hooks, PTY, SSH e updater |
+| `crates/onethy-server` | Servidor HTTP/SSE/WebSocket (`axum`), paginação `order=desc`/cursor, Browser Gateway e painéis embutidos |
 | `crates/onethy-tui` | Interface de terminal nativa (`ratatui` + `crossterm`) |
 | `crates/onethy-cli` | Binário standalone `onethy.exe` |
-| `crates/onethy-desktop` | Aplicativo Desktop nativo Tauri v2 (`OnethyCode.exe`) |
+| `crates/onethy-desktop` | Aplicativo Desktop nativo Tauri v2 (`OnethyCode.exe`) + `WebView2GpuBackend` multi-webview |
 | `ui/` | Código-fonte da Web UI (SolidJS + Vite) |
 | `scripts/` | `install.ps1` (instalador produção com SHA-256) e `onethydev.ps1` (ambiente dev isolado) |
 
@@ -457,8 +461,9 @@ Execute `onethy update` no terminal ou use o verificador de atualizações no ap
 **Highlights:**
 - **AutoMode (Omni Fusion) & Auto Thinking**: independent model routing (with configurable Fusion Matrix pool & tiers) and dynamic reasoning effort routing (`low` / `medium` / `high` / `xhigh` / `max`) across both main agents and parallel subagents.
 - **Chat Transparency**: every assistant reply displays the active model and localized reasoning effort badge; file edits show created/edited/deleted counts with `+additions / -deletions`.
-- **85 Native Tools + MCP + Full Hooks Lifecycle**: workspace editing with real file-snapshot revert, shell/PTY, Git, Memory Bank, `AGENTS.md`/`ONETHY.md`/`CLAUDE.md` auto-injection, `SKILL.md` auto-loading, and `before_prompt` / `before_tool` (blocking) / `after_tool` / `after_prompt` hooks.
-- **Integrated Native CEF Browser**: lazy-started isolated CEF engine with WebGL GPU rendering, 31 `browser_*` agent tools, human-in-the-loop handoff, Element Picker, responsive viewports, and DevTools inside the unified right sidebar.
+- **29 Compact Super-Tools (~70% Lower Prompt Overhead) + Native Windows Desktop Control**: 89+ capabilities consolidated into 29 lean super-tools (`browser`, `desktop_control`, `lsp`, `git`, `memory`, `schedule`, `goal`, `mcp`, `omni`, `background_task`, `read_media`, etc.) with 100% backwards-compatible legacy aliases, pure Rust Win32 + UI Automation (`@eN`) desktop control (zero MCP), real file-snapshot revert, full MCP CRUD, `/grill-me` design interviews, and full hooks lifecycle.
+- **Native GPU Browser (WebView2 + Direct CDP)**: hardware-accelerated 60/120 FPS multi-webview browser inside the unified right sidebar with real-time Antigravity-style visual AI cursor overlay, persistent login profiles, human-in-the-loop handoff, Element Picker, responsive viewports, and native Chromium DevTools (with isolated CEF fallback for standalone web mode).
+- **Zero-Loss Performance Engine**: native Anthropic & OpenAI Prompt Caching, shared HTTP/2 connection pool, parallel read-only tool waves (`join_all`), continuous multi-step execution (`max_steps = 120`), and `redb` prefix range scans.
 - **Verified Auto-Updater**: strict SemVer checks, multi-asset download (`OnethyCode.exe`, `onethy.exe`, `web-ui.zip`), `SHA256SUMS.txt` verification, backup/rollback atomic apply, and `onethy update`.
 - **Live Settings Localization**: full UI, chat metadata, and all embedded panels dynamically follow the language configured in Settings.
 

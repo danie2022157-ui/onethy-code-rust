@@ -75,6 +75,35 @@ impl GoalManager {
         self.goals.read().ok()?.iter().find(|g| g.id == id).cloned()
     }
 
+    pub fn has_running_for_session(&self, session_id: &str) -> bool {
+        self.goals
+            .read()
+            .ok()
+            .is_some_and(|g| g.iter().any(|x| x.session_id == session_id && x.status == "running"))
+    }
+
+    pub fn set_status_for_session(&self, session_id: &str, status: &str, message: &str) -> usize {
+        let count = if let Ok(mut g) = self.goals.write() {
+            let ts = now_ms();
+            let mut n = 0usize;
+            for item in g.iter_mut() {
+                if item.session_id == session_id && item.status == "running" {
+                    item.status = status.to_string();
+                    item.updated_at = ts;
+                    item.last_message = message.to_string();
+                    n += 1;
+                }
+            }
+            n
+        } else {
+            0
+        };
+        if count > 0 {
+            self.persist();
+        }
+        count
+    }
+
     pub fn create(
         &self,
         session_id: &str,

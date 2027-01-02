@@ -176,7 +176,19 @@ impl OnethyStore {
                 .map_err(|e| StorageError::Serialization(e.to_string()))?;
             out.push(msg);
         }
-        out.sort_by_key(message_created);
+        out.sort_by_key(|m| {
+            let role_rank: u8 = match m {
+                PublicSessionMessage::User { .. }
+                | PublicSessionMessage::Synthetic { .. }
+                | PublicSessionMessage::Skill { .. } => 0,
+                PublicSessionMessage::AgentSwitched { .. }
+                | PublicSessionMessage::ModelSwitched { .. }
+                | PublicSessionMessage::System { .. } => 1,
+                PublicSessionMessage::Assistant { .. } => 2,
+                PublicSessionMessage::Idle { .. } => 3,
+            };
+            (message_created(m), role_rank)
+        });
         Ok(out)
     }
 

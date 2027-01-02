@@ -69,10 +69,15 @@ fn shared_http_client() -> reqwest::Client {
     CLIENT
         .get_or_init(|| {
             reqwest::Client::builder()
+                // Force HTTP/1.1 keep-alive on Windows Schannel (`native-tls`) so
+                // long-lived SSE streams behind Cloudflare/OpenAI/LiteLLM proxies
+                // do not suffer HTTP/2 stream resets (`error decoding response body`).
+                .http1_only()
                 .connect_timeout(std::time::Duration::from_secs(10))
-                .tcp_keepalive(std::time::Duration::from_secs(30))
+                .read_timeout(std::time::Duration::from_secs(120))
+                .tcp_keepalive(std::time::Duration::from_secs(20))
                 .tcp_nodelay(true)
-                .pool_idle_timeout(std::time::Duration::from_secs(90))
+                .pool_idle_timeout(std::time::Duration::from_secs(45))
                 .pool_max_idle_per_host(8)
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new())
@@ -1250,11 +1255,25 @@ async fn send_request_with_retry<F>(make_req: F) -> Result<reqwest::Response, Pr
 where
     F: Fn() -> reqwest::RequestBuilder,
 {
-    let delays_ms = [400u64, 900u64];
+    let delays_ms = [700u64, 1800u64];
     let mut last_err: Option<reqwest::Error> = None;
     for attempt in 0..=delays_ms.len() {
         match make_req().send().await {
-            Ok(resp) => return Ok(resp),
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                if matches!(code, 500 | 502 | 503 | 504 | 529) && attempt < delays_ms.len() {
+                    tracing::warn!(
+                        "[llm] Transient HTTP {} from provider (attempt {}/{}); retrying in {}ms",
+                        code,
+                        attempt + 1,
+                        delays_ms.len() + 1,
+                        delays_ms[attempt]
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(delays_ms[attempt])).await;
+                    continue;
+                }
+                return Ok(resp);
+            }
             Err(err) => {
                 last_err = Some(err);
                 if let Some(delay) = delays_ms.get(attempt) {
